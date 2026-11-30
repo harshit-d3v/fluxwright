@@ -18,9 +18,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use clap::Parser;
 use fluxwright::{
-    netguard, with_timeout, BrowserEngine, ClickOptions, ContextLease, FileInput, HoverOptions,
-    MarkdownOptions, MouseButton, NetEvent, PageLease, ScreenshotOptions, SelectEntry,
-    SnapshotOptions, WaitState, WaitUntil,
+    netguard, parse_modifiers, with_timeout, BrowserEngine, ClickOptions, ContextLease, FileInput,
+    HoverOptions, MarkdownOptions, MouseButton, NetEvent, PageLease, ScreenshotOptions,
+    SelectEntry, SnapshotOptions, WaitState, WaitUntil,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
