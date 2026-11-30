@@ -126,8 +126,8 @@ jobs:
           done
           node packages/fluxwright-mcp/scripts/stage-npm.mjs --artifacts mcp-extracted --out mcp-npm-packages
           echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc
-          for dir in mcp-npm-packages/*; do
-            pkg=$(node -p "require('./' + process.argv[1] + '/package.json').name" "${dir}")
+          for dir in ./mcp-npm-packages/*; do
+            pkg=$(node -p "require(process.argv[1] + '/package.json').name" "${dir}")
             if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
               echo "${pkg}@${ver} already published; skipping"
             else
@@ -137,5 +137,5 @@ jobs:
           if npm view "fluxwright-mcp@${ver}" version >/dev/null 2>&1; then
             echo "fluxwright-mcp@${ver} already published; skipping"
           else
-            npm publish packages/fluxwright-mcp --access public
+            npm publish ./packages/fluxwright-mcp --access public
           fi
