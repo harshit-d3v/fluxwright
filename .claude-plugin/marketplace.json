@@ -1,0 +1,35 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "fluxwright",
+  "owner": {
+    "name": "Harshit Prakash",
+    "url": "https://github.com/harshit-d3v"
+  },
+  "metadata": {
+    "description": "Fluxwright Chromium browser automation plugin and local MCP server for Claude"
+  },
+  "plugins": [
+    {
+      "name": "fluxwright",
+      "source": "./plugins/fluxwright",
+      "description": "High-concurrency Chromium browser automation, @eN ARIA snapshots with incremental diffs, Markdown extraction, viewport resize, uploads, drag-and-drop, dialogs, and curl/JSON API export.",
+      "version": "0.14.0",
+      "author": {
+        "name": "Harshit Prakash",
+        "url": "https://github.com/harshit-d3v"
+      },
+      "homepage": "https://fluxwright.vercel.app",
+      "repository": "https://github.com/harshit-d3v/fluxwright",
+      "license": "Apache-2.0",
+      "keywords": [
+        "browser",
+        "chromium",
+        "playwright",
+        "automation",
+        "mcp",
+        "scraping",
+        "testing"
+      ]
+    }
+  ]
+}

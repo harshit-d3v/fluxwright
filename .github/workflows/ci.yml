@@ -23,6 +23,7 @@ jobs:
       docker: ${{ steps.filter.outputs.docker || 'true' }}
       site: ${{ steps.filter.outputs.site || 'true' }}
       e2e: ${{ steps.filter.outputs.e2e || 'true' }}
+      plugin: ${{ steps.filter.outputs.plugin || 'true' }}
     steps:
       - id: filter
         if: github.event_name == 'pull_request'
@@ -67,6 +68,12 @@ jobs:
               - 'crates/**'
               - 'www/**'
               - 'tests/e2e/**'
+              - '.github/workflows/ci.yml'
+            plugin:
+              - 'Cargo.toml'
+              - 'packages/fluxwright-mcp/**'
+              - 'plugins/**'
+              - '.claude-plugin/**'
               - '.github/workflows/ci.yml'
 
   test:
@@ -325,3 +332,50 @@ jobs:
       - name: Run E2E suite
         if: needs.changes.outputs.e2e == 'true'
         run: node tests/e2e/run.mjs
+
+  plugin:
+    name: mcp npm launcher & claude plugin
+    needs: changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Skip (no relevant changes)
+        if: needs.changes.outputs.plugin != 'true'
+        run: echo "No plugin-impacting files changed; skipping."
+      - if: needs.changes.outputs.plugin == 'true'
+        uses: actions/checkout@v7
+      - if: needs.changes.outputs.plugin == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Run launcher tests
+        if: needs.changes.outputs.plugin == 'true'
+        run: node --test packages/fluxwright-mcp/test/launcher.test.mjs
+      - name: Verify version parity & plugin directory metadata
+        if: needs.changes.outputs.plugin == 'true'
+        run: |
+          node -e '
+            const fs = require("fs");
+            const assert = require("assert");
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const m = cargo.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            assert(m, "Missing workspace version in Cargo.toml");
+            const ver = m[1];
+            const npmPkg = JSON.parse(fs.readFileSync("packages/fluxwright-mcp/package.json", "utf8"));
+            assert.strictEqual(npmPkg.version, ver, "packages/fluxwright-mcp/package.json version mismatch");
+            for (const [dep, depVer] of Object.entries(npmPkg.optionalDependencies || {})) {
+              assert.strictEqual(depVer, ver, `${dep} version mismatch`);
+            }
+            const plugin = JSON.parse(fs.readFileSync("plugins/fluxwright/.claude-plugin/plugin.json", "utf8"));
+            assert.strictEqual(plugin.version, ver, "plugin.json version mismatch");
+            assert(plugin.mcpServers?.fluxwright?.args?.includes(`fluxwright-mcp@${ver}`), "plugin.json mcpServers must pin matching version");
+            const market = JSON.parse(fs.readFileSync(".claude-plugin/marketplace.json", "utf8"));
+            assert.strictEqual(market.plugins?.[0]?.version, ver, "marketplace.json version mismatch");
+            assert(fs.existsSync("plugins/fluxwright/.claude-plugin/icon.png"), "plugins/fluxwright/.claude-plugin/icon.png must exist");
+            assert(fs.existsSync("plugins/fluxwright/LICENSE"), "plugins/fluxwright/LICENSE must exist");
+            const readme = fs.readFileSync("plugins/fluxwright/README.md", "utf8").replace(/```[\s\S]*?```/g, " ");
+            const words = readme.trim().split(/\s+/).filter(Boolean);
+            assert(words.length >= 40, `plugins/fluxwright/README.md needs >= 40 non-code words, got ${words.length}`);
+            console.log(`Plugin & launcher metadata verified at v${ver} (${words.length} non-code words in README)`);
+          '

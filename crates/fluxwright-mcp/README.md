@@ -2,35 +2,43 @@
 
 MCP server (**stdio** by default, or **Streamable HTTP** via `--http <ADDR>`) so **Claude Desktop**, **Claude Code**, **Codex**, **Cursor**, and remote MCP clients can drive Fluxwright (Chromium leases).
 
-Tools (21):
-- **Navigation & Context**: `open`, `goto`, `back`, `forward`, `tabs`, `close`
-- **AI Inspection**: `snapshot` (compact ARIA tree with short `@eN` refs), `markdown` (clean Markdown), `title`, `content`, `screenshot`
-- **Actions**: `click`, `hover`, `fill`, `press`, `select`, `scroll`, `wait_for`, `evaluate`
-- **Diagnostics**: `console`, `network`
+Tools (26):
+- **Navigation & Context**: `open`, `goto`, `back`, `forward`, `tabs`, `resize`, `close`
+- **AI Inspection**: `snapshot` (compact ARIA tree with short `@eN` refs), `markdown` (clean Markdown), `title`, `content`, `screenshot` (`annotate=true`)
+- **Actions**: `click` (`button`, `double_click`, `modifiers`), `hover`, `fill`, `press`, `select`, `upload`, `drag`, `scroll`, `wait_for`, `handle_dialog`, `evaluate`
+- **Diagnostics**: `console`, `network`, `export_api_calls`
 
 ### Recommended AI Workflow
 
 1. Call `snapshot()` (or `snapshot(interactive_only=true)`) to inspect controls and their `@eN` refs (`[ref=e1]`, `[ref=e2]`, ...).
-2. Act using short refs (`click("@e3")`, `fill("@e2", "query")`, `select("@e4", value="pro")`). `@eN` refs clear automatically on navigation — run `snapshot()` again after page loads.
+2. Act using short refs (`click("@e3")`, `fill("@e2", "query")`, `select("@e4", value="pro")`, `upload("@e5", ["file.png"])`, `resize(1280, 720)`). Call `handle_dialog(accept=true)` before triggering `confirm()`/`prompt()`. `@eN` refs clear automatically on navigation — run `snapshot()` again after page loads.
 3. Call `markdown(main_content_only=true)` to read clean prose/tables instead of raw `content()` HTML or full screenshots.
 
 ## Install
 
-Install from GitHub (requires Rust 1.95+):
+### Claude Code Plugin (zero Rust toolchain)
+
+```text
+/plugin marketplace add harshit-d3v/fluxwright
+/plugin install fluxwright@fluxwright
+```
+
+### Zero-Rust CLI (`npx`) or Cargo
+
+```bash
+npx -y fluxwright-mcp
+```
+
+Or install from crates.io / GitHub / local checkout (requires Rust 1.95+):
 
 ```bash
 cargo install --git https://github.com/harshit-d3v/fluxwright fluxwright-mcp
-```
-
-Or from a local checkout:
-
-```bash
-cargo install --path crates/fluxwright-mcp --force
+# or: cargo install --path crates/fluxwright-mcp --force
 ```
 
 Prebuilt archives are also available on [GitHub Releases](https://github.com/harshit-d3v/fluxwright/releases).
 
-Chrome must be installed. Visible window by default; set `FLUXWRIGHT_HEADLESS=1` for headless mode.
+Chrome must be installed. Visible window by default; pass `--headless` or set `FLUXWRIGHT_HEADLESS=1` for headless mode. Pass `--cdp-endpoint <URL>` (or set `FLUXWRIGHT_CDP_ENDPOINT`) to attach to an existing Chrome DevTools session instead of launching a new Chrome process.
 
 ## Claude Desktop
 
@@ -40,13 +48,14 @@ Add to your Claude Desktop config (`%APPDATA%\Claude\claude_desktop_config.json`
 {
   "mcpServers": {
     "fluxwright": {
-      "command": "fluxwright-mcp"
+      "command": "npx",
+      "args": ["-y", "fluxwright-mcp"]
     }
   }
 }
 ```
 
-If `~/.cargo/bin` (or `%USERPROFILE%\.cargo\bin`) is not on your `PATH`, pass the full path to the binary (e.g. `/path/to/fluxwright-mcp`).
+If using a Cargo-installed binary instead (`fluxwright-mcp` on `PATH` or full path in `~/.cargo/bin`), set `"command": "fluxwright-mcp"` with no args.
 
 Restart Claude Desktop. Ask: “Open Amazon and get iPhone 16 prices.”
 
@@ -56,7 +65,8 @@ Restart Claude Desktop. Ask: “Open Amazon and get iPhone 16 prices.”
 
 ```toml
 [mcp_servers.fluxwright]
-command = "fluxwright-mcp"
+command = "npx"
+args = ["-y", "fluxwright-mcp"]
 ```
 
 ## Cursor
@@ -65,7 +75,9 @@ Project file `.cursor/mcp.json` (already added) or Cursor Settings → MCP.
 
 ## What the agent may open
 
-`open` and `goto` take `http` and `https` URLs and `about:blank`. They refuse `file://`, `chrome://` and other schemes, and link-local hosts such as `169.254.169.254` (the cloud metadata service, which hands out instance credentials), however the address is written. A page the agent reads can try to talk it into opening those. Set `FLUXWRIGHT_MCP_ANY_URL=1` to allow any URL.
+`open`, `goto`, and `tabs(action="new")` take `http` and `https` URLs and `about:blank`. They refuse `file://`, `chrome://` and other schemes, and link-local hosts such as `169.254.169.254` (the cloud metadata service, which hands out instance credentials), however the address is written. A page the agent reads can try to talk it into opening those. Set `FLUXWRIGHT_MCP_ANY_URL=1` to allow any URL.
+
+In `--http` mode, local-path `upload` calls are rejected by default unless `FLUXWRIGHT_MCP_ALLOW_FILE_UPLOAD=1` is explicitly set.
 
 ## Streamable HTTP Transport (`--http`)
 

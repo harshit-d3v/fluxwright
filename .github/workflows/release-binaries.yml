@@ -83,3 +83,59 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${GITHUB_REF_NAME}" dist/* --clobber -R "${{ github.repository }}"
+
+  publish-mcp-npm:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: dist
+      - name: Extract fluxwright-mcp binaries and publish to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NPM_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN secret is not configured; cannot publish fluxwright-mcp to npm"
+            exit 1
+          fi
+          ver=$(node -p "require('./packages/fluxwright-mcp/package.json').version")
+          if [ "v${ver}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} != packages/fluxwright-mcp/package.json version v${ver}"
+            exit 1
+          fi
+          mkdir -p mcp-extracted mcp-npm-packages
+          for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu; do
+            mkdir -p "mcp-extracted/${t}"
+            if [ -f "dist/fluxwright-${t}.zip" ]; then
+              unzip -j -o "dist/fluxwright-${t}.zip" "*fluxwright-mcp.exe" -d "mcp-extracted/${t}"
+            elif [ -f "dist/fluxwright-${t}.tar.gz" ]; then
+              tar -xzf "dist/fluxwright-${t}.tar.gz" -C "mcp-extracted/${t}" fluxwright-mcp
+            else
+              echo "::error::Missing archive for ${t}"
+              exit 1
+            fi
+          done
+          node packages/fluxwright-mcp/scripts/stage-npm.mjs --artifacts mcp-extracted --out mcp-npm-packages
+          echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc
+          for dir in mcp-npm-packages/*; do
+            pkg=$(node -p "require('./' + process.argv[1] + '/package.json').name" "${dir}")
+            if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
+              echo "${pkg}@${ver} already published; skipping"
+            else
+              npm publish "${dir}" --access public
+            fi
+          done
+          if npm view "fluxwright-mcp@${ver}" version >/dev/null 2>&1; then
+            echo "fluxwright-mcp@${ver} already published; skipping"
+          else
+            npm publish packages/fluxwright-mcp --access public
+          fi

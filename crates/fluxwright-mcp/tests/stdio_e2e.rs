@@ -403,17 +403,21 @@ async fn mcp_stdio_e2e_handshake_snapshot_refs_and_markdown() {
     );
     client.send_notification("notifications/initialized").await;
 
-    // 2. tools/list asserts all 22 tools including export_api_calls
+    // 2. tools/list asserts all 26 tools including export_api_calls and annotations
     let listed = client.request(2, "tools/list", None).await;
     let tools = listed["result"]["tools"]
         .as_array()
         .expect("tools array in tools/list");
     assert_eq!(
         tools.len(),
-        22,
-        "expected 22 MCP tools, got {}: {tools:?}",
+        26,
+        "expected 26 MCP tools, got {}: {tools:?}",
         tools.len()
     );
+    for tool in tools {
+        assert!(tool["title"].is_string(), "missing title on {tool:?}");
+        assert!(tool["annotations"].is_object(), "missing annotations on {tool:?}");
+    }
     assert!(
         tools.iter().any(|t| t["name"] == "export_api_calls"),
         "expected export_api_calls in tools/list: {tools:?}"

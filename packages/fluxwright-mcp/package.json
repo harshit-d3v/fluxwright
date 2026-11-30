@@ -1,0 +1,53 @@
+{
+  "name": "fluxwright-mcp",
+  "version": "0.14.0",
+  "description": "High-concurrency Chromium MCP server for Claude, Codex, and Cursor (26 Playwright-parity tools, ARIA snapshots, API capture).",
+  "bin": {
+    "fluxwright-mcp": "./bin/fluxwright-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "test": "node --test test/launcher.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harshit-d3v/fluxwright.git",
+    "directory": "packages/fluxwright-mcp"
+  },
+  "homepage": "https://fluxwright.vercel.app",
+  "bugs": {
+    "url": "https://github.com/harshit-d3v/fluxwright/issues"
+  },
+  "keywords": [
+    "mcp",
+    "chromium",
+    "chrome",
+    "browser",
+    "automation",
+    "playwright",
+    "claude",
+    "ai-agent"
+  ],
+  "author": "Harshit Prakash",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "fluxwright-mcp-darwin-arm64": "0.14.0",
+    "fluxwright-mcp-darwin-x64": "0.14.0",
+    "fluxwright-mcp-linux-arm64-gnu": "0.14.0",
+    "fluxwright-mcp-linux-x64-gnu": "0.14.0",
+    "fluxwright-mcp-linux-x64-musl": "0.14.0",
+    "fluxwright-mcp-win32-arm64": "0.14.0",
+    "fluxwright-mcp-win32-x64": "0.14.0"
+  }
+}

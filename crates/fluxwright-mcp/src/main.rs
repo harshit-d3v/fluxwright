@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -16,8 +18,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use clap::Parser;
 use fluxwright::{
-    netguard, with_timeout, BrowserEngine, ContextLease, HoverOptions, MarkdownOptions, NetEvent,
-    PageLease, ScreenshotOptions, SelectEntry, SnapshotOptions, WaitState, WaitUntil,
+    netguard, with_timeout, BrowserEngine, ClickOptions, ContextLease, FileInput, HoverOptions,
+    MarkdownOptions, MouseButton, NetEvent, PageLease, ScreenshotOptions, SelectEntry,
+    SnapshotOptions, WaitState, WaitUntil,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -54,7 +57,25 @@ struct Cli {
     /// Allow binding a non-loopback --http address without FLUXWRIGHT_MCP_TOKEN
     #[arg(long, requires = "http")]
     allow_unauthenticated: bool,
+
+    /// Run Chromium headless (also enabled by FLUXWRIGHT_HEADLESS=1)
+    #[arg(long)]
+    headless: bool,
+
+    /// Attach to an existing Chrome DevTools endpoint (ws://... or http://...) instead of launching Chromium
+    #[arg(long, value_name = "URL")]
+    cdp_endpoint: Option<String>,
 }
+
+#[derive(Debug, Clone)]
+struct McpRuntimeConfig {
+    headless: bool,
+    cdp_endpoint: Option<String>,
+    allow_local_files: bool,
+}
+
+type DialogRule = Arc<std::sync::Mutex<Option<(bool, Option<String>)>>>;
+type LastDialog = Arc<std::sync::Mutex<Option<String>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NetRecord {
@@ -75,12 +96,14 @@ struct Tab {
     net_buf: Arc<std::sync::Mutex<VecDeque<NetRecord>>>,
     net_task: tokio::task::JoinHandle<()>,
     popup_task: tokio::task::JoinHandle<()>,
+    dialog_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Tab {
     fn drop(&mut self) {
         self.net_task.abort();
         self.popup_task.abort();
+        self.dialog_task.abort();
     }
 }
 
@@ -104,7 +127,9 @@ impl Drop for State {
 struct FluxwrightMcp {
     state: Arc<Mutex<State>>,
     engine: Arc<OnceCell<BrowserEngine>>,
-    headless: bool,
+    cfg: McpRuntimeConfig,
+    next_dialog: DialogRule,
+    last_dialog: LastDialog,
     tool_router: ToolRouter<Self>,
 }
 
@@ -153,6 +178,50 @@ struct MarkdownArgs {
 struct SelectorArgs {
     #[schemars(description = "Target element selector: @eN ref, ref=eN, CSS selector, text=Visible text, or role=button[name=\"Save\"]")]
     selector: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ClickArgs {
+    #[schemars(description = "Target element selector: @eN ref, ref=eN, CSS selector, text=Visible text, or role=button[name=\"Save\"]")]
+    selector: String,
+    #[schemars(description = "Mouse button: left (default), right, or middle")]
+    button: Option<String>,
+    #[schemars(description = "Perform a double-click instead of a single click (default false)")]
+    double_click: Option<bool>,
+    #[schemars(description = "Optional modifier keys held during click: Alt, Control, Meta, Shift, ControlOrMeta")]
+    modifiers: Option<Vec<String>>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ResizeArgs {
+    #[schemars(description = "Viewport width in CSS pixels (1..7680)")]
+    width: u32,
+    #[schemars(description = "Viewport height in CSS pixels (1..4320)")]
+    height: u32,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct UploadArgs {
+    #[schemars(description = "Target <input type=\"file\"> selector (@eN ref, CSS, text=, or role=)")]
+    selector: String,
+    #[schemars(description = "Local file paths to attach (pass an empty array to clear existing files)")]
+    paths: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DragArgs {
+    #[schemars(description = "Source element selector (@eN ref, CSS, text=, or role=)")]
+    source: String,
+    #[schemars(description = "Destination element selector (@eN ref, CSS, text=, or role=)")]
+    target: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct HandleDialogArgs {
+    #[schemars(description = "Accept (true) or dismiss (false) the next alert/confirm/prompt dialog")]
+    accept: bool,
+    #[schemars(description = "Optional response text entered into a prompt() dialog when accept=true")]
+    prompt_text: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -262,11 +331,11 @@ struct ScreenshotArgs {
 }
 
 impl FluxwrightMcp {
-    fn new(headless: bool) -> Self {
-        Self::with_engine(Arc::new(OnceCell::new()), headless)
+    fn new(cfg: McpRuntimeConfig) -> Self {
+        Self::with_engine(Arc::new(OnceCell::new()), cfg)
     }
 
-    fn with_engine(engine: Arc<OnceCell<BrowserEngine>>, headless: bool) -> Self {
+    fn with_engine(engine: Arc<OnceCell<BrowserEngine>>, cfg: McpRuntimeConfig) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 tabs: Vec::new(),
@@ -276,7 +345,9 @@ impl FluxwrightMcp {
                 context_gen: 0,
             })),
             engine,
-            headless,
+            cfg,
+            next_dialog: Arc::new(std::sync::Mutex::new(None)),
+            last_dialog: Arc::new(std::sync::Mutex::new(None)),
             tool_router: Self::tool_router(),
         }
     }
@@ -284,19 +355,22 @@ impl FluxwrightMcp {
     async fn ensure_context(
         st: &mut State,
         engine_cell: &OnceCell<BrowserEngine>,
-        headless: bool,
+        cfg: &McpRuntimeConfig,
     ) -> fluxwright::Result<()> {
         let ctx_closed = st.context.as_ref().is_some_and(ContextLease::is_closed);
         if st.context.is_none() || ctx_closed {
+            let cfg = cfg.clone();
             let engine = engine_cell
                 .get_or_try_init(|| async move {
-                    BrowserEngine::builder()
-                        .max_browsers(2)
-                        .max_contexts_per_browser(4)
-                        .headless(headless)
-                        .acquire_timeout(Duration::from_secs(60))
-                        .build()
-                        .await
+                    let builder = if let Some(endpoint) = &cfg.cdp_endpoint {
+                        BrowserEngine::builder().connect_over_cdp(endpoint)
+                    } else {
+                        BrowserEngine::builder()
+                            .max_browsers(2)
+                            .max_contexts_per_browser(4)
+                            .headless(cfg.headless)
+                    };
+                    builder.acquire_timeout(Duration::from_secs(60)).build().await
                 })
                 .await?;
             let ctx = engine.acquire_context().await?;
@@ -311,6 +385,8 @@ impl FluxwrightMcp {
         id: usize,
         state: Weak<Mutex<State>>,
         context_gen: u64,
+        next_dialog: DialogRule,
+        last_dialog: LastDialog,
     ) -> Tab {
         let mut rx = page.subscribe_network();
         let net_buf = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(64)));
@@ -318,6 +394,41 @@ impl FluxwrightMcp {
         let net_task = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 record_net_event(&buf, ev);
+            }
+        });
+        let mut dialog_rx = page.subscribe_dialogs();
+        let dialog_rule = Arc::clone(&next_dialog);
+        let dialog_log = Arc::clone(&last_dialog);
+        let dialog_task = tokio::spawn(async move {
+            while let Some(dialog) = dialog_rx.recv().await {
+                let kind = dialog.kind.clone();
+                let message = dialog.message.clone();
+                let rule = dialog_rule.lock().unwrap().take();
+                let summary = match rule {
+                    Some((true, prompt_text)) => {
+                        let note = prompt_text.as_deref().unwrap_or("");
+                        let res = dialog.accept(prompt_text.clone()).await;
+                        match res {
+                            Ok(()) if note.is_empty() => format!("{kind} ({message:?}) -> accepted"),
+                            Ok(()) => format!("{kind} ({message:?}) -> accepted with {note:?}"),
+                            Err(e) => format!("{kind} ({message:?}) -> accept failed: {e}"),
+                        }
+                    }
+                    Some((false, _)) => match dialog.dismiss().await {
+                        Ok(()) => format!("{kind} ({message:?}) -> dismissed"),
+                        Err(e) => format!("{kind} ({message:?}) -> dismiss failed: {e}"),
+                    },
+                    None => {
+                        let auto = if kind == "beforeunload" {
+                            "accepted"
+                        } else {
+                            "dismissed"
+                        };
+                        drop(dialog);
+                        format!("{kind} ({message:?}) -> auto-{auto}")
+                    }
+                };
+                *dialog_log.lock().unwrap() = Some(summary);
             }
         });
         let mut popup_rx = page.subscribe_popups();
@@ -338,8 +449,14 @@ impl FluxwrightMcp {
                 }
                 let popup_id = st.next_tab_id;
                 st.next_tab_id += 1;
-                let popup_tab =
-                    Self::wrap_tab(popup_page, popup_id, Arc::downgrade(&state_arc), context_gen);
+                let popup_tab = Self::wrap_tab(
+                    popup_page,
+                    popup_id,
+                    Arc::downgrade(&state_arc),
+                    context_gen,
+                    Arc::clone(&next_dialog),
+                    Arc::clone(&last_dialog),
+                );
                 st.tabs.push(popup_tab);
             }
         });
@@ -349,6 +466,7 @@ impl FluxwrightMcp {
             net_buf,
             net_task,
             popup_task,
+            dialog_task,
         }
     }
 
@@ -357,20 +475,31 @@ impl FluxwrightMcp {
         id: usize,
         state: &Arc<Mutex<State>>,
         context_gen: u64,
+        next_dialog: &DialogRule,
+        last_dialog: &LastDialog,
     ) -> fluxwright::Result<Tab> {
         if !any_url() {
             netguard::guard_requests(&page).await?;
         }
-        Ok(Self::wrap_tab(page, id, Arc::downgrade(state), context_gen))
+        Ok(Self::wrap_tab(
+            page,
+            id,
+            Arc::downgrade(state),
+            context_gen,
+            Arc::clone(next_dialog),
+            Arc::clone(last_dialog),
+        ))
     }
 
     async fn create_tab(
         st: &mut State,
         state: &Arc<Mutex<State>>,
         engine: &OnceCell<BrowserEngine>,
-        headless: bool,
+        cfg: &McpRuntimeConfig,
+        next_dialog: &DialogRule,
+        last_dialog: &LastDialog,
     ) -> fluxwright::Result<Tab> {
-        Self::ensure_context(st, engine, headless).await?;
+        Self::ensure_context(st, engine, cfg).await?;
         let page = st
             .context
             .as_ref()
@@ -380,7 +509,7 @@ impl FluxwrightMcp {
         let id = st.next_tab_id;
         st.next_tab_id += 1;
         let ctx_gen = st.context_gen;
-        Self::attach_tab(page, id, state, ctx_gen).await
+        Self::attach_tab(page, id, state, ctx_gen, next_dialog, last_dialog).await
     }
 
     /// Replaces the current context with a fresh single-tab context and returns a guard to that tab.
@@ -390,7 +519,17 @@ impl FluxwrightMcp {
         st.tabs.clear();
         st.context = None;
         st.active = 0;
-        let tab = Self::create_tab(&mut st, &self.state, &self.engine, self.headless).await?;
+        *self.next_dialog.lock().unwrap() = None;
+        *self.last_dialog.lock().unwrap() = None;
+        let tab = Self::create_tab(
+            &mut st,
+            &self.state,
+            &self.engine,
+            &self.cfg,
+            &self.next_dialog,
+            &self.last_dialog,
+        )
+        .await?;
         st.tabs.push(tab);
         st.active = 0;
         Ok(MutexGuard::map(st, |s| &mut s.tabs[0]))
@@ -401,7 +540,15 @@ impl FluxwrightMcp {
         let mut st = self.state.lock().await;
         st.tabs.retain(|t| !t.page.is_closed());
         if st.tabs.is_empty() {
-            let tab = Self::create_tab(&mut st, &self.state, &self.engine, self.headless).await?;
+            let tab = Self::create_tab(
+                &mut st,
+                &self.state,
+                &self.engine,
+                &self.cfg,
+                &self.next_dialog,
+                &self.last_dialog,
+            )
+            .await?;
             st.tabs.push(tab);
             st.active = 0;
         } else if st.active >= st.tabs.len() {
@@ -544,6 +691,50 @@ fn truncate(text: String, max: usize) -> String {
         &text[..cut],
         text.len()
     )
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn parse_click_options(
+    button: Option<&str>,
+    double_click: Option<bool>,
+    modifiers: Option<&[String]>,
+) -> Result<(bool, Option<ClickOptions>), McpError> {
+    let dbl = double_click.unwrap_or(false);
+    let mods = modifiers.unwrap_or(&[]);
+    if !dbl && button.is_none() && mods.is_empty() {
+        return Ok((false, None));
+    }
+    let button = match button {
+        Some(b) => MouseButton::from_str(b)
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+        None => MouseButton::Left,
+    };
+    let modifiers = parse_modifiers(mods)
+        .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+    Ok((
+        dbl,
+        Some(ClickOptions {
+            button,
+            click_count: if dbl { 2 } else { 1 },
+            modifiers,
+            ..Default::default()
+        }),
+    ))
+}
+
+fn validate_resize(width: u32, height: u32) -> Result<(), McpError> {
+    if width == 0 || height == 0 || width > 7680 || height > 4320 {
+        return Err(McpError::invalid_params(
+            format!("resize dimensions must be 1..=7680 x 1..=4320, got {width}x{height}"),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn parse_wait_state(state: Option<&str>) -> Result<WaitState, McpError> {
@@ -816,7 +1007,17 @@ fn format_api_calls(
 
 #[tool_router]
 impl FluxwrightMcp {
-    #[tool(description = "Open a fresh browser context and tab. Pass url to navigate immediately.")]
+    #[tool(
+        title = "Open Browser Context",
+        description = "Open a fresh browser context and tab. Pass url to navigate immediately.",
+        annotations(
+            title = "Open Browser Context",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn open(
         &self,
         Parameters(OpenArgs { url }): Parameters<OpenArgs>,
@@ -840,7 +1041,17 @@ impl FluxwrightMcp {
         Ok(tool_ok("Chromium page ready (about:blank)"))
     }
 
-    #[tool(description = "Navigate the active tab to a URL.")]
+    #[tool(
+        title = "Navigate to URL",
+        description = "Navigate the active tab to a URL.",
+        annotations(
+            title = "Navigate to URL",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn goto(
         &self,
         Parameters(UrlArgs { url }): Parameters<UrlArgs>,
@@ -859,7 +1070,17 @@ impl FluxwrightMcp {
         Ok(tool_ok(format!("navigated to {url}\ntitle: {title}")))
     }
 
-    #[tool(description = "Return the active tab's title.")]
+    #[tool(
+        title = "Get Page Title",
+        description = "Return the active tab's title.",
+        annotations(
+            title = "Get Page Title",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn title(&self) -> Result<CallToolResult, McpError> {
         let tab = match self.active_tab().await {
             Ok(t) => t,
@@ -871,7 +1092,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Return the active tab's raw HTML (truncated). Prefer snapshot() or markdown() first.")]
+    #[tool(
+        title = "Get Page HTML",
+        description = "Return the active tab's raw HTML (truncated). Prefer snapshot() or markdown() first.",
+        annotations(
+            title = "Get Page HTML",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn content(&self) -> Result<CallToolResult, McpError> {
         let tab = match self.active_tab().await {
             Ok(t) => t,
@@ -883,7 +1114,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Capture a compact ARIA accessibility tree with short @eN element refs for click/fill/hover/select (set diff=true for incremental changes).")]
+    #[tool(
+        title = "Accessibility Snapshot",
+        description = "Capture a compact ARIA accessibility tree with short @eN element refs for click/fill/hover/select (set diff=true for incremental changes).",
+        annotations(
+            title = "Accessibility Snapshot",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn snapshot(
         &self,
         Parameters(args): Parameters<SnapshotArgs>,
@@ -928,7 +1169,17 @@ impl FluxwrightMcp {
         Ok(tool_ok(truncate(out, 40_000)))
     }
 
-    #[tool(description = "Extract visible page content (or a matching selector/main landmark) as clean Markdown.")]
+    #[tool(
+        title = "Extract Page Markdown",
+        description = "Extract visible page content (or a matching selector/main landmark) as clean Markdown.",
+        annotations(
+            title = "Extract Page Markdown",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn markdown(
         &self,
         Parameters(args): Parameters<MarkdownArgs>,
@@ -949,22 +1200,57 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Click an element by @eN snapshot ref, CSS, text=, or role= selector.")]
+    #[tool(
+        title = "Click Element",
+        description = "Click an element by @eN snapshot ref, CSS, text=, or role= selector (supports button, double_click, modifiers).",
+        annotations(
+            title = "Click Element",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn click(
         &self,
-        Parameters(SelectorArgs { selector }): Parameters<SelectorArgs>,
+        Parameters(ClickArgs {
+            selector,
+            button,
+            double_click,
+            modifiers,
+        }): Parameters<ClickArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let (dbl, opts) = parse_click_options(
+            button.as_deref(),
+            double_click,
+            modifiers.as_deref(),
+        )?;
         let tab = match self.active_tab().await {
             Ok(t) => t,
             Err(e) => return Ok(tool_err(e)),
         };
-        match tab.page.click(&selector).await {
+        let res = match (dbl, opts) {
+            (true, Some(o)) => tab.page.dblclick(&selector, &o).await,
+            (false, Some(o)) => tab.page.click_with(&selector, &o).await,
+            _ => tab.page.click(&selector).await,
+        };
+        match res {
             Ok(()) => Ok(tool_ok(format!("clicked {selector}"))),
             Err(e) => Ok(tool_err(e)),
         }
     }
 
-    #[tool(description = "Hover over an element by @eN snapshot ref, CSS, text=, or role= selector.")]
+    #[tool(
+        title = "Hover Element",
+        description = "Hover over an element by @eN snapshot ref, CSS, text=, or role= selector.",
+        annotations(
+            title = "Hover Element",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn hover(
         &self,
         Parameters(SelectorArgs { selector }): Parameters<SelectorArgs>,
@@ -979,7 +1265,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Fill an input/textarea by @eN snapshot ref, CSS, text=, or role= selector.")]
+    #[tool(
+        title = "Fill Input",
+        description = "Fill an input/textarea by @eN snapshot ref, CSS, text=, or role= selector.",
+        annotations(
+            title = "Fill Input",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn fill(
         &self,
         Parameters(FillArgs { selector, value }): Parameters<FillArgs>,
@@ -994,7 +1290,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Press a key (e.g. Enter, Tab, Escape), optionally after focusing selector.")]
+    #[tool(
+        title = "Press Key",
+        description = "Press a key (e.g. Enter, Tab, Escape), optionally after focusing selector.",
+        annotations(
+            title = "Press Key",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn press(
         &self,
         Parameters(PressArgs { key, selector }): Parameters<PressArgs>,
@@ -1016,7 +1322,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Select an option in a <select> element by value, label, or 0-based index.")]
+    #[tool(
+        title = "Select Option",
+        description = "Select an option in a <select> element by value, label, or 0-based index.",
+        annotations(
+            title = "Select Option",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn select(
         &self,
         Parameters(SelectArgs {
@@ -1037,7 +1353,73 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Scroll an element into view (with selector) or scroll the viewport by wheel deltas.")]
+    #[tool(
+        title = "Upload Files",
+        description = "Set local files on a file input (<input type=\"file\">) by selector (stdio or FLUXWRIGHT_MCP_ALLOW_FILE_UPLOAD=1).",
+        annotations(
+            title = "Upload Files",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn upload(
+        &self,
+        Parameters(UploadArgs { selector, paths }): Parameters<UploadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !paths.is_empty() && !self.cfg.allow_local_files {
+            return Ok(tool_err(
+                "upload from local filesystem is disabled in --http mode; set FLUXWRIGHT_MCP_ALLOW_FILE_UPLOAD=1 to enable",
+            ));
+        }
+        let tab = match self.active_tab().await {
+            Ok(t) => t,
+            Err(e) => return Ok(tool_err(e)),
+        };
+        let input = FileInput::Paths(paths.iter().map(PathBuf::from).collect());
+        match tab.page.set_input_files(&selector, &input).await {
+            Ok(()) => Ok(tool_ok(format!("set {} file(s) on {selector}", paths.len()))),
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        title = "Drag and Drop",
+        description = "Drag a source element onto a target element by @eN ref or selector.",
+        annotations(
+            title = "Drag and Drop",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn drag(
+        &self,
+        Parameters(DragArgs { source, target }): Parameters<DragArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let tab = match self.active_tab().await {
+            Ok(t) => t,
+            Err(e) => return Ok(tool_err(e)),
+        };
+        match tab.page.drag_and_drop(&source, &target, false).await {
+            Ok(()) => Ok(tool_ok(format!("dragged {source} to {target}"))),
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        title = "Scroll Page or Element",
+        description = "Scroll an element into view (with selector) or scroll the viewport by wheel deltas.",
+        annotations(
+            title = "Scroll Page or Element",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     async fn scroll(
         &self,
         Parameters(ScrollArgs {
@@ -1065,7 +1447,76 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Wait for a selector state (visible, attached, detached, hidden) or URL glob match.")]
+    #[tool(
+        title = "Resize Viewport",
+        description = "Set the active tab's CSS viewport width and height.",
+        annotations(
+            title = "Resize Viewport",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn resize(
+        &self,
+        Parameters(ResizeArgs { width, height }): Parameters<ResizeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        validate_resize(width, height)?;
+        let tab = match self.active_tab().await {
+            Ok(t) => t,
+            Err(e) => return Ok(tool_err(e)),
+        };
+        match tab.page.set_viewport_size(width, height).await {
+            Ok(()) => Ok(tool_ok(format!("resized viewport to {width}x{height}"))),
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        title = "Handle Next Dialog",
+        description = "Configure how the next JavaScript alert/confirm/prompt dialog will be answered (accept or dismiss, with optional prompt text).",
+        annotations(
+            title = "Handle Next Dialog",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn handle_dialog(
+        &self,
+        Parameters(HandleDialogArgs {
+            accept,
+            prompt_text,
+        }): Parameters<HandleDialogArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        *self.next_dialog.lock().unwrap() = Some((accept, prompt_text.clone()));
+        let action = if accept { "accept" } else { "dismiss" };
+        let last = self.last_dialog.lock().unwrap().clone();
+        let mut msg = match &prompt_text {
+            Some(text) if accept => {
+                format!("next dialog armed to {action} with prompt text {text:?}")
+            }
+            _ => format!("next dialog armed to {action}"),
+        };
+        if let Some(prev) = last {
+            msg.push_str(&format!("\nlast dialog: {prev}"));
+        }
+        Ok(tool_ok(msg))
+    }
+
+    #[tool(
+        title = "Wait For Condition",
+        description = "Wait for a selector state (visible, attached, detached, hidden) or URL glob match.",
+        annotations(
+            title = "Wait For Condition",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn wait_for(
         &self,
         Parameters(WaitForArgs {
@@ -1103,7 +1554,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Navigate back in session history on the active tab.")]
+    #[tool(
+        title = "Navigate Back",
+        description = "Navigate back in session history on the active tab.",
+        annotations(
+            title = "Navigate Back",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn back(&self) -> Result<CallToolResult, McpError> {
         let tab = match self.active_tab().await {
             Ok(t) => t,
@@ -1116,7 +1577,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Navigate forward in session history on the active tab.")]
+    #[tool(
+        title = "Navigate Forward",
+        description = "Navigate forward in session history on the active tab.",
+        annotations(
+            title = "Navigate Forward",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn forward(&self) -> Result<CallToolResult, McpError> {
         let tab = match self.active_tab().await {
             Ok(t) => t,
@@ -1129,7 +1600,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Manage tabs in the current browser context: action is list, new, switch, or close.")]
+    #[tool(
+        title = "Manage Tabs",
+        description = "Manage tabs in the current browser context: action is list, new, switch, or close.",
+        annotations(
+            title = "Manage Tabs",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn tabs(
         &self,
         Parameters(TabsArgs { action, index, url }): Parameters<TabsArgs>,
@@ -1158,8 +1639,15 @@ impl FluxwrightMcp {
                         return Ok(tool_err(msg));
                     }
                 }
-                let tab = match Self::create_tab(&mut st, &self.state, &self.engine, self.headless)
-                    .await
+                let tab = match Self::create_tab(
+                    &mut st,
+                    &self.state,
+                    &self.engine,
+                    &self.cfg,
+                    &self.next_dialog,
+                    &self.last_dialog,
+                )
+                .await
                 {
                     Ok(t) => t,
                     Err(e) => return Ok(tool_err(e)),
@@ -1218,7 +1706,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Read recent console messages and uncaught page errors from the active tab.")]
+    #[tool(
+        title = "Read Console Logs",
+        description = "Read recent console messages and uncaught page errors from the active tab.",
+        annotations(
+            title = "Read Console Logs",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn console(
         &self,
         Parameters(ConsoleArgs { limit }): Parameters<ConsoleArgs>,
@@ -1235,7 +1733,17 @@ impl FluxwrightMcp {
         Ok(tool_ok(truncate(out, 20_000)))
     }
 
-    #[tool(description = "Read recent network requests and response statuses/failures captured on the active tab.")]
+    #[tool(
+        title = "Read Network Requests",
+        description = "Read recent network requests and response statuses/failures captured on the active tab.",
+        annotations(
+            title = "Read Network Requests",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn network(
         &self,
         Parameters(NetworkArgs { limit, filter }): Parameters<NetworkArgs>,
@@ -1251,7 +1759,17 @@ impl FluxwrightMcp {
         Ok(tool_ok(truncate(out, 20_000)))
     }
 
-    #[tool(description = "Export captured API calls (XHR/fetch or JSON/GraphQL responses) from the active tab as JSON or shell-escaped curl commands (auth headers redacted by default).")]
+    #[tool(
+        title = "Export API Calls",
+        description = "Export captured API calls (XHR/fetch or JSON/GraphQL responses) from the active tab as JSON or shell-escaped curl commands (auth headers redacted by default).",
+        annotations(
+            title = "Export API Calls",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn export_api_calls(
         &self,
         Parameters(ExportApiCallsArgs {
@@ -1279,7 +1797,17 @@ impl FluxwrightMcp {
         Ok(tool_ok(out))
     }
 
-    #[tool(description = "Evaluate a JavaScript expression in the active tab and return JSON.")]
+    #[tool(
+        title = "Evaluate JavaScript",
+        description = "Evaluate a JavaScript expression in the active tab and return JSON.",
+        annotations(
+            title = "Evaluate JavaScript",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn evaluate(
         &self,
         Parameters(EvalArgs { expression }): Parameters<EvalArgs>,
@@ -1294,7 +1822,17 @@ impl FluxwrightMcp {
         }
     }
 
-    #[tool(description = "Take a PNG screenshot of the active tab (viewport by default, or full_page=true; annotate=true overlays @eN labels).")]
+    #[tool(
+        title = "Take Screenshot",
+        description = "Take a PNG screenshot of the active tab (viewport by default, or full_page=true; annotate=true overlays @eN labels).",
+        annotations(
+            title = "Take Screenshot",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn screenshot(
         &self,
         Parameters(ScreenshotArgs { full_page, annotate }): Parameters<ScreenshotArgs>,
@@ -1319,13 +1857,25 @@ impl FluxwrightMcp {
         )]))
     }
 
-    #[tool(description = "Close all tabs and destroy the current browser context.")]
+    #[tool(
+        title = "Close Browser Context",
+        description = "Close all tabs and destroy the current browser context.",
+        annotations(
+            title = "Close Browser Context",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn close(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().await;
         st.context_gen += 1;
         st.tabs.clear();
         st.context = None;
         st.active = 0;
+        *self.next_dialog.lock().unwrap() = None;
+        *self.last_dialog.lock().unwrap() = None;
         Ok(tool_ok("page closed"))
     }
 }
@@ -1337,10 +1887,11 @@ impl ServerHandler for FluxwrightMcp {
             .with_server_info(Implementation::new("fluxwright-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Fluxwright Chromium fleet. Tools: open, goto, title, content, snapshot, markdown, \
-                 click, hover, fill, press, select, scroll, wait_for, back, forward, tabs, \
-                 console, network, export_api_calls, evaluate, screenshot, close. \
+                 click, hover, fill, press, select, upload, drag, scroll, resize, handle_dialog, \
+                 wait_for, back, forward, tabs, console, network, export_api_calls, evaluate, \
+                 screenshot, close. \
                  Each open() starts a fresh browser context. Use snapshot() for @eN (or @eN@rK) element refs \
-                 (pass @eN or @eN@rK as selector in click/hover/fill/press/select/scroll/wait_for) and \
+                 (pass @eN or @eN@rK as selector in click/hover/fill/press/select/upload/drag/scroll/wait_for) and \
                  markdown() for clean text extraction before falling back to content() or screenshot().",
             )
     }
@@ -1464,13 +2015,13 @@ async fn healthz() -> Response {
 
 fn build_http_router(
     engine_cell: Arc<OnceCell<BrowserEngine>>,
-    headless: bool,
+    cfg: McpRuntimeConfig,
     session_manager: Arc<LocalSessionManager>,
     http_config: StreamableHttpServerConfig,
     expected_token: Option<ExpectedToken>,
 ) -> Router {
     let mcp_service = StreamableHttpService::new(
-        move || Ok::<_, std::io::Error>(FluxwrightMcp::with_engine(Arc::clone(&engine_cell), headless)),
+        move || Ok::<_, std::io::Error>(FluxwrightMcp::with_engine(Arc::clone(&engine_cell), cfg.clone())),
         session_manager,
         http_config,
     );
@@ -1511,9 +2062,13 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-async fn run_stdio(headless: bool) -> Result<()> {
-    tracing::info!(headless, "fluxwright MCP on stdio");
-    let mcp = FluxwrightMcp::new(headless);
+async fn run_stdio(cfg: McpRuntimeConfig) -> Result<()> {
+    tracing::info!(
+        headless = cfg.headless,
+        cdp_endpoint = cfg.cdp_endpoint.as_deref().unwrap_or("local"),
+        "fluxwright MCP on stdio"
+    );
+    let mcp = FluxwrightMcp::new(cfg);
     let state = Arc::clone(&mcp.state);
     let engine_cell = Arc::clone(&mcp.engine);
     let service = mcp
@@ -1536,7 +2091,11 @@ async fn run_stdio(headless: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_http(addr: SocketAddr, allow_unauthenticated: bool, headless: bool) -> Result<()> {
+async fn run_http(
+    addr: SocketAddr,
+    allow_unauthenticated: bool,
+    cfg: McpRuntimeConfig,
+) -> Result<()> {
     let raw_token = std::env::var("FLUXWRIGHT_MCP_TOKEN").ok();
     let expected_token = validate_http_security(addr, raw_token.as_deref(), allow_unauthenticated)?;
 
@@ -1548,10 +2107,11 @@ async fn run_http(addr: SocketAddr, allow_unauthenticated: bool, headless: bool)
     let http_config = build_http_server_config(bound);
     let ct = http_config.cancellation_token.clone();
     let auth_enabled = expected_token.is_some();
+    let headless = cfg.headless;
 
     let app = build_http_router(
         Arc::clone(&engine_cell),
-        headless,
+        cfg,
         Arc::clone(&session_manager),
         http_config,
         expected_token,
@@ -1607,14 +2167,28 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .init();
 
-    let headless = std::env::var("FLUXWRIGHT_HEADLESS")
-        .ok()
-        .filter(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .is_some();
+    let headless = cli.headless || env_truthy("FLUXWRIGHT_HEADLESS");
+    let cdp_endpoint = cli
+        .cdp_endpoint
+        .or_else(|| std::env::var("FLUXWRIGHT_CDP_ENDPOINT").ok().filter(|s| !s.is_empty()));
 
     match cli.http {
-        Some(addr) => run_http(addr, cli.allow_unauthenticated, headless).await,
-        None => run_stdio(headless).await,
+        Some(addr) => {
+            let cfg = McpRuntimeConfig {
+                headless,
+                cdp_endpoint,
+                allow_local_files: env_truthy("FLUXWRIGHT_MCP_ALLOW_FILE_UPLOAD"),
+            };
+            run_http(addr, cli.allow_unauthenticated, cfg).await
+        }
+        None => {
+            let cfg = McpRuntimeConfig {
+                headless,
+                cdp_endpoint,
+                allow_local_files: true,
+            };
+            run_stdio(cfg).await
+        }
     }
 }
 
@@ -2059,8 +2633,12 @@ mod tests {
         let ct = cfg.cancellation_token.clone();
         let sessions = Arc::new(LocalSessionManager::default());
         let app = build_http_router(
-            Arc::new(OnceCell::new()),
-            true,
+            Arc::clone(&engine_cell()),
+            McpRuntimeConfig {
+                headless: true,
+                cdp_endpoint: None,
+                allow_local_files: false,
+            },
             Arc::clone(&sessions),
             cfg,
             token.map(|t| ExpectedToken::new(t.to_owned())),
@@ -2068,6 +2646,10 @@ mod tests {
         let mut shutdown_cfg = StreamableHttpServerConfig::default();
         shutdown_cfg.cancellation_token = ct;
         (app, sessions, shutdown_cfg)
+    }
+
+    fn engine_cell() -> Arc<OnceCell<BrowserEngine>> {
+        Arc::new(OnceCell::new())
     }
 
     fn init_body() -> axum::body::Body {
@@ -2310,7 +2892,7 @@ mod tests {
             .unwrap();
         let list_json = parse_first_sse_json(&list_bytes);
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 26);
         assert!(tools.iter().any(|t| t["name"] == "export_api_calls"));
 
         let sid: Arc<str> = Arc::from(session_id.as_str());
@@ -2361,14 +2943,68 @@ mod tests {
     #[test]
     fn http_sessions_isolate_state_and_share_engine_cell() {
         let engine = Arc::new(OnceCell::new());
-        let a = FluxwrightMcp::with_engine(Arc::clone(&engine), true);
-        let b = FluxwrightMcp::with_engine(Arc::clone(&engine), true);
+        let cfg = McpRuntimeConfig {
+            headless: true,
+            cdp_endpoint: None,
+            allow_local_files: false,
+        };
+        let a = FluxwrightMcp::with_engine(Arc::clone(&engine), cfg.clone());
+        let b = FluxwrightMcp::with_engine(Arc::clone(&engine), cfg);
         assert!(!Arc::ptr_eq(&a.state, &b.state));
         assert!(Arc::ptr_eq(&a.engine, &b.engine));
 
         let weak_a = Arc::downgrade(&a.state);
         drop(a);
         assert!(weak_a.upgrade().is_none());
+    }
+
+    #[test]
+    fn click_options_and_resize_validation() {
+        assert!(matches!(parse_click_options(None, None, None), Ok((false, None))));
+        let mods = vec!["Shift".to_string(), "ControlOrMeta".to_string()];
+        let (dbl, opts) = parse_click_options(Some("right"), Some(true), Some(&mods)).unwrap();
+        let opts = opts.expect("custom click options");
+        assert!(dbl);
+        assert_eq!(opts.button, MouseButton::Right);
+        assert_eq!(opts.click_count, 2);
+        assert!(opts.modifiers != 0);
+
+        assert!(parse_click_options(Some("sideways"), None, None).is_err());
+        assert!(parse_click_options(None, None, Some(&["Hyper".to_string()])).is_err());
+
+        assert!(validate_resize(1280, 720).is_ok());
+        assert!(validate_resize(0, 720).is_err());
+        assert!(validate_resize(8000, 720).is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_is_blocked_in_http_mode_and_dialog_rule_arms() {
+        let mcp = FluxwrightMcp::new(McpRuntimeConfig {
+            headless: true,
+            cdp_endpoint: None,
+            allow_local_files: false,
+        });
+        let res = mcp
+            .upload(Parameters(UploadArgs {
+                selector: "input[type=file]".into(),
+                paths: vec!["/etc/passwd".into()],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+
+        let dlg = mcp
+            .handle_dialog(Parameters(HandleDialogArgs {
+                accept: true,
+                prompt_text: Some("yes".into()),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(dlg.is_error, Some(true));
+        assert_eq!(
+            *mcp.next_dialog.lock().unwrap(),
+            Some((true, Some("yes".into())))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2466,25 +3102,29 @@ mod tests {
             "close",
             "console",
             "content",
+            "drag",
             "evaluate",
             "export_api_calls",
             "fill",
             "forward",
             "goto",
+            "handle_dialog",
             "hover",
             "markdown",
             "network",
             "open",
             "press",
+            "resize",
             "screenshot",
             "scroll",
             "select",
             "snapshot",
             "tabs",
             "title",
+            "upload",
             "wait_for",
         ];
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 26);
         assert_eq!(names, expected_names);
 
         let by_name: BTreeMap<&str, &serde_json::Value> = tools
@@ -2494,10 +3134,22 @@ mod tests {
 
         for (name, tool) in &by_name {
             assert!(
+                tool["title"].as_str().is_some_and(|t| !t.trim().is_empty()),
+                "tool `{name}` must have a non-empty title"
+            );
+            assert!(
                 tool["description"]
                     .as_str()
                     .is_some_and(|d| !d.trim().is_empty()),
                 "tool `{name}` must have a non-empty description"
+            );
+            assert!(
+                tool["annotations"]["readOnlyHint"].is_boolean(),
+                "tool `{name}` must declare annotations.readOnlyHint"
+            );
+            assert!(
+                tool["annotations"]["destructiveHint"].is_boolean(),
+                "tool `{name}` must declare annotations.destructiveHint"
             );
             assert_eq!(
                 tool["inputSchema"]["type"].as_str(),
@@ -2528,8 +3180,12 @@ mod tests {
                     "selector",
                 ],
             ),
-            ("click", &["selector"]),
+            ("click", &["button", "double_click", "modifiers", "selector"]),
             ("fill", &["selector", "value"]),
+            ("upload", &["paths", "selector"]),
+            ("drag", &["source", "target"]),
+            ("resize", &["height", "width"]),
+            ("handle_dialog", &["accept", "prompt_text"]),
             (
                 "export_api_calls",
                 &["filter", "format", "include_auth", "limit"],
