@@ -38,7 +38,7 @@ cargo install --git https://github.com/harshit-d3v/fluxwright fluxwright-mcp
 
 Prebuilt archives are also available on [GitHub Releases](https://github.com/harshit-d3v/fluxwright/releases).
 
-Chrome must be installed. Visible window by default; pass `--headless` or set `FLUXWRIGHT_HEADLESS=1` for headless mode. Pass `--cdp-endpoint <URL>` (or set `FLUXWRIGHT_CDP_ENDPOINT`) to attach to an existing Chrome DevTools session instead of launching a new Chrome process.
+Chrome must be installed. Visible window by default; pass `--headless` or set `FLUXWRIGHT_HEADLESS=1` for headless mode. Pass `--no-sandbox` (or set `FLUXWRIGHT_NO_SANDBOX=1`) in containers and restricted sandboxes. Pass `--cdp-endpoint <URL>` (or set `FLUXWRIGHT_CDP_ENDPOINT`) to attach to an existing Chrome DevTools session instead of launching a new Chrome process.
 
 ## Claude Desktop
 
