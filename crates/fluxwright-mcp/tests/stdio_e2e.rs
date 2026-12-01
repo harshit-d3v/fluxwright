@@ -29,8 +29,16 @@ struct McpClient {
 
 impl McpClient {
     fn spawn() -> Self {
+        Self::spawn_with(&[], &[])
+    }
+
+    /// Like `spawn`, plus extra arguments and environment variables.
+    fn spawn_with(args: &[&str], envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fluxwright-mcp"));
-        cmd.env("FLUXWRIGHT_NO_SANDBOX", "1").env("FLUXWRIGHT_HEADLESS", "1");
+        cmd.args(args)
+            .env("FLUXWRIGHT_NO_SANDBOX", "1")
+            .env("FLUXWRIGHT_HEADLESS", "1")
+            .envs(envs.iter().copied());
         Self::start(cmd)
     }
 
@@ -201,6 +209,22 @@ impl McpClient {
             .as_str()
             .unwrap_or_else(|| panic!("expected error text content for tool {name}: {result}"))
             .to_string()
+    }
+
+    async fn initialize(&mut self, id: u64) {
+        let init = self
+            .request(
+                id,
+                "initialize",
+                Some(json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "fluxwright-stdio-e2e", "version": "0.1.0" },
+                })),
+            )
+            .await;
+        assert_eq!(init["result"]["serverInfo"]["name"], json!("fluxwright-mcp"), "{init}");
+        self.send_notification("notifications/initialized").await;
     }
 
     async fn shutdown_cleanly(mut self) {
@@ -951,4 +975,88 @@ async fn mcp_stdio_e2e_remaining_tools_with_cli_flags() {
     let closed = client.call_tool(seq, "close", json!({})).await;
     assert!(closed.contains("page closed"), "{closed}");
     client.shutdown_cleanly().await;
+}
+
+/// The raw HTTP response for GET `path` on a local server.
+async fn http_get(addr: &str, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .expect("write HTTP request");
+    let mut buf = Vec::new();
+    // Chrome's DevTools HTTP server may hold the socket open after the body.
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// One MCP session against an attached browser: the page it opens must show up in that
+/// browser's own target list, which a browser the server launched itself would not do.
+async fn assert_drives_external_browser(mut client: McpClient, page_url: &str, devtools: &str) {
+    client.initialize(1).await;
+    let _ = client.call_tool(2, "open", json!({})).await;
+    let navigated = client.call_tool(3, "goto", json!({ "url": page_url })).await;
+    assert!(navigated.contains("MCP Stdio E2E"), "{navigated}");
+    let targets = http_get(devtools, "/json/list").await;
+    assert!(
+        targets.contains(page_url),
+        "page is not in the external browser's targets:\n{targets}"
+    );
+    let closed = client.call_tool(4, "close", json!({})).await;
+    assert!(closed.contains("page closed"), "{closed}");
+    client.shutdown_cleanly().await;
+}
+
+/// `--cdp-endpoint` and FLUXWRIGHT_CDP_ENDPOINT attach to a browser started elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_e2e_attaches_over_cdp_endpoint() {
+    let (base_url, _server_guard) = spawn_fixture_server().await;
+    let chrome =
+        benchmark_server::DebuggableChrome::start(&fluxwright::find_browser(true).expect("find Chrome"))
+            .await;
+    let ws = chrome.ws_url.clone();
+    let devtools = ws
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .expect("host:port in the DevTools URL")
+        .to_string();
+    // A URL per session, so a page the first session left behind cannot pass the second check.
+    assert_drives_external_browser(
+        McpClient::spawn_with(&["--cdp-endpoint", ws.as_str()], &[]),
+        &format!("{base_url}?via=flag"),
+        &devtools,
+    )
+    .await;
+    assert_drives_external_browser(
+        McpClient::spawn_with(&[], &[("FLUXWRIGHT_CDP_ENDPOINT", ws.as_str())]),
+        &format!("{base_url}?via=env"),
+        &devtools,
+    )
+    .await;
+    drop(chrome);
+}
+
+/// URLs other than http(s) are refused unless FLUXWRIGHT_MCP_ANY_URL is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_e2e_any_url_lifts_url_rules() {
+    let page = "data:text/html,<title>Any URL</title>";
+
+    let mut guarded = McpClient::spawn();
+    guarded.initialize(1).await;
+    let _ = guarded.call_tool(2, "open", json!({})).await;
+    let refused = guarded
+        .call_tool_expect_error(3, "goto", json!({ "url": page }))
+        .await;
+    assert!(refused.contains("only http and https URLs are allowed"), "{refused}");
+    guarded.shutdown_cleanly().await;
+
+    let mut open = McpClient::spawn_with(&[], &[("FLUXWRIGHT_MCP_ANY_URL", "1")]);
+    open.initialize(1).await;
+    let _ = open.call_tool(2, "open", json!({})).await;
+    let navigated = open.call_tool(3, "goto", json!({ "url": page })).await;
+    assert!(navigated.contains("Any URL"), "{navigated}");
+    open.shutdown_cleanly().await;
 }
