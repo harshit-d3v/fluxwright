@@ -226,7 +226,7 @@ fn validate_soak_record(rec: &Record, max_slope_mb_per_hour: f64) -> Result<(), 
 }
 
 fn snapshot() -> System {
-    let mut sys = System::new();
+    let mut sys = System::new().expect("sysinfo System");
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys
 }
@@ -307,7 +307,7 @@ impl Watch {
         let thread = std::thread::spawn(move || {
             let (mut peak, mut killed, mut seen, mut samples) =
                 (0u64, 0u32, HashSet::new(), Vec::new());
-            let mut sys = System::new();
+            let mut sys = System::new().expect("sysinfo System");
             let logical_cores = std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
                 .unwrap_or(1.0);
