@@ -458,6 +458,11 @@ async fn captures_failure_screenshot_on_step_timeout() {
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
     let server = server().await;
 
+    // Start the browser first: the 1.5 s deadline counts queue time, and a cold Chrome start on a
+    // slow runner (macOS) used it all before the job had a page, which leaves no evidence.
+    let warm = submit(&server, json!({ "steps": [{ "action": "title" }] })).await;
+    assert_eq!(finish(&server, warm).await.status, JobStatus::Succeeded);
+
     let submitted = submit(
         &server,
         json!({
@@ -479,7 +484,12 @@ async fn captures_failure_screenshot_on_step_timeout() {
     );
 
     // Verify failure evidence captured screenshot on timeout
-    let evidence = job.evidence().expect("failure evidence should be present on timeout");
+    let evidence = job.evidence().unwrap_or_else(|| {
+        panic!(
+            "failure evidence should be present on timeout (attempts={}, started_at={:?}, step_index={:?})",
+            job.attempts, job.started_at, job.step_index
+        )
+    });
     let screenshot_b64 = evidence.screenshot.as_ref().expect("screenshot must be captured on timeout");
     assert!(
         screenshot_b64.starts_with("iVBOR"),
