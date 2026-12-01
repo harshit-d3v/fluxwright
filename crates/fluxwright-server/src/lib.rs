@@ -1392,7 +1392,11 @@ pub(crate) async fn execute_job(
         JobPriority::Normal => "normal",
         JobPriority::High => "high",
     };
-    let mut options = request.options();
+    // An attempt may run EVIDENCE_GRACE past the deadline, which run_with_evidence_grace allows
+    // only once a page took the job; the engine's own per-attempt timeout must not end it first.
+    let mut options = request
+        .options()
+        .timeout(timeout.saturating_add(EVIDENCE_GRACE));
     options.retries = remaining_retries(request.retries, initial_attempts);
     let steps = Arc::new(request.steps);
     let attempt_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1426,6 +1430,11 @@ pub(crate) async fn execute_job(
                 let attempt_count = attempt_count.clone();
                 let trace_id = trace_ctx.trace_id.clone();
                 async move {
+                    // A retry (after a browser crash) that starts in the grace would replace the
+                    // failed attempt's evidence with a blank page's: end it instead.
+                    if start_instant.elapsed() >= timeout {
+                        return Err(fluxwright::Error::JobTimeout);
+                    }
                     let n = attempt_count.fetch_add(1, Ordering::Relaxed);
                     let total_attempts = if n == 0 && initial_attempts > 0 {
                         initial_attempts

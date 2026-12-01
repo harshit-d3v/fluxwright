@@ -5868,3 +5868,30 @@ async fn cancellation_and_shutdown_audit() {
 
     slow_task.abort();
 }
+
+/// A job may run EVIDENCE_GRACE past its deadline to record failure evidence, but only once a
+/// page took it: a job still queued at its deadline fails then.
+#[tokio::test]
+async fn evidence_grace_applies_only_once_a_job_started() {
+    use std::sync::atomic::AtomicBool;
+    let deadline = Duration::from_millis(100);
+    let finishes_in_grace = || async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok::<_, fluxwright::Error>(())
+    };
+
+    let queued = AtomicBool::new(false);
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, &queued, finishes_in_grace()).await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "a queued job gets no grace");
+
+    let started = AtomicBool::new(true);
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, &started, finishes_in_grace()).await;
+    assert!(res.is_ok(), "a started job may finish during the grace");
+
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, &started, async {
+        tokio::time::sleep(deadline + EVIDENCE_GRACE + Duration::from_millis(200)).await;
+        Ok::<_, fluxwright::Error>(())
+    })
+    .await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "but not past it");
+}
