@@ -625,10 +625,6 @@ class Locator(_Finders):
         """Calls the JavaScript function ``expression`` with the element and ``arg``."""
         return _run(self._impl.evaluate, expression, arg, timeout=timeout)
 
-    def evaluate_all(self, expression: str, arg: Any = None) -> Any:
-        """Calls the JavaScript function ``expression`` with all matched elements and ``arg``."""
-        return _run(self._impl.evaluate_all, expression, arg)
-
     def dispatch_event(
         self,
         type: str,
@@ -675,9 +671,6 @@ class Locator(_Finders):
 
     def or_(self, locator: Locator) -> Locator:
         return Locator(self._impl.or_(_native_loc(locator)), self._page_ref)
-
-    def frame_locator(self, selector: str) -> FrameLocator:
-        return FrameLocator(self._impl.frame_locator(selector), self._page_ref)
 
 
 class FrameLocator(_Finders):
