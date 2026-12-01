@@ -1060,3 +1060,18 @@ async fn mcp_stdio_e2e_any_url_lifts_url_rules() {
     assert!(navigated.contains("Any URL"), "{navigated}");
     open.shutdown_cleanly().await;
 }
+
+/// Chrome's sandbox stays on without `--no-sandbox`; every other automated run turns it off.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_e2e_launches_with_the_sandbox_on() {
+    let (base_url, _server_guard) = spawn_fixture_server().await;
+    let mut client = McpClient::spawn_with_flags(&["--headless"]);
+    client.initialize(1).await;
+    let opened = client.call_tool(2, "open", json!({})).await;
+    assert!(opened.contains("Chromium page ready"), "{opened}");
+    let navigated = client.call_tool(3, "goto", json!({ "url": base_url })).await;
+    assert!(navigated.contains("MCP Stdio E2E"), "{navigated}");
+    let closed = client.call_tool(4, "close", json!({})).await;
+    assert!(closed.contains("page closed"), "{closed}");
+    client.shutdown_cleanly().await;
+}
