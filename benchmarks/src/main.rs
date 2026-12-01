@@ -94,6 +94,9 @@ struct Record {
     /// Soak only: post-warmup linear regression RSS growth slope in MB/hour.
     #[serde(default)]
     rss_slope_mb_per_hour: Option<f64>,
+    /// Soak only: why jobs failed, as "<count>x <error>", most frequent first (at most 10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failure_reasons: Vec<String>,
     os: String,
     arch: String,
     chrome: Option<String>,
@@ -199,8 +202,13 @@ fn validate_soak_record(rec: &Record, max_slope_mb_per_hour: f64) -> Result<(), 
     }
     if rec.failure_rate > 0.0 || !rec.failure_rate.is_finite() {
         violations.push(format!(
-            "failure_rate={:.4}% (expected 0.0%)",
-            rec.failure_rate * 100.0
+            "failure_rate={:.4}% (expected 0.0%; {})",
+            rec.failure_rate * 100.0,
+            if rec.failure_reasons.is_empty() {
+                "no reasons recorded".to_string()
+            } else {
+                rec.failure_reasons.join("; ")
+            }
         ));
     }
     if let Some(slope) = rec.rss_slope_mb_per_hour {
@@ -563,6 +571,9 @@ fn print_table(records: &[Record]) {
                 "soak diagnostics ({}): rss_slope={slope}, leaked_temp_dirs={}, open_fds={fds}",
                 r.scenario, r.leaked_temp_dirs
             );
+            for reason in &r.failure_reasons {
+                println!("soak failure ({}): {reason}", r.scenario);
+            }
         }
     }
     println!();
@@ -703,6 +714,7 @@ async fn run_fluxwright(
         open_fds_start: None,
         open_fds_end: None,
         rss_slope_mb_per_hour: None,
+        failure_reasons: Vec::new(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         chrome: chrome.map(|p| p.display().to_string()),
@@ -733,13 +745,15 @@ async fn run_soak(
     let watch = Watch::start(std::process::id(), chaos);
     let deadline = Instant::now() + Duration::from_secs(minutes * 60);
     let (mut jobs, mut failures) = (0u32, 0u32);
+    // A failure rate alone could not say what failed (1 or 2 jobs in about 30,000 under chaos).
+    let mut reasons: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut latencies = Vec::new();
     let start = Instant::now();
     while Instant::now() < deadline {
         let url = url.to_string();
         jobs += 1;
         let t0 = Instant::now();
-        let ok = engine
+        let outcome = engine
             .run(JobOptions::default(), move |page| {
                 let url = url.clone();
                 async move {
@@ -747,13 +761,20 @@ async fn run_soak(
                     Ok(())
                 }
             })
-            .await
-            .is_ok();
+            .await;
         latencies.push(t0.elapsed().as_millis());
-        if !ok {
+        if let Err(err) = outcome {
             failures += 1;
+            *reasons.entry(err.to_string()).or_default() += 1;
         }
     }
+    let mut reasons: Vec<(String, u32)> = reasons.into_iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let failure_reasons: Vec<String> = reasons
+        .into_iter()
+        .take(10)
+        .map(|(message, count)| format!("{count}x {message}"))
+        .collect();
     let duration = start.elapsed();
     latencies.sort();
     let p50 = percentile(&latencies, 50);
@@ -784,6 +805,7 @@ async fn run_soak(
         open_fds_start,
         open_fds_end,
         rss_slope_mb_per_hour: None,
+        failure_reasons,
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         chrome: chrome.map(|p| p.display().to_string()),
@@ -942,6 +964,7 @@ mod tests {
             open_fds_start: Some(24),
             open_fds_end: Some(28),
             rss_slope_mb_per_hour: Some(10.0),
+            failure_reasons: Vec::new(),
             os: "linux".into(),
             arch: "x86_64".into(),
             chrome: None,
@@ -970,6 +993,10 @@ mod tests {
         assert!(validate_soak_record(&failed_jobs, 50.0)
             .unwrap_err()
             .contains("failure_rate="));
+        failed_jobs.failure_reasons = vec!["2x browser crashed".into()];
+        assert!(validate_soak_record(&failed_jobs, 50.0)
+            .unwrap_err()
+            .contains("2x browser crashed"));
 
         let mut steep_slope = base.clone();
         steep_slope.rss_slope_mb_per_hour = Some(75.5);

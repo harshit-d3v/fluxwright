@@ -1859,10 +1859,6 @@ class Locator(_AsyncFinders):
         """Calls the JavaScript function ``expression`` with the element and ``arg``."""
         return await self._trace("evaluate", lambda: self._impl.evaluate(expression, arg, timeout=timeout))
 
-    async def evaluate_all(self, expression: str, arg: Any = None) -> Any:
-        """Calls the JavaScript function ``expression`` with all matched elements and ``arg``."""
-        return await self._trace("evaluate_all", lambda: self._impl.evaluate_all(expression, arg))  # type: ignore[attr-defined]
-
     async def dispatch_event(
         self,
         type: str,
@@ -1928,9 +1924,6 @@ class Locator(_AsyncFinders):
 
     def or_(self, locator: Locator) -> Locator:
         return Locator(self._impl.or_(_native_loc(locator)), self._page_ref)
-
-    def frame_locator(self, selector: str) -> FrameLocator:
-        return FrameLocator(self._impl.frame_locator(selector), self._page_ref)  # type: ignore[attr-defined]
 
 
 class FrameLocator(_AsyncFinders):
