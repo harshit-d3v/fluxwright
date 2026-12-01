@@ -112,6 +112,10 @@ jobs:
       - name: Test
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace -- --test-threads=1
+      # The runner image ships Firefox; the test is #[ignore]d elsewhere because it needs one.
+      - name: Firefox over WebDriver BiDi
+        if: needs.changes.outputs.rust == 'true'
+        run: FLUXWRIGHT_FIREFOX="$(command -v firefox)" cargo test -p fluxwright-bidi -- --ignored
 
   # The CLI, MCP and HTTP server crates on Windows and macOS (the rust job above covers Linux);
   # the bindings jobs never build them. Each package is its own step and runs even when an

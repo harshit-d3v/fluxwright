@@ -1,0 +1,366 @@
+//! WebDriver BiDi client for a stock Firefox, with no geckodriver: launch Firefox, open a BiDi
+//! session over its WebSocket, and send commands. The first step toward a Firefox backend; the
+//! engine does not use it yet. Tested on Linux.
+//!
+//! Message shapes follow what Firefox 160 sent (draft PR #193): `script.evaluate` needs
+//! `awaitPromise`, and an exception the script threw is a *successful* reply whose
+//! `result.type` is `"exception"`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("launching Firefox: {0}")]
+    Launch(String),
+    #[error("BiDi WebSocket: {0}")]
+    Socket(String),
+    #[error("{method} failed: {error}: {message}")]
+    Command {
+        method: String,
+        error: String,
+        message: String,
+    },
+    #[error("evaluation threw: {0}")]
+    Evaluation(String),
+    #[error("{0} timed out")]
+    Timeout(String),
+    #[error("BiDi connection closed")]
+    Closed,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A Firefox process serving WebDriver BiDi on a loopback port, with a throwaway profile.
+pub struct Firefox {
+    child: Child,
+    ws_url: String,
+    /// Named like the engine's Chrome profiles, so a crashed run's folder is swept later.
+    profile: tempfile::TempDir,
+}
+
+impl Firefox {
+    /// Starts `exe` and waits for the line it prints on stderr with its BiDi WebSocket URL
+    /// (`WebDriver BiDi listening on ws://127.0.0.1:<port>`; port 0 picks a free one).
+    pub async fn launch(exe: &Path, headless: bool) -> Result<Self> {
+        let profile = tempfile::Builder::new()
+            .prefix(&format!("fluxwright-{}-firefox-", std::process::id()))
+            .tempdir()
+            .map_err(|e| Error::Launch(format!("profile folder: {e}")))?;
+        let mut cmd = Command::new(exe);
+        if headless {
+            cmd.arg("--headless");
+        }
+        cmd.arg("--remote-debugging-port=0")
+            .arg("--profile")
+            .arg(profile.path())
+            .arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Launch(format!("{}: {e}", exe.display())))?;
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let mut lines = BufReader::new(stderr).lines();
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(LAUNCH_TIMEOUT, async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = line.strip_prefix("WebDriver BiDi listening on ") {
+                    return Some(url.trim().to_string());
+                }
+                seen.push(line);
+            }
+            None
+        })
+        .await;
+        let ws_url = match found {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                return Err(Error::Launch(format!(
+                    "Firefox exited before BiDi started: {}",
+                    seen.join(" | ")
+                )))
+            }
+            Err(_) => {
+                return Err(Error::Launch(format!(
+                    "no BiDi WebSocket within {} s: {}",
+                    LAUNCH_TIMEOUT.as_secs(),
+                    seen.join(" | ")
+                )))
+            }
+        };
+        // Keep reading stderr: a full pipe would block Firefox.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        Ok(Self {
+            child,
+            ws_url,
+            profile,
+        })
+    }
+
+    /// The `ws://` URL of Firefox's BiDi server.
+    pub fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    /// Ends Firefox, then removes its profile. Dropping a `Firefox` also kills it.
+    pub async fn close(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.profile.close();
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+
+/// A WebDriver BiDi session on one WebSocket connection.
+pub struct Session {
+    out: mpsc::UnboundedSender<Message>,
+    pending: Pending,
+    next_id: AtomicU64,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Session {
+    /// Opens `<ws_url>/session` and starts a session (`session.new`). The handshake carries no
+    /// Origin header, which Firefox would refuse.
+    pub async fn connect(ws_url: &str) -> Result<Self> {
+        let (socket, _) = tokio_tungstenite::connect_async(format!("{ws_url}/session"))
+            .await
+            .map_err(|e| Error::Socket(e.to_string()))?;
+        let (mut sink, mut source) = socket.split();
+        let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if sink.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let pending: Pending = Arc::default();
+        let routes = pending.clone();
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(msg)) = source.next().await {
+                let Message::Text(text) = msg else { continue };
+                let Ok(reply) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                // Events carry no id, and nothing uses them yet.
+                let Some(id) = reply.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let waiter = routes.lock().unwrap().remove(&id);
+                if let Some(tx) = waiter {
+                    let _ = tx.send(reply);
+                }
+            }
+            // Dropping the senders fails every waiting command with `Closed`.
+            routes.lock().unwrap().clear();
+        });
+        let session = Self {
+            out,
+            pending,
+            next_id: AtomicU64::new(1),
+            tasks: [writer, reader],
+        };
+        session
+            .send("session.new", json!({ "capabilities": {} }))
+            .await?;
+        Ok(session)
+    }
+
+    /// Sends a command and returns its `result`; an error reply is `Error::Command`.
+    pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let msg = json!({ "id": id, "method": method, "params": params });
+        if self
+            .out
+            .send(Message::Text(msg.to_string().into()))
+            .is_err()
+        {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(Error::Closed);
+        }
+        let reply = match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => return Err(Error::Closed),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(Error::Timeout(method.to_string()));
+            }
+        };
+        if reply["type"] == "success" {
+            return Ok(reply["result"].clone());
+        }
+        Err(Error::Command {
+            method: method.to_string(),
+            error: reply["error"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+            message: reply["message"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+
+    /// The first top-level browsing context: Firefox's initial tab.
+    pub async fn first_context(&self) -> Result<String> {
+        let tree = self.send("browsingContext.getTree", json!({})).await?;
+        tree["contexts"][0]["context"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Command {
+                method: "browsingContext.getTree".into(),
+                error: "no browsing context".into(),
+                message: tree.to_string(),
+            })
+    }
+
+    /// Navigates `context` to `url` and waits for its load event.
+    pub async fn navigate(&self, context: &str, url: &str) -> Result<()> {
+        self.send(
+            "browsingContext.navigate",
+            json!({ "context": context, "url": url, "wait": "complete" }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Evaluates `expression` in `context`, awaiting a promise, and returns its value as JSON.
+    /// An exception the script threw is `Error::Evaluation` with its text.
+    pub async fn evaluate(&self, context: &str, expression: &str) -> Result<Value> {
+        let res = self
+            .send(
+                "script.evaluate",
+                json!({
+                    "expression": expression,
+                    "target": { "context": context },
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if res["type"] == "exception" {
+            let text = res["exceptionDetails"]["text"]
+                .as_str()
+                .unwrap_or("exception");
+            return Err(Error::Evaluation(text.to_string()));
+        }
+        Ok(remote_value_to_json(&res["result"]))
+    }
+
+    /// A PNG of `context`'s viewport.
+    pub async fn screenshot(&self, context: &str) -> Result<Vec<u8>> {
+        let res = self
+            .send(
+                "browsingContext.captureScreenshot",
+                json!({ "context": context }),
+            )
+            .await?;
+        base64::engine::general_purpose::STANDARD
+            .decode(res["data"].as_str().unwrap_or_default())
+            .map_err(|e| Error::Command {
+                method: "browsingContext.captureScreenshot".into(),
+                error: "invalid base64".into(),
+                message: e.to_string(),
+            })
+    }
+
+    /// Ends the session (`session.end`); Firefox keeps running.
+    pub async fn end(&self) -> Result<()> {
+        self.send("session.end", json!({})).await.map(drop)
+    }
+}
+
+/// A BiDi `RemoteValue` as JSON, the way `JSON.stringify` sees it: primitives, arrays (and
+/// sets), objects (and maps, keyed by their string form). What JSON lacks (NaN, Infinity,
+/// undefined) becomes null; values JSON cannot hold (nodes, functions, promises) become their
+/// type name.
+pub fn remote_value_to_json(v: &Value) -> Value {
+    let items = |v: &Value| v["value"].as_array().cloned().unwrap_or_default();
+    match v["type"].as_str().unwrap_or_default() {
+        "string" | "boolean" | "bigint" => v["value"].clone(),
+        "number" => match &v["value"] {
+            Value::Number(n) => Value::Number(n.clone()),
+            Value::String(s) if s == "-0" => json!(0),
+            _ => Value::Null,
+        },
+        "array" | "set" => Value::Array(items(v).iter().map(remote_value_to_json).collect()),
+        "object" | "map" => Value::Object(
+            items(v)
+                .iter()
+                .map(|pair| {
+                    let key = match &pair[0] {
+                        Value::String(s) => s.clone(),
+                        other => remote_value_to_json(other).to_string(),
+                    };
+                    (key, remote_value_to_json(&pair[1]))
+                })
+                .collect::<Map<String, Value>>(),
+        ),
+        "undefined" | "null" | "" => Value::Null,
+        other => Value::String(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_values_become_json() {
+        // What Firefox 160 sent for `({ a: 1, b: [1, "two"], c: null })`.
+        let object = json!({ "type": "object", "value": [
+            ["a", { "type": "number", "value": 1 }],
+            ["b", { "type": "array", "value": [
+                { "type": "number", "value": 1 },
+                { "type": "string", "value": "two" }
+            ] }],
+            ["c", { "type": "null" }]
+        ] });
+        assert_eq!(
+            remote_value_to_json(&object),
+            json!({ "a": 1, "b": [1, "two"], "c": null })
+        );
+        assert_eq!(
+            remote_value_to_json(&json!({ "type": "string", "value": "Probe Page" })),
+            json!("Probe Page")
+        );
+        assert_eq!(
+            remote_value_to_json(&json!({ "type": "number", "value": "NaN" })),
+            Value::Null
+        );
+        assert_eq!(
+            remote_value_to_json(&json!({ "type": "undefined" })),
+            Value::Null
+        );
+        assert_eq!(
+            remote_value_to_json(&json!({ "type": "promise" })),
+            json!("promise")
+        );
+    }
+}
