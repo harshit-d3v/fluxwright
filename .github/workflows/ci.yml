@@ -68,6 +68,9 @@ jobs:
               - 'crates/**'
               - 'www/**'
               - 'tests/e2e/**'
+              - 'bindings/node/client.js'
+              - 'bindings/python/python/fluxwright/client.py'
+              - 'bindings/python/python/fluxwright/_errors.py'
               - '.github/workflows/ci.yml'
             plugin:
               - 'Cargo.toml'
