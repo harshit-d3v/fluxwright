@@ -458,15 +458,16 @@ async fn captures_failure_screenshot_on_step_timeout() {
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
     let server = server().await;
 
-    // Start the browser first: the 1.5 s deadline counts queue time, and a cold Chrome start on a
-    // slow runner (macOS) used it all before the job had a page, which leaves no evidence.
+    // The deadline counts queue time, and a job that never gets a page has no evidence by design.
+    // On macOS runners even a warm browser took over 1.5 s to open a context for the job
+    // (attempts=0), so start the browser first and give the job 5 s.
     let warm = submit(&server, json!({ "steps": [{ "action": "title" }] })).await;
     assert_eq!(finish(&server, warm).await.status, JobStatus::Succeeded);
 
     let submitted = submit(
         &server,
         json!({
-            "timeout_ms": 1500,
+            "timeout_ms": 5000,
             "steps": [
                 { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
                 { "action": "wait_for_selector", "selector": "#never-appears-in-dom" }
