@@ -107,8 +107,9 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace -- --test-threads=1
 
-  # The CLI and MCP binaries on Windows and macOS (the rust job above covers Linux); the
-  # bindings jobs never build them.
+  # The CLI, MCP and HTTP server crates on Windows and macOS (the rust job above covers Linux);
+  # the bindings jobs never build them. Each package is its own step and runs even when an
+  # earlier one failed, so one run shows every failing package.
   binaries:
     name: binaries (${{ matrix.os }})
     needs: changes
@@ -117,10 +118,12 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
+      FLUXWRIGHT_NO_SANDBOX: "1"
+      FLUXWRIGHT_HEADLESS: "1"
       RUST_BACKTRACE: "1"
     steps:
       - name: Skip (no relevant changes)
@@ -132,12 +135,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - if: needs.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@v2
-      - name: CLI
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo test -p fluxwright-cli --test version
-      - name: MCP over stdio
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo test -p fluxwright-mcp --test stdio_e2e -- --test-threads=1
+      - name: CLI (fluxwright-cli)
+        if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+        timeout-minutes: 30
+        run: cargo test -p fluxwright-cli -- --test-threads=1
+      - name: MCP server (fluxwright-mcp)
+        if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+        timeout-minutes: 20
+        run: cargo test -p fluxwright-mcp -- --test-threads=1
+      - name: HTTP server (fluxwright-server)
+        if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+        timeout-minutes: 40
+        run: cargo test -p fluxwright-server -- --test-threads=1
 
   # Chrome comes preinstalled on all three runners, where the engine finds it by itself.
   node:
