@@ -107,6 +107,38 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace -- --test-threads=1
 
+  # The CLI and MCP binaries on Windows and macOS (the rust job above covers Linux); the
+  # bindings jobs never build them.
+  binaries:
+    name: binaries (${{ matrix.os }})
+    needs: changes
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Skip (no relevant changes)
+        if: needs.changes.outputs.rust != 'true'
+        run: echo "No rust-impacting files changed; skipping."
+      - if: needs.changes.outputs.rust == 'true'
+        uses: actions/checkout@v7
+      - if: needs.changes.outputs.rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: needs.changes.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@v2
+      - name: CLI
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo test -p fluxwright-cli --test version
+      - name: MCP over stdio
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo test -p fluxwright-mcp --test stdio_e2e -- --test-threads=1
+
   # Chrome comes preinstalled on all three runners, where the engine finds it by itself.
   node:
     name: node binding (${{ matrix.os }})
