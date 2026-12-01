@@ -129,7 +129,10 @@ fn auto_tune(cpus: usize, available_mb: u64) -> (usize, u64) {
 /// CPUs this process may use, and memory (MB) free now within a container's limit.
 fn this_machine() -> (usize, u64) {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut sys = sysinfo::System::new();
+    // 0 MB is "unknown" to auto_tune, which then keeps its fixed budget.
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return (cpus, 0);
+    };
     sys.refresh_memory();
     let cgroup = sys.cgroup_limits().map(|c| (c.total_memory, c.rss));
     (cpus, free_mb(sys.available_memory(), cgroup))

@@ -656,7 +656,10 @@ pub fn sweep_stale_profiles() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
-    let mut sys = sysinfo::System::new();
+    // No process list means no way to tell a dead owner from a live one: delete nothing.
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return;
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
     for e in entries.flatten() {
         let name = e.file_name();
