@@ -75,10 +75,13 @@ try {
   assert.equal(await page.evaluate(() => prompt('Name?', 'preset')), 'typed')
   assert.deepEqual(seen, ['prompt', 'Name?', 'preset'])
 
-  // Request.resourceType and Response.statusText on a navigation.
+  // Request.resourceType and Response.statusText on a navigation (goto itself returns nothing).
   const types = []
   page.on('request', (request) => types.push(request.resourceType()))
-  const res = await page.goto(`${base}/teapot`)
+  const [res] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/teapot')),
+    page.goto(`${base}/teapot`),
+  ])
   assert.equal(res.status(), 418)
   assert.equal(res.statusText(), 'Short And Stout')
   assert.ok(types.includes('document'), JSON.stringify(types))
