@@ -70,7 +70,7 @@
   ],
   "scripts": {
     "build": "napi build --platform --release",
-    "test": "node --expose-gc test/smoke.mjs && node test/expect.mjs && node test/tracing.mjs && node test/video_visual.mjs && node test/runner.mjs && node test/client.mjs && node test/api_gaps.mjs",
+    "test": "node --expose-gc test/smoke.mjs && node test/expect.mjs && node test/tracing.mjs && node test/video_visual.mjs && node test/runner.mjs && node test/client.mjs && node test/api_gaps.mjs && node test/network_options.mjs",
     "test:types": "tsc -p test",
     "build:debug": "napi build --platform",
     "artifacts": "napi artifacts",
