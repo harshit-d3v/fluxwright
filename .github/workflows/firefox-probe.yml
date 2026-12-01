@@ -1,0 +1,26 @@
+name: firefox-probe
+
+# Spike: what stock Firefox answers over WebDriver BiDi (no geckodriver). Its log is the output.
+on:
+  pull_request:
+    paths:
+      - 'tests/firefox/**'
+      - '.github/workflows/firefox-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Firefox on the runner
+        run: command -v firefox && readlink -f "$(command -v firefox)" && firefox --version
+      - name: Probe
+        run: node tests/firefox/bidi-probe.mjs
