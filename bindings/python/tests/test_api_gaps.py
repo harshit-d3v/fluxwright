@@ -60,8 +60,7 @@ def test_binding_api_gaps() -> None:
             browser = p.chromium.launch(max_browsers=1)
             try:
                 # set_default_navigation_timeout, set_viewport_size, get_by_text, nth, drag_to,
-                # mouse and keyboard down/up. Locator.evaluate_all is left out: the wrappers
-                # declare it, but no native method backs it (AttributeError).
+                # mouse and keyboard down/up.
                 page = browser.new_page()
                 page.set_default_navigation_timeout(15_000)
                 page.set_viewport_size({"width": 640, "height": 480})

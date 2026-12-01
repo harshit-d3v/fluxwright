@@ -1,0 +1,8 @@
+# Windows gives a program's main thread 1 MiB of stack; Linux and macOS give 8 MiB. Debug builds
+# of the CLI overflowed it in `fluxwright install` (exit code 0xc00000fd), so match the Unix size.
+# Libraries (the Node and Python modules) ignore /STACK: the host program sets theirs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
