@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -1185,6 +1186,78 @@ function createMcpHttpClient(mcpUrl, token) {
   };
 }
 
+// The Python client's half of runHttpClientsE2E: argv is the package dir, base URL, token, page.
+const PYTHON_CLIENT_E2E = `
+import sys
+sys.path.insert(0, sys.argv[1])
+from fluxwright import FluxwrightClient
+
+base_url, token, page = sys.argv[2:5]
+with FluxwrightClient(base_url, token, timeout=60.0) as client:
+    job = client.run_job({"steps": [{"action": "goto", "url": page}, {"action": "title"}]})
+    assert job["status"] == "succeeded", job
+    assert job["results"][1] == "E2E Fixture", job
+    session_id = client.create_session({})["id"]
+    try:
+        client.upload_session_file(session_id, "py.txt", b"from python")
+        names = [f["name"] for f in client.list_session_files(session_id)["files"]]
+        assert "py.txt" in names, names
+        assert client.download_session_file(session_id, "py.txt") == b"from python"
+        client.delete_session_file(session_id, "py.txt")
+    finally:
+        client.delete_session(session_id)
+print("python client ok")
+`;
+
+// The Node and Python HTTP clients against this real server; their own tests use mock servers.
+// Both are dependency-free, so neither native binding needs building here.
+async function runHttpClientsE2E(baseUrl, token, fixture) {
+  console.log('[e2e] Running the Node and Python HTTP clients against fluxwright serve...');
+  const require = createRequire(import.meta.url);
+  const { FluxwrightClient } = require(path.join(REPO_ROOT, 'bindings', 'node', 'client.js'));
+  const client = new FluxwrightClient({ baseUrl, token, timeoutMs: 60_000 });
+
+  const job = await client.runJob({
+    steps: [{ action: 'goto', url: `${fixture.url}/` }, { action: 'title' }],
+  });
+  assert.equal(job.status, 'succeeded', JSON.stringify(job));
+  assert.equal(job.results[1], 'E2E Fixture');
+
+  const scraped = await client.scrape({ url: `${fixture.url}/`, formats: ['markdown'] });
+  assert.equal(scraped.title, 'E2E Fixture', JSON.stringify(scraped));
+  assert.match(scraped.markdown, /Fluxwright E2E Fixture/);
+
+  const session = await client.createSession({});
+  assert.ok(session.id, JSON.stringify(session));
+  try {
+    const uploaded = await client.uploadSessionFile(session.id, 'node.txt', 'from node');
+    assert.equal(uploaded.name, 'node.txt', JSON.stringify(uploaded));
+    const listed = await client.listSessionFiles(session.id);
+    assert.ok(listed.files.some((f) => f.name === 'node.txt'), JSON.stringify(listed));
+    const downloaded = await client.downloadSessionFile(session.id, 'node.txt');
+    assert.equal(Buffer.from(downloaded).toString('utf8'), 'from node');
+    await client.deleteSessionFile(session.id, 'node.txt');
+  } finally {
+    await client.deleteSession(session.id);
+  }
+
+  const py = spawnSync(
+    'python3',
+    [
+      '-I',
+      '-c',
+      PYTHON_CLIENT_E2E,
+      path.join(REPO_ROOT, 'bindings', 'python', 'python'),
+      baseUrl,
+      token,
+      `${fixture.url}/`,
+    ],
+    { encoding: 'utf8', timeout: 120_000 },
+  );
+  assert.equal(py.status, 0, `Python client E2E failed:\n${py.stdout}\n${py.stderr}`);
+  console.log('[e2e] HTTP clients E2E passed.');
+}
+
 async function runMcpStreamableHttpE2E(fixture) {
   console.log('[e2e] Running fluxwright-mcp Streamable HTTP E2E...');
   const mcpBin = resolveFluxwrightMcpBin();
@@ -1506,6 +1579,7 @@ async function main() {
   try {
     await waitForHealth(baseUrl, serverProc, serverLogs);
     await runCdpGatewayE2E(baseUrl, port, token, fixture);
+    await runHttpClientsE2E(baseUrl, token, fixture);
     await runDashboardHitlE2E(baseUrl, port, token, fixture.url, chromePath);
     await runSiteE2E(chromePath);
     await runMcpStreamableHttpE2E(fixture);
