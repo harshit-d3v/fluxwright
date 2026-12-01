@@ -17,6 +17,13 @@ updates:
       - /bindings/python
     schedule:
       interval: weekly
+    # Only the crates the bindings declare themselves. What they reach through the workspace
+    # (png, sysinfo, webpki-roots, ...) is the root entry's job: these copies edited the root
+    # Cargo.toml without a lockfile (the bindings' are gitignored) and failed the --locked
+    # build (#165, #170, #172). tokio and serde take any 1.x here, so need no PRs.
+    allow:
+      - dependency-name: "napi*"
+      - dependency-name: "pyo3*"
     groups:
       bindings-rust:
         update-types: [minor, patch]
