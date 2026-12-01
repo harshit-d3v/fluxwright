@@ -3669,3 +3669,173 @@ async fn fast_cdp_endpoint_falls_back_to_local_chromium_and_bypasses_ineligible_
     probe_task.abort();
     app_task.abort();
 }
+
+/// Steps that only had deserialization tests: hover, focus, blur, uncheck and tap.
+#[tokio::test(flavor = "multi_thread")]
+async fn executes_hover_focus_blur_uncheck_and_tap_steps() {
+    let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    let server = server().await;
+    let setup = r#"(() => {
+        document.body.insertAdjacentHTML('beforeend',
+          '<button id="hv" style="width:80px;height:30px">hover</button>' +
+          '<input id="fb">' +
+          '<input id="ck" type="checkbox" checked>' +
+          '<button id="tp" style="width:80px;height:30px">tap</button>');
+        window.__log = [];
+        document.getElementById('hv').addEventListener('mouseenter', () => window.__log.push('hover'));
+        const fb = document.getElementById('fb');
+        fb.addEventListener('focus', () => window.__log.push('focus'));
+        fb.addEventListener('blur', () => window.__log.push('blur'));
+        document.getElementById('tp').addEventListener('touchstart', () => window.__log.push('tap'));
+        return 'ready';
+    })()"#;
+    let submitted = submit(
+        &server,
+        json!({ "steps": [
+        { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+        { "action": "evaluate", "expression": setup },
+        { "action": "hover", "selector": "#hv" },
+        { "action": "focus", "selector": "#fb" },
+        { "action": "blur", "selector": "#fb" },
+        { "action": "uncheck", "selector": "#ck" },
+        { "action": "tap", "selector": "#tp" },
+        { "action": "evaluate", "expression": "JSON.stringify([window.__log, document.getElementById('ck').checked])" }
+    ] }),
+    )
+    .await;
+    let job = finish(&server, submitted).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let results = job.results.unwrap();
+    assert_eq!(results[7], r#"[["hover","focus","blur","tap"],false]"#);
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    fixture.abort();
+}
+
+/// `/v1/crawl` with `mode: "browser"` renders in Chrome; unit tests cover only HTTP mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn crawl_in_browser_mode_renders_pages_in_chrome() {
+    let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    let server = server().await;
+    let (status, started) = request(
+        &server,
+        "POST",
+        "/v1/crawl",
+        json!({
+            "url": format!("{}/scraping", fixture.base_url),
+            "mode": "browser",
+            "max_depth": 0,
+            "max_pages": 1,
+            "formats": ["markdown", "html"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let id = started["id"].as_str().expect("crawl id").to_string();
+    let crawl = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let (status, snap) = request(&server, "GET", &format!("/v1/crawl/{id}"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{snap}");
+            if ["completed", "failed", "cancelled"].iter().any(|s| snap["status"] == *s) {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("crawl finished");
+    assert_eq!(crawl["status"], "completed", "{crawl}");
+    let page = &crawl["pages"][0];
+    assert_eq!(page["engine"], "browser", "{crawl}");
+    assert_eq!(page["title"], "scraping", "{crawl}");
+    assert!(
+        page["markdown"].as_str().unwrap_or("").contains("Product Catalog Item"),
+        "{crawl}"
+    );
+    assert!(page["html"].as_str().unwrap_or("").contains("<article"), "{crawl}");
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    fixture.abort();
+}
+
+/// A finished browser job POSTs a signed `job.completed` webhook carrying its results; unit
+/// tests deliver webhooks only for jobs that never start Chrome.
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_job_delivers_signed_completion_webhook() {
+    use std::sync::{Arc, Mutex};
+
+    let secret = "whsec_e2e_browser_job";
+    let received: Arc<Mutex<Vec<(axum::http::HeaderMap, Vec<u8>)>>> = Arc::default();
+    let sink = received.clone();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().unwrap().push((headers, body.to_vec()));
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let hook_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    let engine = BrowserEngine::builder()
+        .max_browsers(1)
+        .max_contexts_per_browser(1)
+        .memory_ceiling_mb(16_384)
+        .acquire_timeout(Duration::from_secs(60))
+        .build()
+        .await
+        .unwrap();
+    let config = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_webhook_secret(secret.into())
+        .unwrap();
+    let server = HttpServer::new(engine, config).unwrap();
+    let submitted = submit(
+        &server,
+        json!({
+            "steps": [
+                { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                { "action": "title" }
+            ],
+            "webhook_url": hook_url
+        }),
+    )
+    .await;
+    let job = finish(&server, submitted).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+
+    let (headers, body) = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(hit) = received.lock().unwrap().first().cloned() {
+                return hit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("webhook delivered");
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["event"], "job.completed", "{payload}");
+    assert_eq!(payload["job"]["id"], json!(job.id), "{payload}");
+    assert_eq!(payload["job"]["status"], "succeeded", "{payload}");
+    assert_eq!(payload["job"]["results"][1], "forms", "{payload}");
+
+    let ts = headers["x-fluxwright-timestamp"].to_str().unwrap();
+    let sig = headers["x-fluxwright-signature"].to_str().unwrap();
+    let hex_sig = sig.strip_prefix("sha256=").expect("sha256= prefix");
+    let sig_bytes: Vec<u8> = (0..hex_sig.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_sig[i..i + 2], 16).unwrap())
+        .collect();
+    let mut signed = format!("{ts}.").into_bytes();
+    signed.extend_from_slice(&body);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    ring::hmac::verify(&key, &signed, &sig_bytes).expect("HMAC signature mismatch");
+
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    fixture.abort();
+    hook_task.abort();
+}
