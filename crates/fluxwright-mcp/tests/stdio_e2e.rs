@@ -30,11 +30,24 @@ struct McpClient {
 impl McpClient {
     fn spawn() -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fluxwright-mcp"));
+        cmd.env("FLUXWRIGHT_NO_SANDBOX", "1").env("FLUXWRIGHT_HEADLESS", "1");
+        Self::start(cmd)
+    }
+
+    /// Headless and sandbox come only from `flags`: the env vars CI sets are removed, so an
+    /// ignored flag shows up as a failed launch instead of a pass.
+    fn spawn_with_flags(flags: &[&str]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fluxwright-mcp"));
+        cmd.args(flags)
+            .env_remove("FLUXWRIGHT_NO_SANDBOX")
+            .env_remove("FLUXWRIGHT_HEADLESS");
+        Self::start(cmd)
+    }
+
+    fn start(mut cmd: Command) -> Self {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env("FLUXWRIGHT_NO_SANDBOX", "1")
-            .env("FLUXWRIGHT_HEADLESS", "1")
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().expect("spawn fluxwright-mcp binary");
@@ -264,6 +277,18 @@ async fn spawn_fixture_server() -> (String, AbortOnDrop) {
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
         "<title>MCP Popup</title></head><body><h1>Popup Window</h1></body></html>"
     );
+    // Same drag markers as the engine's own drag test: drag_and_drop sends raw mouse events.
+    let tools_html = concat!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+        "<title>MCP Tools Fixture</title></head><body>",
+        "<h1>Tools Fixture</h1>",
+        "<div id=\"drag-src\" style=\"position:absolute;left:20px;top:80px;width:40px;height:40px;background:#c33\" ",
+        "onmousedown=\"window.__dragStart=true\"></div>",
+        "<div id=\"drop-target\" style=\"position:absolute;left:200px;top:80px;width:60px;height:60px;background:#3c3\" ",
+        "onmouseup=\"window.__dragEnd=true\"></div>",
+        "<input id=\"file\" type=\"file\" multiple style=\"position:absolute;left:20px;top:200px\">",
+        "</body></html>"
+    );
     let ping_json = r#"{"ok":true}"#;
 
     let task = tokio::spawn(async move {
@@ -329,6 +354,11 @@ async fn spawn_fixture_server() -> (String, AbortOnDrop) {
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{popup_html}",
                         popup_html.len()
+                    )
+                } else if path == "/tools" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tools_html}",
+                        tools_html.len()
                     )
                 } else if path == "/api/ping" || path == "/api/secret" {
                     format!(
@@ -757,5 +787,168 @@ async fn mcp_stdio_e2e_handshake_snapshot_refs_and_markdown() {
     let closed = client.call_tool(seq, "close", json!({})).await;
     assert!(closed.contains("page closed"), "{closed}");
 
+    client.shutdown_cleanly().await;
+}
+
+#[test]
+fn version_flag_prints_package_version() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fluxwright-mcp"))
+        .arg("--version")
+        .output()
+        .expect("run fluxwright-mcp --version");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        concat!("fluxwright-mcp ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+/// The tools the main test does not drive (content, resize, drag, upload, handle_dialog), with
+/// headless and sandbox set only by the `--headless` and `--no-sandbox` flags.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_e2e_remaining_tools_with_cli_flags() {
+    let (base_url, _server_guard) = spawn_fixture_server().await;
+    let mut client = McpClient::spawn_with_flags(&["--headless", "--no-sandbox"]);
+
+    client
+        .request(
+            1,
+            "initialize",
+            Some(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "fluxwright-stdio-e2e", "version": "0.1.0" },
+            })),
+        )
+        .await;
+    client.send_notification("notifications/initialized").await;
+
+    let opened = client.call_tool(2, "open", json!({})).await;
+    assert!(opened.contains("Chromium page ready"), "{opened}");
+    let navigated = client
+        .call_tool(3, "goto", json!({ "url": format!("{base_url}tools") }))
+        .await;
+    assert!(navigated.contains("MCP Tools Fixture"), "{navigated}");
+
+    // content: the live DOM as HTML.
+    let html = client.call_tool(4, "content", json!({})).await;
+    assert!(
+        html.contains("<h1>Tools Fixture</h1>") && html.contains("id=\"drop-target\""),
+        "expected fixture markup in content:\n{html}"
+    );
+
+    // resize: the CSS viewport follows.
+    let resized = client
+        .call_tool(5, "resize", json!({ "width": 640, "height": 480 }))
+        .await;
+    assert!(resized.contains("640x480"), "{resized}");
+    let size = client
+        .call_tool(6, "evaluate", json!({ "expression": "`${innerWidth}x${innerHeight}`" }))
+        .await;
+    assert_eq!(size, r#""640x480""#);
+
+    // drag: mousedown on the source, mouseup on the target.
+    let dragged = client
+        .call_tool(7, "drag", json!({ "source": "#drag-src", "target": "#drop-target" }))
+        .await;
+    assert!(dragged.contains("dragged #drag-src to #drop-target"), "{dragged}");
+    let drag_state = client
+        .call_tool(
+            8,
+            "evaluate",
+            json!({ "expression": "JSON.stringify([window.__dragStart === true, window.__dragEnd === true])" }),
+        )
+        .await;
+    assert_eq!(drag_state, r#""[true,true]""#);
+
+    // upload: stdio mode may attach local files; an empty list clears them.
+    let upload_path = std::env::temp_dir().join(format!(
+        "fluxwright-mcp-upload-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&upload_path, b"fluxwright upload e2e").expect("write upload fixture");
+    let uploaded = client
+        .call_tool(
+            9,
+            "upload",
+            json!({ "selector": "#file", "paths": [upload_path.to_string_lossy()] }),
+        )
+        .await;
+    assert!(uploaded.contains("set 1 file(s) on #file"), "{uploaded}");
+    let files = client
+        .call_tool(
+            10,
+            "evaluate",
+            json!({ "expression": "Array.from(document.getElementById('file').files, f => f.name + ':' + f.size).join(',')" }),
+        )
+        .await;
+    let file_name = upload_path.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(files, format!("\"{file_name}:21\""));
+    let cleared = client
+        .call_tool(11, "upload", json!({ "selector": "#file", "paths": [] }))
+        .await;
+    assert!(cleared.contains("set 0 file(s) on #file"), "{cleared}");
+    let count = client
+        .call_tool(12, "evaluate", json!({ "expression": "document.getElementById('file').files.length" }))
+        .await;
+    assert_eq!(count, "0");
+    let _ = std::fs::remove_file(&upload_path);
+
+    // handle_dialog: an armed accept answers the next prompt() with the given text.
+    let armed = client
+        .call_tool(13, "handle_dialog", json!({ "accept": true, "prompt_text": "flux" }))
+        .await;
+    assert!(armed.contains("armed to accept with prompt text \"flux\""), "{armed}");
+    let answer = client
+        .call_tool(14, "evaluate", json!({ "expression": "prompt('Your name?')" }))
+        .await;
+    assert_eq!(answer, r#""flux""#);
+
+    // With no rule armed, a dialog is auto-dismissed. Each handle_dialog call re-arms, and the
+    // log of the last dialog is written just after it closes, so poll for the entry.
+    let auto = client
+        .call_tool(15, "evaluate", json!({ "expression": "confirm('Again?')" }))
+        .await;
+    assert_eq!(auto, "false");
+    let mut seq = 16u64;
+    let log = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let out = client
+                .call_tool(seq, "handle_dialog", json!({ "accept": false }))
+                .await;
+            seq += 1;
+            if out.contains("(\"Again?\") -> auto-dismissed") {
+                return out;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("auto-dismissed confirm never reached the dialog log");
+    assert!(log.contains("armed to dismiss"), "{log}");
+
+    // The dismiss armed by that last call answers the next confirm().
+    let dismissed = client
+        .call_tool(seq, "evaluate", json!({ "expression": "confirm('Sure?')" }))
+        .await;
+    seq += 1;
+    assert_eq!(dismissed, "false");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let out = client
+                .call_tool(seq, "handle_dialog", json!({ "accept": true }))
+                .await;
+            seq += 1;
+            if out.contains("(\"Sure?\") -> dismissed") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("dismissed confirm never reached the dialog log");
+
+    let closed = client.call_tool(seq, "close", json!({})).await;
+    assert!(closed.contains("page closed"), "{closed}");
     client.shutdown_cleanly().await;
 }

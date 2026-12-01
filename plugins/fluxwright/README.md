@@ -19,7 +19,7 @@ Test directly from a local checkout:
 claude --plugin-dir ./plugins/fluxwright
 ```
 
-If you already built `fluxwright-mcp` locally with Cargo (`cargo install --path crates/fluxwright-mcp`), set `FLUXWRIGHT_MCP_BIN` or adjust `"command"` to `"fluxwright-mcp"`. Pass `--headless` (or `FLUXWRIGHT_HEADLESS=1`) for headless browser windows, or `--cdp-endpoint <URL>` to attach to an existing Chrome DevTools session.
+If you already built `fluxwright-mcp` locally with Cargo (`cargo install --path crates/fluxwright-mcp`), set `FLUXWRIGHT_MCP_BIN` or adjust `"command"` to `"fluxwright-mcp"`. Pass `--headless` (or `FLUXWRIGHT_HEADLESS=1`) for headless browser windows, `--no-sandbox` (or `FLUXWRIGHT_NO_SANDBOX=1`) in containers and restricted sandboxes, or `--cdp-endpoint <URL>` to attach to an existing Chrome DevTools session.
 
 ## Requirements
 
