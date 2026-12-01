@@ -112,6 +112,10 @@ const DEFAULT_LEASE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_RESULT_TTL_SECS: u64 = 3_600;
 const DEFAULT_OTLP_SERVICE_NAME: &str = "fluxwright-server";
 const DEFAULT_EMBED_FRAME_ANCESTORS: &str = "*";
+/// Time a running job may take past its deadline to record failure evidence (screenshot and
+/// logs), which matters most when it timed out. The steps keep the whole deadline, and a job
+/// still queued at its deadline gets none. A screenshot took over 450 ms on macOS runners.
+const EVIDENCE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -1407,9 +1411,15 @@ pub(crate) async fn execute_job(
 
     let execution = async {
         let start_instant = tokio::time::Instant::now();
-        tokio::time::timeout(
+        // Set once a page takes the job: only then may it run past the deadline, for evidence.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_in_run = started.clone();
+        run_with_evidence_grace(
+            start_instant,
             timeout,
+            &started,
             engine.run(options, move |page| {
+                started_in_run.store(true, Ordering::Relaxed);
                 let steps = steps.clone();
                 let inner = inner.clone();
                 let progress = progress.clone();
@@ -1501,11 +1511,8 @@ pub(crate) async fn execute_job(
                             break;
                         }
 
-                        // 500 ms of the deadline stay for failure evidence, unless that is all left.
-                        let step_budget = match remaining.saturating_sub(Duration::from_millis(500)) {
-                            d if d.is_zero() => remaining,
-                            d => d,
-                        };
+                        // The steps keep the whole deadline: failure evidence gets EVIDENCE_GRACE after it.
+                        let step_budget = remaining;
                         if *pause_rx.borrow() {
                             if let Err(err) = wait_while_paused(
                                 &mut pause_rx,
@@ -1612,10 +1619,11 @@ pub(crate) async fn execute_job(
                     }
 
                     if run_error.is_some() {
-                        // Finish before the job deadline: the outer timeout would cancel this
-                        // block and drop the logs below along with the screenshot. Everything
-                        // after the screenshot is synchronous, so a small margin is enough.
+                        // Finish within the evidence grace: past it the job is cancelled, and the
+                        // logs below would go with the screenshot. Everything after the
+                        // screenshot is synchronous, so a small margin is enough.
                         let screenshot_budget = timeout
+                            .saturating_add(EVIDENCE_GRACE)
                             .saturating_sub(start_instant.elapsed())
                             .saturating_sub(Duration::from_millis(50))
                             .min(Duration::from_secs(5));
@@ -1668,10 +1676,32 @@ pub(crate) async fn execute_job(
             }),
         )
         .await
-        .map_err(|_| fluxwright::Error::JobTimeout)?
     };
 
     execution.instrument(job_span).await
+}
+
+/// Runs a job until `deadline` after `start`, or until `deadline + EVIDENCE_GRACE` once
+/// `started` is set (a page took the job), so its failure evidence is recorded. A job still
+/// queued at its deadline fails then: queue time counts toward the deadline.
+async fn run_with_evidence_grace<T>(
+    start: tokio::time::Instant,
+    deadline: Duration,
+    started: &std::sync::atomic::AtomicBool,
+    run: impl std::future::Future<Output = fluxwright::Result<T>>,
+) -> fluxwright::Result<T> {
+    tokio::pin!(run);
+    tokio::select! {
+        res = &mut run => res,
+        () = tokio::time::sleep_until(start + deadline) => {
+            if !started.load(Ordering::Relaxed) {
+                return Err(fluxwright::Error::JobTimeout);
+            }
+            tokio::time::timeout(EVIDENCE_GRACE, run)
+                .await
+                .unwrap_or(Err(fluxwright::Error::JobTimeout))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
