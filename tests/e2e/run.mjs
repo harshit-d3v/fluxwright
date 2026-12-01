@@ -1241,20 +1241,32 @@ async function runHttpClientsE2E(baseUrl, token, fixture) {
     await client.deleteSession(session.id);
   }
 
-  const py = spawnSync(
-    'python3',
-    [
-      '-I',
-      '-c',
-      PYTHON_CLIENT_E2E,
-      path.join(REPO_ROOT, 'bindings', 'python', 'python'),
-      baseUrl,
-      token,
-      `${fixture.url}/`,
-    ],
-    { encoding: 'utf8', timeout: 120_000 },
-  );
-  assert.equal(py.status, 0, `Python client E2E failed:\n${py.stdout}\n${py.stderr}`);
+  // Not spawnSync: the fixture server runs on this process's event loop, which must keep
+  // answering the browser while Python waits on its job.
+  const py = await new Promise((resolve) => {
+    const child = spawn(
+      'python3',
+      [
+        '-I',
+        '-c',
+        PYTHON_CLIENT_E2E,
+        path.join(REPO_ROOT, 'bindings', 'python', 'python'),
+        baseUrl,
+        token,
+        `${fixture.url}/`,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let output = '';
+    child.stdout.on('data', (chunk) => (output += chunk));
+    child.stderr.on('data', (chunk) => (output += chunk));
+    const timer = setTimeout(() => child.kill(), 120_000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, output });
+    });
+  });
+  assert.equal(py.code, 0, `Python client E2E failed:\n${py.output}`);
   console.log('[e2e] HTTP clients E2E passed.');
 }
 
