@@ -5881,14 +5881,17 @@ async fn evidence_grace_applies_only_once_a_job_started() {
     };
 
     let queued = AtomicBool::new(false);
-    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, &queued, finishes_in_grace()).await;
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &queued, finishes_in_grace()).await;
     assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "a queued job gets no grace");
 
     let started = AtomicBool::new(true);
-    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, &started, finishes_in_grace()).await;
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &started, finishes_in_grace()).await;
     assert!(res.is_ok(), "a started job may finish during the grace");
 
-    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, &started, async {
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, Duration::ZERO, &started, finishes_in_grace()).await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "no grace (scrape, map, crawl) ends at the deadline");
+
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &started, async {
         tokio::time::sleep(deadline + EVIDENCE_GRACE + Duration::from_millis(200)).await;
         Ok::<_, fluxwright::Error>(())
     })

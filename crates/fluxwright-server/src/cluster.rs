@@ -1636,6 +1636,7 @@ fn spawn_leased_job(
             trace_ctx,
             initial_attempts,
             progress_for_task.clone(),
+            crate::EVIDENCE_GRACE,
         )
         .await;
         let prog = progress_for_task.lock().unwrap().clone();

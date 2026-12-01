@@ -112,9 +112,10 @@ const DEFAULT_LEASE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_RESULT_TTL_SECS: u64 = 3_600;
 const DEFAULT_OTLP_SERVICE_NAME: &str = "fluxwright-server";
 const DEFAULT_EMBED_FRAME_ANCESTORS: &str = "*";
-/// Time a running job may take past its deadline to record failure evidence (screenshot and
-/// logs), which matters most when it timed out. The steps keep the whole deadline, and a job
-/// still queued at its deadline gets none. A screenshot took over 450 ms on macOS runners.
+/// Time a running submitted job may take past its deadline to record failure evidence
+/// (screenshot and logs), which matters most when it timed out. The steps keep the whole
+/// deadline, and a job still queued at its deadline gets none. Scrape, map and crawl discard
+/// evidence, so they get no grace. A screenshot took over 450 ms on macOS runners.
 const EVIDENCE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
@@ -1280,6 +1281,7 @@ fn enqueue_job(
                 task_trace_ctx,
                 0,
                 progress,
+                EVIDENCE_GRACE,
             )
             .await
         });
@@ -1385,6 +1387,8 @@ pub(crate) async fn execute_job(
     trace_ctx: JobTraceContext,
     initial_attempts: u32,
     progress: Arc<Mutex<ExecutionProgress>>,
+    // EVIDENCE_GRACE where the failure evidence is kept (submitted jobs), else zero.
+    evidence_grace: Duration,
 ) -> fluxwright::Result<Vec<Value>> {
     let timeout = Duration::from_millis(request.timeout_ms);
     let priority_label = match request.priority {
@@ -1392,11 +1396,11 @@ pub(crate) async fn execute_job(
         JobPriority::Normal => "normal",
         JobPriority::High => "high",
     };
-    // An attempt may run EVIDENCE_GRACE past the deadline, which run_with_evidence_grace allows
-    // only once a page took the job; the engine's own per-attempt timeout must not end it first.
+    // An attempt may run the evidence grace past the deadline, which run_with_evidence_grace
+    // allows only once a page took the job; the engine's per-attempt timeout must not end it first.
     let mut options = request
         .options()
-        .timeout(timeout.saturating_add(EVIDENCE_GRACE));
+        .timeout(timeout.saturating_add(evidence_grace));
     options.retries = remaining_retries(request.retries, initial_attempts);
     let steps = Arc::new(request.steps);
     let attempt_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1421,6 +1425,7 @@ pub(crate) async fn execute_job(
         run_with_evidence_grace(
             start_instant,
             timeout,
+            evidence_grace,
             &started,
             engine.run(options, move |page| {
                 started_in_run.store(true, Ordering::Relaxed);
@@ -1520,7 +1525,7 @@ pub(crate) async fn execute_job(
                             break;
                         }
 
-                        // The steps keep the whole deadline: failure evidence gets EVIDENCE_GRACE after it.
+                        // The steps keep the whole deadline: failure evidence gets the grace after it.
                         let step_budget = remaining;
                         if *pause_rx.borrow() {
                             if let Err(err) = wait_while_paused(
@@ -1632,7 +1637,7 @@ pub(crate) async fn execute_job(
                         // logs below would go with the screenshot. Everything after the
                         // screenshot is synchronous, so a small margin is enough.
                         let screenshot_budget = timeout
-                            .saturating_add(EVIDENCE_GRACE)
+                            .saturating_add(evidence_grace)
                             .saturating_sub(start_instant.elapsed())
                             .saturating_sub(Duration::from_millis(50))
                             .min(Duration::from_secs(5));
@@ -1690,12 +1695,13 @@ pub(crate) async fn execute_job(
     execution.instrument(job_span).await
 }
 
-/// Runs a job until `deadline` after `start`, or until `deadline + EVIDENCE_GRACE` once
-/// `started` is set (a page took the job), so its failure evidence is recorded. A job still
-/// queued at its deadline fails then: queue time counts toward the deadline.
+/// Runs a job until `deadline` after `start`, or until `deadline + grace` once `started` is set
+/// (a page took the job), so its failure evidence is recorded. A job still queued at its
+/// deadline fails then: queue time counts toward the deadline.
 async fn run_with_evidence_grace<T>(
     start: tokio::time::Instant,
     deadline: Duration,
+    grace: Duration,
     started: &std::sync::atomic::AtomicBool,
     run: impl std::future::Future<Output = fluxwright::Result<T>>,
 ) -> fluxwright::Result<T> {
@@ -1706,7 +1712,7 @@ async fn run_with_evidence_grace<T>(
             if !started.load(Ordering::Relaxed) {
                 return Err(fluxwright::Error::JobTimeout);
             }
-            tokio::time::timeout(EVIDENCE_GRACE, run)
+            tokio::time::timeout(grace, run)
                 .await
                 .unwrap_or(Err(fluxwright::Error::JobTimeout))
         }

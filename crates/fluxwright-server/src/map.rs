@@ -450,6 +450,7 @@ pub(crate) async fn map_handler(
                 trace_ctx,
                 0,
                 progress,
+                Duration::ZERO,
             )
             .await
             .map_err(|err| map_sync_job_error(err, "map_failed"))?;
