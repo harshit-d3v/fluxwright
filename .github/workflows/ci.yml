@@ -33,6 +33,7 @@ jobs:
             rust:
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.cargo/**'
               - 'crates/**'
               - 'benchmark-server/**'
               - 'benchmarks/**'
@@ -40,6 +41,7 @@ jobs:
             node:
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.cargo/**'
               - 'crates/**'
               - 'bindings/node/**'
               - 'tests/parity/**'
@@ -47,6 +49,7 @@ jobs:
             python:
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.cargo/**'
               - 'crates/**'
               - 'bindings/python/**'
               - '.github/workflows/ci.yml'
