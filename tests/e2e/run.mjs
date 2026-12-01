@@ -1090,10 +1090,12 @@ function createMcpHttpClient(mcpUrl, token) {
   let sessionId = null;
   let nextId = 1;
 
+  // No token: a server started with --allow-unauthenticated.
+  const authHeader = token ? { Authorization: `Bearer ${token}` } : {};
   const baseHeaders = () => ({
     Accept: 'application/json, text/event-stream',
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
+    ...authHeader,
     ...(sessionId
       ? {
           'Mcp-Session-Id': sessionId,
@@ -1172,7 +1174,7 @@ function createMcpHttpClient(mcpUrl, token) {
       const res = await fetch(mcpUrl, {
         method: 'DELETE',
         headers: {
-          Authorization: `Bearer ${token}`,
+          ...authHeader,
           'Mcp-Session-Id': sessionId,
           'MCP-Protocol-Version': '2025-03-26',
         },
@@ -1405,6 +1407,65 @@ async function runMcpStreamableHttpE2E(fixture) {
   }
 }
 
+// --allow-unauthenticated lets a non-loopback bind run without a token, and
+// FLUXWRIGHT_MCP_ALLOW_FILE_UPLOAD=1 turns on uploads, which --http mode refuses by default.
+async function runMcpHttpUnauthenticatedUploadE2E(fixture) {
+  console.log('[e2e] Running fluxwright-mcp --allow-unauthenticated + upload E2E...');
+  const mcpBin = resolveFluxwrightMcpBin();
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const logs = [];
+  const env = {
+    ...process.env,
+    FLUXWRIGHT_HEADLESS: '1',
+    FLUXWRIGHT_NO_SANDBOX: process.env.FLUXWRIGHT_NO_SANDBOX || '1',
+    FLUXWRIGHT_MCP_ALLOW_FILE_UPLOAD: '1',
+  };
+  delete env.FLUXWRIGHT_MCP_TOKEN;
+  const proc = spawn(mcpBin, ['--http', `0.0.0.0:${port}`, '--allow-unauthenticated'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env,
+  });
+  const capture = (chunk) => {
+    logs.push(chunk.toString('utf8'));
+    if (logs.length > 200) logs.shift();
+  };
+  proc.stdout.on('data', capture);
+  proc.stderr.on('data', capture);
+  const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxwright-e2e-upload-'));
+
+  try {
+    await waitForHealth(baseUrl, proc, logs);
+    const client = createMcpHttpClient(`${baseUrl}/mcp`, null);
+    await client.initialize('e2e-http-unauthenticated');
+    const openOut = await client.callTool('open', { url: `${fixture.url}/` });
+    assert.match(openOut, /E2E Fixture/);
+
+    await client.callTool('evaluate', {
+      expression:
+        "(() => { const i = document.createElement('input'); i.type = 'file'; i.id = 'e2e-file'; document.body.appendChild(i); return 'ok'; })()",
+    });
+    const filePath = path.join(uploadDir, 'upload.txt');
+    fs.writeFileSync(filePath, 'fluxwright http upload');
+    const uploaded = await client.callTool('upload', { selector: '#e2e-file', paths: [filePath] });
+    assert.match(uploaded, /set 1 file\(s\) on #e2e-file/);
+    const names = await client.callTool('evaluate', {
+      expression:
+        "Array.from(document.getElementById('e2e-file').files, f => f.name + ':' + f.size).join(',')",
+    });
+    assert.equal(JSON.parse(names), 'upload.txt:22');
+
+    await client.closeSession();
+    console.log('[e2e] fluxwright-mcp --allow-unauthenticated + upload E2E passed.');
+  } catch (err) {
+    console.error('[e2e] MCP server logs:\n' + logs.join(''));
+    throw err;
+  } finally {
+    await stopChild(proc);
+    fs.rmSync(uploadDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const fluxwrightBin = resolveFluxwrightBin();
   const chromePath = resolveChromePath();
@@ -1448,6 +1509,7 @@ async function main() {
     await runDashboardHitlE2E(baseUrl, port, token, fixture.url, chromePath);
     await runSiteE2E(chromePath);
     await runMcpStreamableHttpE2E(fixture);
+    await runMcpHttpUnauthenticatedUploadE2E(fixture);
   } catch (err) {
     console.error('[e2e] Server logs:\n' + serverLogs.join(''));
     throw err;
