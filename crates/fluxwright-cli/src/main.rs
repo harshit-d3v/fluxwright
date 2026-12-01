@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Parser)]
-#[command(name = "fluxwright", about = "Chromium fleet engine")]
+#[command(name = "fluxwright", version, about = "Chromium fleet engine")]
 struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,

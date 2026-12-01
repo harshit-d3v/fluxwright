@@ -62,6 +62,10 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Launch Chromium with --no-sandbox (also enabled by FLUXWRIGHT_NO_SANDBOX=1); needed in containers and restricted sandboxes
+    #[arg(long)]
+    no_sandbox: bool,
+
     /// Attach to an existing Chrome DevTools endpoint (ws://... or http://...) instead of launching Chromium
     #[arg(long, value_name = "URL")]
     cdp_endpoint: Option<String>,
@@ -2160,6 +2164,10 @@ async fn run_http(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.no_sandbox {
+        // The engine and CDP launcher read this env var; set before any browser starts.
+        std::env::set_var("FLUXWRIGHT_NO_SANDBOX", "1");
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("fluxwright=info".parse()?))
