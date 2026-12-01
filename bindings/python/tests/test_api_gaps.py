@@ -1,6 +1,10 @@
 """Binding methods and page options that no other test calls, each run once against Chrome."""
 
+import os
+import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -163,3 +167,60 @@ def test_binding_api_gaps() -> None:
                 browser.close()
     finally:
         server.shutdown()
+
+
+def _find_chrome() -> str:
+    """Chrome's path: FLUXWRIGHT_CHROMIUM, else where the CI runners (and most machines) have it."""
+    if os.environ.get("FLUXWRIGHT_CHROMIUM"):
+        return os.environ["FLUXWRIGHT_CHROMIUM"]
+    candidates = {
+        "win32": [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ],
+        "darwin": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+    }.get(sys.platform, ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"])
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    raise AssertionError(f"no Chrome in {candidates}; set FLUXWRIGHT_CHROMIUM")
+
+
+def test_connect_over_cdp_to_a_running_chrome(tmp_path) -> None:
+    """connect_over_cdp to a Chrome started elsewhere: only its error path was tested. Chrome
+    writes its debugging address to DevToolsActivePort in its profile."""
+    profile = tmp_path / "profile"
+    args = [
+        _find_chrome(),
+        "--headless=new",
+        "--remote-debugging-port=0",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "about:blank",
+    ]
+    if os.environ.get("FLUXWRIGHT_NO_SANDBOX"):
+        args.insert(1, "--no-sandbox")
+    chrome = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        ws_url = None
+        for _ in range(200):
+            try:
+                port, path = (profile / "DevToolsActivePort").read_text().splitlines()[:2]
+                ws_url = f"ws://127.0.0.1:{port.strip()}{path.strip()}"
+                break
+            except (OSError, ValueError):
+                time.sleep(0.1)
+        assert ws_url, "Chrome wrote no DevToolsActivePort within 20 s"
+        with sync_playwright() as p:
+            remote = p.chromium.connect_over_cdp(ws_url)
+            try:
+                page = remote.new_page()
+                page.goto("data:text/html,<title>over-cdp</title>")
+                assert page.title() == "over-cdp"
+                page.close()
+            finally:
+                remote.close()
+    finally:
+        chrome.kill()
+        chrome.wait(timeout=10)
