@@ -308,7 +308,11 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
     let mut reader = decoder
         .read_info()
         .map_err(|e| Error::Other(format!("decode PNG header: {e}")))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    // png 0.18 returns None when the decoded size overflows usize.
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| Error::Other("decode PNG: image too large".into()))?;
+    let mut buf = vec![0u8; size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| Error::Other(format!("decode PNG frame: {e}")))?;
