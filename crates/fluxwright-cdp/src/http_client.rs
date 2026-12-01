@@ -341,6 +341,9 @@ enum HttpStream {
 struct AsyncTlsStream {
     stream: TcpStream,
     tls: ClientConnection,
+    /// Ciphertext read from the socket that rustls has not taken yet: it takes no more while
+    /// it holds plaintext the caller has not read.
+    pending: Vec<u8>,
 }
 
 impl AsyncTlsStream {
@@ -349,7 +352,11 @@ impl AsyncTlsStream {
             .map_err(|_| Error::Other(format!("invalid TLS server name `{host}`")))?;
         let tls = ClientConnection::new(tls_client_config().clone(), server_name)
             .map_err(|e| Error::Other(format!("TLS init failed for `{host}`: {e}")))?;
-        let mut conn = Self { stream, tls };
+        let mut conn = Self {
+            stream,
+            tls,
+            pending: Vec::new(),
+        };
         conn.handshake().await?;
         Ok(conn)
     }
@@ -366,14 +373,21 @@ impl AsyncTlsStream {
         Ok(())
     }
 
+    /// Feeds rustls ciphertext: what is left from the last step, else a socket read. Returns 0
+    /// at EOF. Feeding the whole read regardless failed large HTTPS bodies with "received
+    /// plaintext buffer full" once a decrypted record was waiting to be read.
     async fn read_tls_step(&mut self) -> Result<usize> {
-        let mut buf = [0u8; 16 * 1024];
-        let n = self.stream.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(0);
+        if self.pending.is_empty() {
+            let mut buf = [0u8; 16 * 1024];
+            let n = self.stream.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.pending.extend_from_slice(&buf[..n]);
         }
-        let mut cursor = std::io::Cursor::new(&buf[..n]);
-        while (cursor.position() as usize) < n {
+        let fed = self.pending.len();
+        let mut cursor = std::io::Cursor::new(&self.pending[..]);
+        while (cursor.position() as usize) < fed && self.tls.wants_read() {
             let m = self.tls.read_tls(&mut cursor)?;
             self.tls
                 .process_new_packets()
@@ -382,7 +396,13 @@ impl AsyncTlsStream {
                 break;
             }
         }
-        Ok(n)
+        let used = cursor.position() as usize;
+        self.pending.drain(..used);
+        if used == 0 && !self.tls.wants_read() && !self.tls.wants_write() {
+            // close_notify: rustls takes no more input, so report EOF instead of spinning.
+            return Ok(0);
+        }
+        Ok(fed)
     }
 
     async fn handshake(&mut self) -> Result<()> {
