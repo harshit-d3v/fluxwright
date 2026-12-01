@@ -3904,7 +3904,18 @@ async fn rest_pause_and_resume_drive_a_real_job() {
     )
     .await;
     let running_id = running.id.to_string();
-    wait_live_paused(&server, &running_id, false).await;
+    // Pause while the slow step runs, so the job must hold before the step after it.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (_, job) = get_authed(&server, "GET", &format!("/v1/jobs/{running_id}")).await;
+            if job["step_index"] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the slow step never started");
     let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{running_id}/pause")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["paused"], true, "{body}");
