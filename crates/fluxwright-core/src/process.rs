@@ -6,7 +6,9 @@ pub fn process_tree_memory_map(roots: &[u32]) -> HashMap<u32, u64> {
     if roots.is_empty() {
         return HashMap::new();
     }
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        return HashMap::new();
+    };
     sys.refresh_processes(ProcessesToUpdate::All, true);
     // Linux lists threads as processes: parent() is their thread-group leader
     // and memory() is the whole process RSS, so counting them multiplies a
@@ -136,7 +138,9 @@ fn footprint(_pid: u32, rss: u64) -> u64 {
 /// This process alone: a scan of every process on the machine was most of a metrics call.
 pub fn current_process_rss_bytes() -> u64 {
     let me = Pid::from_u32(std::process::id());
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        return 0;
+    };
     sys.refresh_processes(ProcessesToUpdate::Some(&[me]), true);
     sys.process(me).map(|p| p.memory()).unwrap_or(0)
 }

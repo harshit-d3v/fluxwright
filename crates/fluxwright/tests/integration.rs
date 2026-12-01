@@ -1401,7 +1401,7 @@ async fn chrome_dies_with_engine() {
     child.wait().unwrap();
 
     let alive = |pid: u32| {
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("sysinfo System");
         let pid = sysinfo::Pid::from_u32(pid);
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         sys.process(pid).is_some()
@@ -1550,7 +1550,7 @@ async fn idle_browsers_close_without_traffic() {
 
 fn process_alive(pid: u32) -> bool {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().expect("sysinfo System");
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     sys.process(pid).is_some_and(|p| p.status() != sysinfo::ProcessStatus::Zombie)
 }
