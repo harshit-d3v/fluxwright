@@ -1,0 +1,29 @@
+{
+  "name": "fluxwright",
+  "version": "0.15.0",
+  "description": "High-concurrency Chromium browser automation, @eN ARIA snapshots with incremental diffs, Markdown extraction, viewport resize, uploads, drag-and-drop, dialogs, and curl/JSON API export.",
+  "author": {
+    "name": "Harshit Prakash",
+    "url": "https://github.com/harshit-d3v"
+  },
+  "homepage": "https://fluxwright.vercel.app",
+  "repository": "https://github.com/harshit-d3v/fluxwright",
+  "license": "Apache-2.0",
+  "keywords": [
+    "browser",
+    "chromium",
+    "playwright",
+    "automation",
+    "mcp",
+    "testing"
+  ],
+  "mcpServers": {
+    "fluxwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "fluxwright-mcp@0.15.0"
+      ]
+    }
+  }
+}

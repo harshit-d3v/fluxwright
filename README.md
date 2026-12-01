@@ -118,7 +118,7 @@ def test_homepage(page: Page) -> None:
 - **Polite crawling:** a cap on the pages on one host at once and a minimum delay between navigations to it, kept across the whole fleet (`maxConcurrencyPerHost`, `minDelayPerHost`).
 - **Crash recovery:** a dead browser fails its jobs at once and they retry on a healthy one. Chrome is tied to the engine process, so it never outlives it.
 - **Adaptive fleet control:** AIMD concurrency scaling under memory pressure or failures (`--adaptive-concurrency`), named persistent profiles (`--profiles-dir`), rotating proxy sessions with exponential cooldown (`--proxy`), pooled CDP WebSocket gateway (`GET /cdp`), signed job webhooks, OTLP/HTTP JSON traces (`--otlp-endpoint`), and live `/dashboard` screencasts with embeddable Live View URLs and Human-in-the-Loop controls.
-- **For AI agents:** a 22-tool MCP server (`fluxwright-mcp`, stdio or Streamable HTTP `--http <ADDR>` with bearer auth and isolated per-session contexts), `@eN` accessibility tree snapshots (`snapshot` with `{ diff: true }`), Set-of-Marks annotated screenshots (`screenshot({ annotate: true })`), and clean Markdown extraction (`markdown`) let Claude, Codex or Cursor drive the fleet.
+- **For AI agents:** a 26-tool MCP server (`fluxwright-mcp`, via Claude Plugin / `npx -y fluxwright-mcp`, stdio, `--headless`, `--cdp-endpoint`, or Streamable HTTP `--http <ADDR>` with bearer auth and isolated per-session contexts), `@eN` accessibility tree snapshots (`snapshot` with `{ diff: true }`), Set-of-Marks annotated screenshots (`screenshot({ annotate: true })`), Playwright-parity actions (`click` options, `upload`, `drag`, `resize`, `handle_dialog`), and clean Markdown extraction (`markdown`) let Claude, Codex or Cursor drive the fleet.
 
 ## When to use Playwright instead
 
@@ -237,16 +237,26 @@ Requires Rust 1.95+ and Chrome or Chromium (found on the standard install paths,
 | `fluxwright-core` | Pool, scheduler, memory ceiling, recycling, metrics |
 | `fluxwright` | Public API |
 | `fluxwright-cli` | `fluxwright start` / `stats` / `browsers` / `doctor` / `install` / `benchmark` / `serve` / `coordinate` |
-| `fluxwright-mcp` | 22-tool MCP server (`open`, `goto`, `back`, `forward`, `tabs`, `close`, `snapshot` with `@eN` refs, `markdown`, `title`, `content`, `click`, `hover`, `fill`, `press`, `select`, `scroll`, `wait_for`, `evaluate`, `console`, `network`, `screenshot`, `export_api_calls`) |
+| `fluxwright-mcp` | 26-tool MCP server (`open`, `goto`, `back`, `forward`, `tabs`, `resize`, `close`, `snapshot` with `@eN` refs, `markdown`, `title`, `content`, `click` with button/double-click/modifiers, `hover`, `fill`, `press`, `select`, `upload`, `drag`, `scroll`, `handle_dialog`, `wait_for`, `evaluate`, `console`, `network`, `screenshot`, `export_api_calls`) |
 | `fluxwright-server` | Authenticated HTTP job API over one local or remote CDP fleet |
 
-## MCP server
+## MCP server & Claude plugin
 
-```bash
-cargo install fluxwright-mcp
+Install directly as a **Claude plugin** (bundles `npx -y fluxwright-mcp` + the `fluxwright-browser` skill):
+
+```text
+/plugin marketplace add harshit-d3v/fluxwright
+/plugin install fluxwright@fluxwright
 ```
 
-Then add `{ "mcpServers": { "fluxwright": { "command": "fluxwright-mcp" } } }` to your client's configuration (Windows: `install-mcp.bat`).
+Or run standalone via npm or Cargo:
+
+```bash
+npx -y fluxwright-mcp
+# or: cargo install fluxwright-mcp
+```
+
+For manual JSON configs, add `{ "mcpServers": { "fluxwright": { "command": "npx", "args": ["-y", "fluxwright-mcp"] } } }` (Windows Cargo build: `install-mcp.bat`).
 
 ## CLI
 

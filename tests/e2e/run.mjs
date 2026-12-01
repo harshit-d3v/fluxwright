@@ -1281,7 +1281,7 @@ async function runMcpStreamableHttpE2E(fixture) {
     await badTokenRes.body?.cancel();
     assert.equal(badTokenRes.status, 401, 'POST /mcp with wrong Bearer token must return 401');
 
-    // 3. Real HTTP MCP session A: initialize -> tools/list (22 tools) -> open -> snapshot
+    // 3. Real HTTP MCP session A: initialize -> tools/list (26 tools) -> open -> snapshot
     const clientA = createMcpHttpClient(mcpUrl, mcpToken);
     const clientB = createMcpHttpClient(mcpUrl, mcpToken);
 
@@ -1302,7 +1302,11 @@ async function runMcpStreamableHttpE2E(fixture) {
       'fill',
       'press',
       'select',
+      'upload',
+      'drag',
       'scroll',
+      'resize',
+      'handle_dialog',
       'wait_for',
       'back',
       'forward',
@@ -1315,8 +1319,13 @@ async function runMcpStreamableHttpE2E(fixture) {
       'close',
     ];
     const actualToolNames = (listed?.tools || []).map((t) => t.name).sort();
-    assert.equal(actualToolNames.length, 22, `expected 22 MCP tools, got ${actualToolNames.length}`);
+    assert.equal(actualToolNames.length, 26, `expected 26 MCP tools, got ${actualToolNames.length}`);
     assert.deepEqual(actualToolNames, [...expectedTools].sort());
+    for (const tool of listed?.tools || []) {
+      assert.ok(typeof tool.title === 'string' && tool.title.trim().length > 0, `missing title on ${tool.name}`);
+      assert.equal(typeof tool.annotations?.readOnlyHint, 'boolean', `missing readOnlyHint on ${tool.name}`);
+      assert.equal(typeof tool.annotations?.destructiveHint, 'boolean', `missing destructiveHint on ${tool.name}`);
+    }
 
     const openOut = await clientA.callTool('open', { url: `${fixture.url}/` });
     assert.match(openOut, /E2E Fixture/);

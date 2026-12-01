@@ -21,7 +21,7 @@ All six workspace crates follow SemVer 2.0 across their public Rust APIs (`pub` 
 | `fluxwright-cdp` | Public CDP client/session types, action helpers, ARIA snapshot/markdown APIs, and `netguard` SSRF utilities. |
 | `fluxwright-server` | `HttpServer`, `ServerConfig`, `JobRequest`, `Step`, `ServerMetrics`, and `ConfigError` public APIs. |
 | `fluxwright-cli` | Top-level subcommands (`serve`, `coordinate`, `worker`, `install`, `start`, `stats`, `browsers`) and documented CLI flags/exit codes. |
-| `fluxwright-mcp` | `--http` / stdio transport behavior, bearer auth enforcement (`FLUXWRIGHT_MCP_TOKEN`), `/healthz`, `/mcp`, and the 22 MCP tools below. |
+| `fluxwright-mcp` | `--http` / stdio / `--headless` / `--cdp-endpoint` behavior, bearer auth enforcement (`FLUXWRIGHT_MCP_TOKEN`), `/healthz`, `/mcp`, and the MCP tools below. |
 
 **MSRV policy:** Raising the Minimum Supported Rust Version (`rust-version` in `Cargo.toml`, currently `1.95`) is treated as a minor-version bump (`1.X.0`) and announced in release notes.
 
@@ -60,9 +60,9 @@ The following metric names and label keys emitted at `GET /metrics` (Prometheus 
 
 New metrics may be added in minor releases; existing names, types, and label keys will not be renamed or removed in `1.x`.
 
-### `fluxwright-mcp` Tools (22 Tools)
+### `fluxwright-mcp` Tools (22 Frozen Baseline + 4 Minor-Release Additions)
 
-All 22 MCP tool names and their existing input parameter names/types are frozen for `1.x` and verified in CI by `v1_mcp_tool_schema_contract_snapshot` in `crates/fluxwright-mcp/src/main.rs`:
+The original 22 MCP tool names and their existing required parameter names/types are frozen for `1.x` and verified in CI by `v1_mcp_tool_schema_contract_snapshot` in `crates/fluxwright-mcp/src/main.rs` (alongside 4 additive `1.x` parity tools and MCP `title`/`annotations` metadata):
 
 | Tool | Required Parameters | Optional Parameters |
 |---|---|---|
@@ -72,12 +72,16 @@ All 22 MCP tool names and their existing input parameter names/types are frozen 
 | `content` | — | — |
 | `snapshot` | — | `interactive_only`, `compact`, `max_depth`, `max_nodes`, `diff` |
 | `markdown` | — | `selector`, `main_content_only`, `include_links`, `include_images` |
-| `click` | `selector` | — |
+| `click` | `selector` | `button`, `double_click`, `modifiers` |
 | `hover` | `selector` | — |
 | `fill` | `selector`, `value` | — |
 | `press` | `key` | `selector` |
 | `select` | `selector` | `value`, `label`, `index` |
+| `upload` *(1.x addition)* | `selector`, `paths` | — |
+| `drag` *(1.x addition)* | `source`, `target` | — |
 | `scroll` | — | `selector`, `delta_x`, `delta_y` |
+| `resize` *(1.x addition)* | `width`, `height` | — |
+| `handle_dialog` *(1.x addition)* | `accept` | `prompt_text` |
 | `wait_for` | — | `selector`, `state`, `url`, `timeout_ms` |
 | `back` | — | — |
 | `forward` | — | — |
@@ -89,7 +93,7 @@ All 22 MCP tool names and their existing input parameter names/types are frozen 
 | `screenshot` | — | `full_page`, `annotate` |
 | `close` | — | — |
 
-Within `1.x`, Fluxwright will not rename/remove any of these 22 tools, will not add new **required** parameters to existing tools, and will preserve `"type": "object"` JSON Schema compatibility. New optional parameters and new tools may be added in minor releases.
+Within `1.x`, Fluxwright will not rename/remove any of these tools, will not add new **required** parameters to existing tools, and will preserve `"type": "object"` JSON Schema compatibility, tool `title`, and `annotations` (`readOnlyHint`, `destructiveHint`). New optional parameters and new tools may be added in minor releases.
 
 ---
 
