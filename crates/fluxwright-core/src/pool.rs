@@ -1240,7 +1240,9 @@ impl Inner {
 
     async fn maybe_prewarm(self: &Arc<Self>) {
         let target_per_browser = self.config.prewarm_contexts;
-        if target_per_browser == 0 {
+        // With a proxy pool every lease brings its own proxy, so a warm context (made without
+        // one) is never handed out, only thrown away and rebuilt.
+        if target_per_browser == 0 || self.config.proxy_pool.is_some() {
             return;
         }
         let ceiling = self.config.memory_ceiling_mb * 1024 * 1024;
