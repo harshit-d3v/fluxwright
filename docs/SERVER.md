@@ -309,9 +309,9 @@ or live contexts are shared between jobs. All steps in one job run on the same p
 | GET (WS) | `/v1/live/{id}/ws` | Bearer token, `?ticket=`, or `?embed=` | Live JPEG screencast stream + HITL mouse/keyboard/navigate/pause forwarding (`?embed=` enforces token mode) (standalone only) |
 | POST | `/v1/jobs/{id}/pause` | Bearer token | Pause a running live job before its next step (standalone only) |
 | POST | `/v1/jobs/{id}/resume` | Bearer token | Resume a paused live job (standalone only) |
-| GET | `/v1/profiles` | Bearer token | List saved named profiles (metadata only; requires `--profiles-dir`) |
-| DELETE | `/v1/profiles/{name}` | Bearer token | Delete a saved named profile (requires `--profiles-dir`) |
-| GET | `/v1/proxies` | Bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
+| GET | `/v1/profiles` | Admin bearer token | List saved named profiles (metadata only; requires `--profiles-dir`) |
+| DELETE | `/v1/profiles/{name}` | Admin bearer token | Delete a saved named profile (requires `--profiles-dir`) |
+| GET | `/v1/proxies` | Admin bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
 | GET | `/json/version` | Bearer (or `?token=` with `--allow-query-token`) | Standard DevTools discovery JSON pointing at `ws(s)://<host>/cdp` (standalone only) |
 | GET (WS) | `/cdp` | Bearer (or `?token=` with `--allow-query-token`) | Pooled, context-isolated Chrome DevTools Protocol WebSocket gateway (standalone only) |
 | POST | `/v1/sessions` | Bearer token | Mint a persistent managed cloud session (standalone) or assign a sticky worker session (coordinator) |
@@ -382,6 +382,7 @@ Pass `--tenants-file <path>` (or set `FLUXWRIGHT_TENANTS_FILE`) with a JSON arra
 
 - Tenant tokens authenticate alongside the primary admin `FLUXWRIGHT_SERVER_TOKEN` using constant-time comparison.
 - Non-admin tenants can only access their own jobs (`/v1/jobs/{id}`, including `/pause` and `/resume`), crawls (`/v1/crawl/{id}`), sessions (`/v1/sessions*`), and live views of those jobs and sessions (`/v1/live`, `/v1/live/{id}/ticket`, `/v1/live/{id}/embed`); other tenants' resources return `404`. `/cdp` gateway live views and the `/v1/events` stream are admin-only.
+- Named profiles (`profile` on jobs, sessions, scrape, map and crawl, and `/v1/profiles*`) live in one shared directory, so they are admin-only: a tenant token gets `403` (`profiles_admin_only`).
 - Exceeding `rate_limit_per_min` returns `429` (`rate_limit_exceeded`) with `Retry-After`; exceeding `max_concurrent_jobs` returns `429` (`tenant_quota_exceeded`).
 - When tenants are configured, `/metrics` emits `fluxwright_tenant_requests_total`, `fluxwright_tenant_rate_limited_total`, and `fluxwright_tenant_active_jobs` labeled by `tenant`.
 
@@ -488,6 +489,7 @@ Responses include `Cache-Control: no-store`; there is no cross-origin browser ac
 By default, `netguard` blocks **link-local / cloud metadata** destinations and non-web schemes:
 - **Blocked:** IPv4 link-local (`169.254.0.0/16`, including integer/hex/octal host forms and cloud metadata `169.254.169.254`), IPv6 link-local (`fe80::/10`), AWS IPv6 metadata (`fd00:ec2::254`), IPv4-mapped link-local (`::ffff:169.254.0.0/112`), `metadata.google.internal` / `metadata`, and `file:` URLs.
 - **Checked on submission and runtime:** `goto` (and `add_script_tag` / `add_style_tag`) URLs are validated at job submission, and `netguard::guard_requests` intercepts every request the page makes — including redirects, script-initiated navigations, WebSockets, and subresources — aborting any literal match or DNS answer that resolves to a blocked address.
+- **`/cdp` and managed-session CDP clients:** `Page.navigate` and `Target.createTarget` URLs are checked, and a Fetch blocker on each page and iframe fails requests (redirects and script requests included) whose host, as Chrome writes it, is one of the blocked literal addresses or metadata names. This check is narrower than the job guard: a public name whose DNS answer is link-local is not caught, and a popup's first request can go out before its blocker attaches. Block link-local at the network level (below) when untrusted clients use `/cdp`.
 - **Allowed by default:** Loopback (`127.0.0.1`, `::1`, `localhost`) and private RFC 1918 / ULA intranet ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) remain reachable so local fixtures and intranet pages work out of the box.
 - **Opt-out:** Set `FLUXWRIGHT_SERVER_ANY_URL=1` to disable the runtime page-request guard and HITL live-navigation URL check for trusted workloads (explicit `goto` step submission still validates non-link-local `http://`, `https://`, or `about:blank` URLs).
 

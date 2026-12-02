@@ -673,6 +673,51 @@ async fn query_tokens_are_refused_everywhere() {
     srv.shutdown(Duration::ZERO).await.unwrap();
 }
 
+/// Worker management and the proxy pool are fleet-wide: a tenant token gets 404 there, so it
+/// cannot drain or remove the workers every tenant shares.
+#[tokio::test]
+async fn fleet_routes_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let coordinator = HttpServer::coordinator(cfg).unwrap();
+    // A real worker, so a 404 below comes from the admin check, not from "worker not found".
+    let lease = call(&coordinator, "POST", "/v1/workers/w1/lease", r#"{"max_jobs":1}"#).await;
+    assert_eq!(lease.status(), StatusCode::OK);
+
+    for (method, path) in [
+        ("GET", "/v1/workers"),
+        ("POST", "/v1/workers/w1/drain"),
+        ("DELETE", "/v1/workers/w1"),
+    ] {
+        let response = call_with_token(&coordinator, ACME_TOKEN, method, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    // The worker is still there and not draining.
+    let listed = call(&coordinator, "GET", "/v1/workers", Body::empty()).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = body(listed).await;
+    let w1 = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker"] == "w1")
+        .unwrap_or_else(|| panic!("w1 was removed: {listed}"));
+    assert_eq!(w1["draining"], false, "{listed}");
+    coordinator.shutdown(Duration::ZERO).await.unwrap();
+}
+
 fn counts(server: &HttpServer) -> (u64, u64, u64) {
     let reg = server.inner.registry.lock().unwrap();
     (reg.succeeded_jobs, reg.failed_jobs, reg.cancelled_jobs)
@@ -830,6 +875,68 @@ fn eviction_keeps_active_jobs() {
     // Only active jobs left: no room, and none of them evicted.
     assert!(!registry.make_room(3));
     assert_eq!(registry.jobs.len(), 3);
+}
+
+/// A tenant's queued job still belongs to that tenant after a restart from `--store`: the owner
+/// can read it and another tenant gets 404.
+#[tokio::test]
+async fn stored_jobs_keep_their_tenant_across_a_restart() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dir = std::env::temp_dir();
+    let db_path = dir.join(format!("fluxwright-tenant-store-{}.sqlite", Uuid::new_v4()));
+    let tenants_path = dir.join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    // A coordinator runs nothing itself, so the job stays queued across the restart.
+    let start = || {
+        let mut cfg = ServerConfig::new(TOKEN.into())
+            .unwrap()
+            .with_tenants_file(&tenants_path)
+            .unwrap();
+        cfg.store = Some(db_path.clone());
+        HttpServer::coordinator(cfg).unwrap()
+    };
+
+    let first = start();
+    let submitted = call_with_token(
+        &first,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    drop(first);
+
+    let second = start();
+    let path = format!("/v1/jobs/{}", job.id);
+    assert_eq!(
+        call_with_token(&second, ACME_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_with_token(&second, BETA_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    drop(second);
+
+    let _ = std::fs::remove_file(&tenants_path);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = db_path.as_os_str().to_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(std::path::Path::new(&file));
+    }
 }
 
 /// Jobs still open when the server stops are queued again, under their ids, by the next one. A
@@ -5034,6 +5141,58 @@ async fn call_with_token(
         )
         .await
         .unwrap()
+}
+
+/// Named profiles share one directory with no tenant in their names, so tenant tokens may not
+/// use, list or delete them; the admin token passes the check.
+#[tokio::test]
+async fn named_profiles_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+
+    for (method, path, payload) in [
+        ("POST", "/v1/jobs", r#"{"steps":[{"action":"title"}],"profile":"shop"}"#),
+        ("POST", "/v1/sessions", r#"{"profile":"shop"}"#),
+        ("POST", "/v1/scrape", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("POST", "/v1/map", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("POST", "/v1/crawl", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("GET", "/v1/profiles", ""),
+        ("DELETE", "/v1/profiles/shop", ""),
+    ] {
+        let response = call_with_token(&srv, ACME_TOKEN, method, path, payload).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(body(response).await["error"]["code"], "profiles_admin_only");
+    }
+
+    // A job without a profile still runs for the tenant.
+    let plain = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(plain.status(), StatusCode::ACCEPTED);
+
+    // The admin passes the check and reaches the store, which is not configured here.
+    let admin = call(&srv, "GET", "/v1/profiles", Body::empty()).await;
+    assert_eq!(admin.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(admin).await["error"]["code"], "profiles_not_configured");
+
+    srv.shutdown(Duration::ZERO).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

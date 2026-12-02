@@ -591,9 +591,9 @@ impl Inner {
 }
 
 impl Inner {
-    fn store_submitted(&self, job: &Job, request: &Value) {
+    fn store_submitted(&self, job: &Job, tenant: &str, request: &Value) {
         if let Some(store) = &self.store {
-            store.submitted(job, request);
+            store.submitted(job, tenant, request);
         }
     }
 
@@ -771,7 +771,7 @@ impl HttpServer {
                                 failure_evidence: None,
                             },
                         };
-                        valid_pending.push((job, request, trace_ctx));
+                        valid_pending.push((item.tenant, job, request, trace_ctx));
                     }
                     // Written by a version with other rules: it cannot run, so it is over.
                     _ => invalid_ids.push(item.id),
@@ -799,7 +799,7 @@ impl HttpServer {
                 let submitted_ns = telemetry::ms_to_unix_nano(item.job.submitted_at);
                 let started_ns = item.job.started_at.map(telemetry::ms_to_unix_nano);
                 registry.jobs.push_back(Record {
-                    tenant: tenants::DEFAULT_TENANT.to_string(),
+                    tenant: item.tenant,
                     job: item.job,
                     request,
                     trace_ctx,
@@ -810,12 +810,12 @@ impl HttpServer {
                     lease_until: None,
                 });
             }
-            for (job, request, trace_ctx) in valid_pending {
+            for (tenant, job, request, trace_ctx) in valid_pending {
                 tracing::info!(job_id = %job.id, "queued again from the durable store");
                 enqueue_job(
                     &inner,
                     &mut registry,
-                    tenants::DEFAULT_TENANT.to_string(),
+                    tenant,
                     job,
                     request,
                     trace_ctx,
@@ -1133,6 +1133,9 @@ async fn submit(
     request
         .validate_with(inner.allow_any_url())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?;
+    if request.profile.is_some() {
+        require_profile_admin(&tenant)?;
+    }
     if inner.engine.is_none()
         && request
             .steps
@@ -1197,7 +1200,7 @@ async fn submit(
         let id = Uuid::new_v4();
         let job = new_queued_job(id, &trace_ctx);
         // Before the worker starts, so a job is never running without being on file.
-        inner.store_submitted(&job, &raw);
+        inner.store_submitted(&job, &tenant.id, &raw);
         enqueue_job(&inner, registry, tenant.id, job.clone(), request, trace_ctx);
         Ok(job)
     }) {
@@ -1671,7 +1674,9 @@ pub(crate) async fn execute_job(
                             run_error = Some(err);
                         }
                     }
-                    if run_error.is_some() {
+                    // Only browser, network and proxy failures count against fleet health; one
+                    // tenant's broken script must not shrink the fleet or cool down shared proxies.
+                    if run_error.as_ref().is_some_and(|e| e.is_infrastructure()) {
                         page.mark_failed();
                     }
 
@@ -2018,7 +2023,25 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Json<Value> {
     Json(val)
 }
 
-async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, ApiError> {
+/// Named profiles share one directory and carry no tenant in their names, so a tenant could open
+/// or delete another tenant's saved login. Until profiles are kept per tenant, only the admin uses
+/// them.
+pub(crate) fn require_profile_admin(tenant: &tenants::TenantIdentity) -> Result<(), ApiError> {
+    if tenant.is_admin {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "profiles_admin_only",
+        "named profiles are shared by all tenants, so only the admin token may use them",
+    ))
+}
+
+async fn list_profiles(
+    State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
+    require_profile_admin(&tenant)?;
     let engine = inner
         .engine
         .as_ref()
@@ -2045,8 +2068,10 @@ async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, A
 
 async fn delete_profile(
     State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    require_profile_admin(&tenant)?;
     validate_profile_name(&name).map_err(|e| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -2086,7 +2111,11 @@ async fn delete_profile(
     Ok(Json(json!({ "deleted": true, "name": name })))
 }
 
-async fn list_proxies(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, ApiError> {
+async fn list_proxies(
+    State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
+    tenant.require_admin()?;
     let Some(pool) = inner.engine.as_ref().and_then(|e| e.proxy_pool()) else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,

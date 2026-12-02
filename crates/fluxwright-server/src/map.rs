@@ -235,6 +235,7 @@ where
 
 pub(crate) async fn map_handler(
     State(inner): State<Arc<Inner>>,
+    tenant: crate::tenants::TenantIdentity,
     headers: HeaderMap,
     payload: Result<Json<MapRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -255,6 +256,9 @@ pub(crate) async fn map_handler(
 
     let Json(req) =
         payload.map_err(|e| ApiError::new(e.status(), "invalid_request", e.body_text()))?;
+    if req.profile.is_some() {
+        crate::require_profile_admin(&tenant)?;
+    }
 
     if !(1..=MAX_MAP_LIMIT).contains(&req.limit) {
         return Err(ApiError::new(
