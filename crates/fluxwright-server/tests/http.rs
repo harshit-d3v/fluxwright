@@ -958,16 +958,17 @@ async fn cdp_rpc(
     .unwrap()
 }
 
-/// Sends `Runtime.evaluate` (awaiting its promise) and also reports whether a
-/// `Network.loadingFailed` with `net::ERR_BLOCKED_BY_CLIENT` arrived for the session meanwhile.
-async fn eval_seeing_blocked(
+/// Sends `Runtime.evaluate` (awaiting its promise) and returns its reply with the `errorText` of
+/// every `Network.loadingFailed` seen meanwhile and for 2 s after, since the event can trail the
+/// rejected promise.
+async fn eval_collecting_load_failures(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     id: u64,
     sid: &str,
     expression: &str,
-) -> (Value, bool) {
+) -> (Value, Vec<String>) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -980,26 +981,26 @@ async fn eval_seeing_blocked(
     ws.send(Message::Text(payload.to_string().into()))
         .await
         .unwrap();
-    let mut blocked = false;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(msg) = ws.next().await {
-            let Message::Text(text) = msg.unwrap() else {
-                continue;
-            };
-            let v: Value = serde_json::from_str(&text).unwrap();
-            if v["method"] == "Network.loadingFailed"
-                && v["params"]["errorText"] == "net::ERR_BLOCKED_BY_CLIENT"
-            {
-                blocked = true;
-            }
-            if v.get("id").and_then(Value::as_u64) == Some(id) {
-                return (v, blocked);
-            }
+    let mut failures = Vec::new();
+    let mut reply = None;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await else {
+            break;
+        };
+        let Message::Text(text) = msg.unwrap() else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        if v["method"] == "Network.loadingFailed" {
+            failures.push(v["params"]["errorText"].as_str().unwrap_or("").to_string());
         }
-        panic!("WebSocket closed waiting for evaluate {id}");
-    })
-    .await
-    .unwrap()
+        if reply.is_none() && v.get("id").and_then(Value::as_u64) == Some(id) {
+            reply = Some(v);
+            deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        }
+    }
+    (reply.expect("evaluate reply"), failures)
 }
 
 /// A `/cdp` client cannot reach the cloud metadata address from its page: not through a
@@ -1084,9 +1085,12 @@ async fn cdp_gateway_blocks_link_local_requests() {
         let expression = format!(
             "fetch({url:?}, {{ mode: 'no-cors' }}).then(() => 'reached', e => 'failed')"
         );
-        let (res, blocked) = eval_seeing_blocked(&mut ws, id, &sid, &expression).await;
+        let (res, failures) = eval_collecting_load_failures(&mut ws, id, &sid, &expression).await;
         assert_eq!(res["result"]["result"]["value"], "failed", "{url}: {res}");
-        assert!(blocked, "{url} must fail with ERR_BLOCKED_BY_CLIENT, not a network error");
+        assert!(
+            failures.iter().any(|e| e == "net::ERR_BLOCKED_BY_CLIENT"),
+            "{url} must fail with ERR_BLOCKED_BY_CLIENT, saw {failures:?}"
+        );
     }
 
     drop(ws);
