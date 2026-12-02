@@ -769,6 +769,9 @@ impl Engine {
         timeout: Duration,
         eager_page: bool,
     ) -> Result<Arc<ContextGuard>> {
+        // One deadline for the whole call: the time spent waiting for queue room in
+        // `QueueFullMode::Wait` comes out of the time left to wait for a slot.
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.inner.state.lock().await;
@@ -838,7 +841,7 @@ impl Engine {
             }
         }
         self.pump();
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(Error::AcquireTimeout),
             Err(_) => Err(Error::AcquireTimeout),
