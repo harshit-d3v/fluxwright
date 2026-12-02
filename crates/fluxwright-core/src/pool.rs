@@ -2435,7 +2435,7 @@ impl PageLease {
     ) -> Result<()> {
         let base = self.base_url.lock().unwrap().clone();
         let url = resolve_url(base.as_deref(), url);
-        self.engine.hosts.enter(&url, &self.host_slot).await;
+        // No per-host wait: the page stays on its host, and its place there is the page's.
         self.traced(
             "Frame",
             "goto",
@@ -2521,7 +2521,17 @@ impl PageLease {
     pub async fn goto_with(&self, url: &str, wait_until: fluxwright_cdp::WaitUntil) -> Result<()> {
         let base = self.base_url.lock().unwrap().clone();
         let url = resolve_url(base.as_deref(), url);
-        self.engine.hosts.enter(&url, &self.host_slot).await;
+        // Within the navigation timeout: a host kept full by other leases fails this goto
+        // instead of hanging it. `enter` is cancel-safe.
+        let limit = self.navigation_timeout();
+        tokio::time::timeout(limit, self.engine.hosts.enter(&url, &self.host_slot))
+            .await
+            .map_err(|_| {
+                fluxwright_cdp::Error::timeout(
+                    "a free place on the host (max_concurrency_per_host)",
+                    limit.as_millis().min(u64::MAX as u128) as u64,
+                )
+            })?;
         self.traced(
             "Page",
             "goto",
