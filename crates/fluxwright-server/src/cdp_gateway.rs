@@ -603,6 +603,7 @@ async fn run_gateway(
         live_target,
         live_url,
     )));
+    guard_new_targets(&conn, &state, &lease, lease.context_id(), policy.blocker_config());
     if initial_page {
         let _ = create_initial_page(&conn, &state, &lease, &policy, None).await;
     }
@@ -1298,6 +1299,7 @@ async fn handle_browser_command(
             }
             // Spawn so disconnect/cancellation of the caller task cannot abandon a newly created
             // Chrome BrowserContext without disposing it.
+            let blocker = policy.blocker_config();
             let create_handle = tokio::spawn({
                 let conn = conn.clone();
                 let state = state.clone();
@@ -1318,6 +1320,7 @@ async fn handle_browser_command(
                                         true
                                     } else {
                                         lease.mark_external_context(ctx_id);
+                                        guard_new_targets(&conn, &state, &lease, ctx_id, blocker);
                                         g.allowed_contexts.insert(ctx_id.to_string());
                                         g.extra_contexts.push(ctx_id.to_string());
                                         false
@@ -1848,6 +1851,38 @@ fn preset_fetch_patterns(preset: ResourcePreset) -> Vec<Value> {
         .iter()
         .map(|t| json!({ "urlPattern": "*", "resourceType": t, "requestStage": "Request" }))
         .collect()
+}
+
+/// Installs the request blocker on each new page or iframe of external context `ctx_id` while
+/// Chrome still holds it paused, so a popup's first request (`window.open` to the metadata
+/// address) is checked too; the blocker added after `Target.targetCreated` came too late for it.
+/// Weak references: the hook lives in the browser, which the lease keeps alive.
+pub(crate) fn guard_new_targets(
+    conn: &Arc<Connection>,
+    state: &Arc<Mutex<GatewayState>>,
+    lease: &Arc<ContextLease>,
+    ctx_id: &str,
+    blocker: BlockerConfig,
+) {
+    if !blocker.is_enabled() {
+        return;
+    }
+    let (conn, state, weak_lease) = (
+        Arc::downgrade(conn),
+        Arc::downgrade(state),
+        Arc::downgrade(lease),
+    );
+    lease.set_external_target_hook(ctx_id, move |target_id: String, ty: String| {
+        let (conn, state, lease) = (conn.upgrade(), state.upgrade(), weak_lease.upgrade());
+        async move {
+            if !matches!(ty.as_str(), "page" | "iframe") {
+                return;
+            }
+            if let (Some(conn), Some(state), Some(lease)) = (conn, state, lease) {
+                ensure_preset_blocker(&conn, &state, &lease, &target_id, blocker).await;
+            }
+        }
+    });
 }
 
 pub(crate) async fn ensure_preset_blocker(

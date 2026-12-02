@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -489,6 +491,11 @@ pub(crate) fn frame_url(frame: &Value) -> String {
     }
 }
 
+/// `(target_id, target_type)` -> work to finish before a new target of an external context
+/// is let run. See [`CdpBrowser::set_external_target_hook`].
+pub type ExternalTargetHook =
+    Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct CdpBrowser {
     pub id: BrowserId,
     pub pid: u32,
@@ -516,6 +523,9 @@ pub struct CdpBrowser {
     pending_fallback_context: Arc<std::sync::Mutex<Option<String>>>,
     /// Browser contexts delegated to external CDP gateway clients (not prepared by `CdpBrowser`).
     external_contexts: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Per external context: what the gateway must do to a new target (install its request
+    /// blocker) before the paused target is let run.
+    external_target_hooks: Arc<std::sync::Mutex<HashMap<String, ExternalTargetHook>>>,
     /// Sessions owned by external CDP gateway clients (child targets belong to those clients).
     external_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Dedicated worker session_id -> (worker target_id, owning page worker registry).
@@ -581,6 +591,7 @@ impl CdpBrowser {
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         });
@@ -697,6 +708,7 @@ impl CdpBrowser {
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         });
@@ -787,6 +799,18 @@ impl CdpBrowser {
 
     pub fn unmark_external_context(&self, ctx_id: &str) {
         self.external_contexts.lock().unwrap().remove(ctx_id);
+        self.external_target_hooks.lock().unwrap().remove(ctx_id);
+    }
+
+    /// Runs `hook(target_id, target_type)` for each new target of external context `ctx_id`
+    /// while Chrome still holds it paused, before it is let run. The gateway installs its request
+    /// blocker there, so a popup's first request is checked too. Removed with
+    /// [`Self::unmark_external_context`].
+    pub fn set_external_target_hook(&self, ctx_id: &str, hook: ExternalTargetHook) {
+        self.external_target_hooks
+            .lock()
+            .unwrap()
+            .insert(ctx_id.to_string(), hook);
     }
 
     pub fn mark_external_session(&self, session_id: &str) {
@@ -829,7 +853,18 @@ impl CdpBrowser {
                 {
                     if waiting {
                         let conn = self.conn.clone();
+                        let hook = ctx
+                            .as_deref()
+                            .and_then(|c| self.external_target_hooks.lock().unwrap().get(c).cloned());
                         tokio::spawn(async move {
+                            if let Some(hook) = hook {
+                                // Fails open after 10 s, as a blocker that cannot attach does.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    hook(target_id, ty),
+                                )
+                                .await;
+                            }
                             let t = Duration::from_secs(5);
                             let _ = conn
                                 .call("Runtime.runIfWaitingForDebugger", json!({}), Some(&session_id), t)
@@ -3029,6 +3064,7 @@ mod tests {
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         };
@@ -3133,6 +3169,7 @@ mod tests {
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         });
