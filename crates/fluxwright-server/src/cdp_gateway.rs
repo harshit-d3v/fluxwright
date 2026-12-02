@@ -2177,14 +2177,19 @@ fn filter_create_context_params(
 }
 
 /// The proxies a `--proxy-server`-style value names, as `http://<authority>/` URLs for the host
-/// checks: `host:port`, `scheme://host:port`, `http=a:1;https=b:2`, comma or space lists and
-/// `[v6]:port`. `direct://` names none. `None` when an entry has no host.
+/// checks: `host:port`, `scheme://host:port`, `http=a:1;https=b:2`, comma lists and
+/// `[v6]:port`. `direct://` names none. `None` (refused) when an entry has no host, or a host
+/// the checks could misread: non-ASCII (Chrome maps it with IDNA first), inner whitespace, or
+/// an IPv6 address without brackets (Chrome splits its port at the last `:`).
 fn proxy_server_urls(value: &str) -> Option<Vec<String>> {
+    if !value.is_ascii() {
+        return None;
+    }
     let mut urls = Vec::new();
-    for entry in value.split([';', ',', ' ', '\t']).filter(|e| !e.is_empty()) {
+    for entry in value.split([';', ',']).map(str::trim).filter(|e| !e.is_empty()) {
         // `http=host:port` applies the proxy to one URL scheme only.
         let entry = match entry.split_once('=') {
-            Some((scheme, rest)) if !scheme.contains([':', '/']) => rest,
+            Some((scheme, rest)) if !scheme.contains([':', '/']) => rest.trim(),
             _ => entry,
         };
         let authority = match entry.split_once("://") {
@@ -2193,7 +2198,11 @@ fn proxy_server_urls(value: &str) -> Option<Vec<String>> {
             None => entry,
         };
         let authority = authority.split(['/', '?', '#', '\\']).next().unwrap_or("");
-        if authority.is_empty() {
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        if host_port.is_empty()
+            || authority.contains(char::is_whitespace)
+            || (!host_port.starts_with('[') && host_port.matches(':').count() > 1)
+        {
             return None;
         }
         urls.push(format!("http://{authority}/"));
@@ -2722,8 +2731,13 @@ mod tests {
     #[test]
     fn proxy_server_urls_read_chrome_proxy_syntax() {
         assert_eq!(
-            proxy_server_urls("http=a:1;https=socks5://b:2,c:3 direct://").unwrap(),
+            proxy_server_urls("http=a:1;https=socks5://b:2,c:3, direct://").unwrap(),
             vec!["http://a:1/", "http://b:2/", "http://c:3/"]
+        );
+        // Chrome trims whitespace around `=` and each entry.
+        assert_eq!(
+            proxy_server_urls(" http = a:1 ; https= b:2 ").unwrap(),
+            vec!["http://a:1/", "http://b:2/"]
         );
         assert_eq!(proxy_server_urls("[fe80::1]:8080").unwrap(), vec!["http://[fe80::1]:8080/"]);
         assert_eq!(proxy_server_urls("").unwrap(), Vec::<String>::new());
@@ -2746,6 +2760,10 @@ mod tests {
             json!("%31%36%39.254.169.254:80"),
             json!("metadata.google.internal:80"),
             json!("user:pw@169.254.169.254:80"),
+            json!("::ffff:169.254.169.254:80"),
+            json!("socks5://fd00:ec2::254:1080"),
+            json!("①⑥⑨.254.169.254:80"),
+            json!("a:1 169.254.169.254:80"),
             json!("https="),
             json!(42),
         ] {
