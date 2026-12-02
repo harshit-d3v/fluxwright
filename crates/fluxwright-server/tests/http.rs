@@ -1088,7 +1088,8 @@ async fn cdp_gateway_blocks_link_local_requests() {
         let (res, failures) = eval_collecting_load_failures(&mut ws, id, &sid, &expression).await;
         assert_eq!(res["result"]["result"]["value"], "failed", "{url}: {res}");
         assert!(
-            failures.iter().any(|e| e == "net::ERR_BLOCKED_BY_CLIENT"),
+            // Chrome reports a request a DevTools client failed as `...BLOCKED_BY_CLIENT.Inspector`.
+            failures.iter().any(|e| e.starts_with("net::ERR_BLOCKED_BY_CLIENT")),
             "{url} must fail with ERR_BLOCKED_BY_CLIENT, saw {failures:?}"
         );
     }
