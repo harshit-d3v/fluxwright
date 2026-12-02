@@ -301,8 +301,8 @@ or live contexts are shared between jobs. All steps in one job run on the same p
 | GET | `/metrics` | Bearer token | Prometheus scrape endpoint (text format v0.0.4) |
 | GET | `/dashboard` | None | Live HTML fleet dashboard |
 | GET | `/` | None | Live HTML fleet dashboard (alias for `/dashboard`) |
-| GET | `/v1/events` | Bearer token | Server-Sent Events (SSE) stream of fleet and job snapshots |
-| GET | `/v1/live` | Bearer token | List active live browser sessions (jobs and `/cdp` gateway sessions) (standalone only) |
+| GET | `/v1/events` | Admin bearer token | Server-Sent Events (SSE) stream of fleet and job snapshots |
+| GET | `/v1/live` | Bearer token | List active live browser sessions (jobs and `/cdp` gateway sessions; a tenant sees only its own jobs and managed sessions) (standalone only) |
 | POST | `/v1/live/{id}/ticket` | Bearer token | Mint a single-use 30-second WebSocket ticket bound to `{id}` (standalone only) |
 | POST | `/v1/live/{id}/embed` | Bearer token | Mint an embeddable signed live viewer URL & WebSocket token (`read_only` or `interactive`, `10..=3600`s TTL) (standalone only) |
 | GET | `/embed/live/{token}` | Signed `{token}` | Minimal standalone HTML live viewer (`Referrer-Policy: no-referrer`, SHA-256 CSP, configurable `frame-ancestors`) |
@@ -381,7 +381,7 @@ Pass `--tenants-file <path>` (or set `FLUXWRIGHT_TENANTS_FILE`) with a JSON arra
 ```
 
 - Tenant tokens authenticate alongside the primary admin `FLUXWRIGHT_SERVER_TOKEN` using constant-time comparison.
-- Non-admin tenants can only access their own jobs (`/v1/jobs/{id}`), crawls (`/v1/crawl/{id}`), and sessions (`/v1/sessions*`); other tenants' resources return `404`.
+- Non-admin tenants can only access their own jobs (`/v1/jobs/{id}`, including `/pause` and `/resume`), crawls (`/v1/crawl/{id}`), sessions (`/v1/sessions*`), and live views of those jobs and sessions (`/v1/live`, `/v1/live/{id}/ticket`, `/v1/live/{id}/embed`); other tenants' resources return `404`. `/cdp` gateway live views and the `/v1/events` stream are admin-only.
 - Exceeding `rate_limit_per_min` returns `429` (`rate_limit_exceeded`) with `Retry-After`; exceeding `max_concurrent_jobs` returns `429` (`tenant_quota_exceeded`).
 - When tenants are configured, `/metrics` emits `fluxwright_tenant_requests_total`, `fluxwright_tenant_rate_limited_total`, and `fluxwright_tenant_active_jobs` labeled by `tenant`.
 
