@@ -326,7 +326,7 @@ where
     }
 }
 
-const DEFAULT_POLL_INTERVALS: [Duration; 4] = [
+const DEFAULT_POLL_INTERVALS: &[Duration] = &[
     Duration::from_millis(100),
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -354,7 +354,7 @@ where
     M: Fn(&T) -> bool,
 {
     let intervals = if intervals.is_empty() {
-        &DEFAULT_POLL_INTERVALS[..]
+        DEFAULT_POLL_INTERVALS
     } else {
         intervals
     };
