@@ -35,15 +35,38 @@ const SAFE_CREATE_CONTEXT_FIELDS: &[&str] = &[
     "proxyBypassList",
 ];
 
+/// Link-local and cloud-metadata hosts, as they appear in a request URL after Chrome has made it
+/// canonical: `%31%36%39.254.169.254`, `2852039166` and `0xa9.0xfe.0xa9.0xfe` all arrive as
+/// `169.254.169.254`, and `[::ffff:169.254.169.254]` as `[::ffff:a9fe:a9fe]`.
+/// shortcut: literal hosts only. A name whose DNS answer is link-local passes, and so can the
+/// first request of a target opened before its blocker attaches. Deployments block
+/// 169.254.0.0/16 at the network (docs/SERVER.md); per-request DNS checks are a follow-up.
+const LINK_LOCAL_HOST_PATTERNS: &[&str] = &[
+    "169.254.*",
+    "[fe8*",
+    "[fe9*",
+    "[fea*",
+    "[feb*",
+    "[fd00:ec2::254]*",
+    "[::ffff:a9fe:*",
+    "metadata.google.internal*",
+    "metadata/*",
+    "metadata:*",
+    "metadata./*",
+    "metadata.:*",
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BlockerConfig {
     pub(crate) resource_preset: Option<ResourcePreset>,
     pub(crate) block_cookie_banners: bool,
+    /// Fail requests to link-local and cloud-metadata hosts (on unless `allow_any_url`).
+    pub(crate) block_link_local: bool,
 }
 
 impl BlockerConfig {
     pub(crate) fn is_enabled(self) -> bool {
-        self.resource_preset.is_some() || self.block_cookie_banners
+        self.resource_preset.is_some() || self.block_cookie_banners || self.block_link_local
     }
 
     fn fetch_patterns(self) -> Vec<Value> {
@@ -57,6 +80,14 @@ impl BlockerConfig {
                     .iter()
                     .map(|pat| json!({ "urlPattern": pat, "requestStage": "Request" })),
             );
+        }
+        if self.block_link_local {
+            for host in LINK_LOCAL_HOST_PATTERNS {
+                // With and without userinfo (`http://user@169.254.169.254/`).
+                for url in [format!("*://{host}"), format!("*://*@{host}")] {
+                    patterns.push(json!({ "urlPattern": url, "requestStage": "Request" }));
+                }
+            }
         }
         patterns
     }
@@ -76,6 +107,7 @@ impl GatewayPolicy {
         BlockerConfig {
             resource_preset: self.resource_preset,
             block_cookie_banners: self.block_cookie_banners,
+            block_link_local: !self.allow_any_url,
         }
     }
 
@@ -2621,6 +2653,7 @@ mod tests {
         let cmp_only = BlockerConfig {
             resource_preset: None,
             block_cookie_banners: true,
+            block_link_local: false,
         };
         assert!(cmp_only.is_enabled());
         let patterns = cmp_only.fetch_patterns();
@@ -2633,10 +2666,37 @@ mod tests {
         let combined = BlockerConfig {
             resource_preset: Some(ResourcePreset::Scraping),
             block_cookie_banners: true,
+            block_link_local: false,
         };
         assert_eq!(
             combined.fetch_patterns().len(),
             3 + fluxwright::COOKIE_BANNER_URL_PATTERNS.len()
         );
+    }
+
+    /// The link-local block is on whenever `allow_any_url` is off, even with no preset, and
+    /// covers the metadata host with and without userinfo.
+    #[test]
+    fn gateway_blocks_link_local_hosts_unless_any_url_is_allowed() {
+        let policy = |allow_any_url| GatewayPolicy {
+            allow_any_url,
+            enforce_server_proxy: false,
+            resource_preset: None,
+            block_cookie_banners: false,
+            download_dir: PathBuf::new(),
+        };
+        assert!(!policy(true).has_blocker());
+        let guarded = policy(false);
+        assert!(guarded.has_blocker());
+        let urls: Vec<String> = guarded
+            .blocker_config()
+            .fetch_patterns()
+            .iter()
+            .map(|p| p["urlPattern"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(urls.len(), 2 * LINK_LOCAL_HOST_PATTERNS.len());
+        for expected in ["*://169.254.*", "*://*@169.254.*", "*://[::ffff:a9fe:*", "*://metadata/*"] {
+            assert!(urls.iter().any(|u| u == expected), "{expected} missing from {urls:?}");
+        }
     }
 }
