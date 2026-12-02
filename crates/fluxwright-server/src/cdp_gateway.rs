@@ -1239,8 +1239,18 @@ async fn handle_client_text(
         }
         let conn = conn.clone();
         let state = state.clone();
+        let lease = lease.clone();
+        let blocker = policy.blocker_config();
         let out_tx = out_tx.clone();
         tasks.spawn(async move {
+            // A client's own auto-attach can resume a paused child (a service worker) before
+            // the gateway's blocker is on it: hold the resume until the blocker is installed.
+            if method == "Runtime.runIfWaitingForDebugger" && blocker.is_enabled() {
+                let tid = state.lock().await.owned_sessions.get(&sid).cloned();
+                if let Some(tid) = tid.filter(|t| !t.is_empty()) {
+                    ensure_preset_blocker(&conn, &state, &lease, &tid, blocker).await;
+                }
+            }
             let res = conn
                 .call_raw(&method, params, Some(&sid), CDP_CMD_TIMEOUT)
                 .await;
@@ -2178,13 +2188,10 @@ fn filter_create_context_params(
 
 /// The proxies a `--proxy-server`-style value names, as `http://<authority>/` URLs for the host
 /// checks: `host:port`, `scheme://host:port`, `http=a:1;https=b:2`, comma lists and
-/// `[v6]:port`. `direct://` names none. `None` (refused) when an entry has no host, or a host
-/// the checks could misread: non-ASCII (Chrome maps it with IDNA first), inner whitespace, or
-/// an IPv6 address without brackets (Chrome splits its port at the last `:`).
+/// `[v6]:port`. `direct://` names none. `None` (refused) when an entry's `host[:port]` is not
+/// plain: the host checks could misread anything else (`%` escapes, IDNA, userinfo, an IPv6
+/// address without brackets, whose port Chrome splits at the last `:`).
 fn proxy_server_urls(value: &str) -> Option<Vec<String>> {
-    if !value.is_ascii() {
-        return None;
-    }
     let mut urls = Vec::new();
     for entry in value.split([';', ',']).map(str::trim).filter(|e| !e.is_empty()) {
         // `http=host:port` applies the proxy to one URL scheme only.
@@ -2197,17 +2204,39 @@ fn proxy_server_urls(value: &str) -> Option<Vec<String>> {
             Some((_, rest)) => rest,
             None => entry,
         };
-        let authority = authority.split(['/', '?', '#', '\\']).next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or("");
-        if host_port.is_empty()
-            || authority.contains(char::is_whitespace)
-            || (!host_port.starts_with('[') && host_port.matches(':').count() > 1)
-        {
+        let authority = authority.split('/').next().unwrap_or("");
+        if !plain_host_port(authority) {
             return None;
         }
         urls.push(format!("http://{authority}/"));
     }
     Some(urls)
+}
+
+/// `name[:digits]` (ASCII letters, digits, `.`, `-`, `_`) or `[hex:.][:digits]`.
+fn plain_host_port(authority: &str) -> bool {
+    let (host_ok, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((h, p)) => (
+                !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+                p,
+            ),
+            None => return false,
+        },
+        None => {
+            let (h, p) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            (
+                !h.is_empty()
+                    && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                p,
+            )
+        }
+    };
+    host_ok
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Whether a client's `proxyServer` names a link-local or cloud metadata host, literally or by
@@ -2763,6 +2792,8 @@ mod tests {
             json!("::ffff:169.254.169.254:80"),
             json!("socks5://fd00:ec2::254:1080"),
             json!("①⑥⑨.254.169.254:80"),
+            json!("%E2%91%A0%E2%91%A5%E2%91%A8.254.169.254:80"),
+            json!("a:80\\169.254.169.254"),
             json!("a:1 169.254.169.254:80"),
             json!("https="),
             json!(42),
