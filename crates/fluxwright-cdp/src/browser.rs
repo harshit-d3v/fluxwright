@@ -556,7 +556,7 @@ impl CdpBrowser {
         };
         // Over a pipe nothing has waited for Chrome to start yet. A first, cold start on a busy CI
         // machine has taken over 20 s.
-        let version = call_cdp(
+        let version = match call_cdp(
             &conn,
             "Browser.getVersion",
             json!({}),
@@ -564,11 +564,22 @@ impl CdpBrowser {
             Duration::from_secs(60),
         )
         .await
-        .map_err(|e| {
-            Error::Launch(format!(
-                "chromium did not answer on its DevTools connection: {e}"
-            ))
-        })?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // Say how Chrome ended (an OOM kill, a crash, an exit code), if it did: the pipe
+                // closing only shows that it is gone.
+                let mut child = launched.child;
+                let ended = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+                {
+                    Ok(Ok(status)) => format!(" (chrome {status})"),
+                    _ => String::new(),
+                };
+                return Err(Error::Launch(format!(
+                    "chromium did not answer on its DevTools connection: {e}{ended}"
+                )));
+            }
+        };
         let mut capabilities = CdpCapabilities::from_version(&version);
         if capabilities.product.is_empty() {
             capabilities.is_chromium = true;
@@ -2854,6 +2865,21 @@ fn check_prepare_results_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A "Chrome" that exits at once is reported with its exit status, not only as a closed pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_failure_reports_how_chrome_ended() {
+        let opts = LaunchOptions {
+            executable: Some("/usr/bin/false".into()),
+            ..LaunchOptions::default()
+        };
+        let err = match CdpBrowser::launch(opts).await {
+            Ok(_) => panic!("/usr/bin/false cannot answer CDP"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("chrome exit status: 1"), "{err}");
+    }
 
     /// A closed browser is freed: its tasks end and its profile folder goes. Its own event loop
     /// used to keep it alive until the process exited.
