@@ -20,17 +20,17 @@ const KEEP: usize = 1000;
 /// otherwise made each page hold a gigabyte (KEEP of them) and every listener's queue grow.
 const MAX_TEXT: usize = 16 * 1024;
 
-/// `s` cut to [`MAX_TEXT`] bytes on a character boundary, marked with `…` when cut.
-fn capped(mut s: String) -> String {
-    if s.len() > MAX_TEXT {
-        let mut cut = MAX_TEXT;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-        s.push('…');
+/// `s` cut to [`MAX_TEXT`] bytes on a character boundary, marked with `…` when cut. Borrows, so
+/// a page logging a 200 MB string never has it copied whole just to be cut.
+fn capped(s: &str) -> String {
+    if s.len() <= MAX_TEXT {
+        return s.to_string();
     }
-    s
+    let mut cut = MAX_TEXT;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &s[..cut])
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -160,7 +160,7 @@ fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
 /// How a console argument reads: strings as they are, other values as Chrome describes them.
 fn arg_text(o: &Value) -> String {
     match o.get("value") {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => capped(s),
         Some(v) => v.to_string(),
         None => o["unserializableValue"]
             .as_str()
@@ -177,19 +177,17 @@ pub(crate) fn console_message_from_cdp(params: &Value) -> ConsoleMessage {
         .map(|a| a.iter().map(arg_text).collect::<Vec<_>>().join(" "));
     ConsoleMessage {
         kind: params["type"].as_str().unwrap_or("log").to_string(),
-        text: capped(text.unwrap_or_default()),
+        text: capped(&text.unwrap_or_default()),
     }
 }
 
 fn page_error(details: &Value) -> PageError {
     let ex = &details["exception"];
-    let stack = capped(
-        ex["description"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| ex.get("value").map(|_| arg_text(ex)))
-            .unwrap_or_else(|| details["text"].as_str().unwrap_or("Uncaught").to_string()),
-    );
+    let stack = ex["description"]
+        .as_str()
+        .map(capped)
+        .or_else(|| ex.get("value").map(|_| capped(&arg_text(ex))))
+        .unwrap_or_else(|| capped(details["text"].as_str().unwrap_or("Uncaught")));
     if ex["subtype"] != "error" {
         return PageError { name: String::new(), message: stack.clone(), stack };
     }
@@ -479,9 +477,14 @@ mod tests {
     #[test]
     fn huge_console_text_and_errors_are_capped() {
         // 3-byte characters: the cut lands mid-character and must step back.
-        let cut = capped("€".repeat(MAX_TEXT));
+        let cut = capped(&"€".repeat(MAX_TEXT));
         assert!(cut.len() <= MAX_TEXT + '…'.len_utf8() && cut.ends_with('…'), "{}", cut.len());
-        assert_eq!(capped("short".into()), "short");
+        assert_eq!(capped("short"), "short");
+        // Every argument is cut before the arguments are joined.
+        let big = "y".repeat(10 * MAX_TEXT);
+        let msg = console_message_from_cdp(&json!({ "type": "log", "args": [
+            { "type": "string", "value": big }, { "type": "string", "value": big } ] }));
+        assert!(msg.text.len() <= MAX_TEXT + '…'.len_utf8(), "{}", msg.text.len());
         let e = page_error(&json!({ "exception": { "subtype": "error",
             "description": format!("Error: {}", "x".repeat(10 * MAX_TEXT)) } }));
         assert!(e.stack.len() <= MAX_TEXT + 3 && e.message.len() <= MAX_TEXT + 3);

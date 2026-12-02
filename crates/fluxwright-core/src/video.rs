@@ -499,6 +499,10 @@ fn try_mux_webm(
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
+    // ffmpeg is a console program: CREATE_NO_WINDOW keeps it off our console (and out of a
+    // console window of its own under a GUI parent).
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
 
     let Ok(mut child) = cmd.spawn() else {
         return false;

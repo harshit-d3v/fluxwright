@@ -529,6 +529,9 @@ impl HarRecorder {
                     "Target.detachedFromTarget" => {
                         if let Some(sid) = ev.params["sessionId"].as_str() {
                             sessions.remove(sid);
+                            // A closed page's never-finishing requests (EventSource, long polls)
+                            // would otherwise stay here, and keep flush_session waiting.
+                            in_flight.retain(|(s, _), _| s != sid);
                         }
                     }
                     "Network.requestWillBeSent" => {

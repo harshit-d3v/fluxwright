@@ -39,6 +39,9 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell};
 use tracing_subscriber::EnvFilter;
 
 const MAX_NET_RECORDS: usize = 500;
+/// Popups past this many open tabs are closed at once: popup blocking is off, and a page
+/// calling `window.open` in a loop would otherwise open renderers until memory runs out.
+const MAX_TABS: usize = 16;
 const MAX_NET_HEADER_PAIRS: usize = 64;
 const MAX_NET_FIELD_BYTES: usize = 8192;
 const MIN_REMOTE_TOKEN_LEN: usize = 32;
@@ -78,7 +81,9 @@ struct McpRuntimeConfig {
     allow_local_files: bool,
 }
 
-type DialogRule = Arc<std::sync::Mutex<Option<(bool, Option<String>)>>>;
+/// The armed answer for the next dialog: the tab it is for (`None`: whichever tab opens first,
+/// when no tab existed yet), accept or dismiss, and the prompt text.
+type DialogRule = Arc<std::sync::Mutex<Option<(Option<usize>, bool, Option<String>)>>>;
 type LastDialog = Arc<std::sync::Mutex<Option<String>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +383,11 @@ impl FluxwrightMcp {
                 })
                 .await?;
             let ctx = engine.acquire_context().await?;
+            // One guard for the whole context: it also covers a popup's first request, which a
+            // per-page guard attached after the popup opened let through.
+            if !any_url() {
+                netguard::guard_context(&ctx).await?;
+            }
             st.context = Some(ctx);
             st.context_gen += 1;
         }
@@ -407,9 +417,9 @@ impl FluxwrightMcp {
             while let Some(dialog) = dialog_rx.recv().await {
                 let kind = dialog.kind.clone();
                 let message = dialog.message.clone();
-                let rule = dialog_rule.lock().unwrap().take();
+                let rule = take_dialog_rule(&dialog_rule, id);
                 let summary = match rule {
-                    Some((true, prompt_text)) => {
+                    Some((_, true, prompt_text)) => {
                         let note = prompt_text.as_deref().unwrap_or("");
                         let res = dialog.accept(prompt_text.clone()).await;
                         match res {
@@ -418,7 +428,7 @@ impl FluxwrightMcp {
                             Err(e) => format!("{kind} ({message:?}) -> accept failed: {e}"),
                         }
                     }
-                    Some((false, _)) => match dialog.dismiss().await {
+                    Some((_, false, _)) => match dialog.dismiss().await {
                         Ok(()) => format!("{kind} ({message:?}) -> dismissed"),
                         Err(e) => format!("{kind} ({message:?}) -> dismiss failed: {e}"),
                     },
@@ -438,18 +448,17 @@ impl FluxwrightMcp {
         let mut popup_rx = page.subscribe_popups();
         let popup_task = tokio::spawn(async move {
             while let Some(popup_page) = popup_rx.recv().await {
-                if !any_url() {
-                    if let Err(err) = netguard::guard_requests(&popup_page).await {
-                        tracing::warn!(%err, "failed to guard popup requests");
-                        continue;
-                    }
-                }
+                // The context-wide guard from `ensure_context` already covers popups.
                 let Some(state_arc) = state.upgrade() else {
                     break;
                 };
                 let mut st = state_arc.lock().await;
                 if st.context_gen != context_gen || popup_page.is_closed() {
                     continue;
+                }
+                if st.tabs.len() >= MAX_TABS {
+                    tracing::warn!("closed a popup: {MAX_TABS} tabs are already open");
+                    continue; // Dropping the lease closes the popup.
                 }
                 let popup_id = st.next_tab_id;
                 st.next_tab_id += 1;
@@ -482,9 +491,6 @@ impl FluxwrightMcp {
         next_dialog: &DialogRule,
         last_dialog: &LastDialog,
     ) -> fluxwright::Result<Tab> {
-        if !any_url() {
-            netguard::guard_requests(&page).await?;
-        }
         Ok(Self::wrap_tab(
             page,
             id,
@@ -560,6 +566,17 @@ impl FluxwrightMcp {
         }
         let active = st.active;
         Ok(MutexGuard::map(st, |s| &mut s.tabs[active]))
+    }
+}
+
+/// The armed dialog answer, taken only by the tab it was armed for (or by any tab when it was
+/// armed before a tab existed), so a popup's `alert()` does not use up the active tab's rule.
+fn take_dialog_rule(rule: &DialogRule, tab: usize) -> Option<(Option<usize>, bool, Option<String>)> {
+    let mut armed = rule.lock().unwrap();
+    if armed.as_ref().is_some_and(|(for_tab, _, _)| for_tab.is_none_or(|t| t == tab)) {
+        armed.take()
+    } else {
+        None
     }
 }
 
@@ -1495,7 +1512,11 @@ impl FluxwrightMcp {
             prompt_text,
         }): Parameters<HandleDialogArgs>,
     ) -> Result<CallToolResult, McpError> {
-        *self.next_dialog.lock().unwrap() = Some((accept, prompt_text.clone()));
+        let tab = {
+            let st = self.state.lock().await;
+            st.tabs.get(st.active).map(|t| t.id)
+        };
+        *self.next_dialog.lock().unwrap() = Some((tab, accept, prompt_text.clone()));
         let action = if accept { "accept" } else { "dismiss" };
         let last = self.last_dialog.lock().unwrap().clone();
         let mut msg = match &prompt_text {
@@ -1821,7 +1842,7 @@ impl FluxwrightMcp {
             Err(e) => return Ok(tool_err(e)),
         };
         match tab.page.evaluate(&expression).await {
-            Ok(v) => Ok(tool_ok(v.to_string())),
+            Ok(v) => Ok(tool_ok(truncate(v.to_string(), 40_000))),
             Err(e) => Ok(tool_err(e)),
         }
     }
@@ -2355,6 +2376,16 @@ mod tests {
         assert_eq!(page.title().await.unwrap(), "local");
         drop(page);
         engine.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[test]
+    fn dialog_rule_is_taken_only_by_its_tab() {
+        let rule: DialogRule = Arc::new(std::sync::Mutex::new(Some((Some(2), true, None))));
+        assert_eq!(take_dialog_rule(&rule, 5), None, "a popup took the active tab's rule");
+        assert_eq!(take_dialog_rule(&rule, 2), Some((Some(2), true, None)));
+        assert_eq!(take_dialog_rule(&rule, 2), None, "a rule answers one dialog");
+        *rule.lock().unwrap() = Some((None, false, None));
+        assert_eq!(take_dialog_rule(&rule, 7), Some((None, false, None)));
     }
 
     #[test]
@@ -3009,9 +3040,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(dlg.is_error, Some(true));
+        // No tab is open yet, so the rule is for whichever tab opens first.
         assert_eq!(
             *mcp.next_dialog.lock().unwrap(),
-            Some((true, Some("yes".into())))
+            Some((None, true, Some("yes".into())))
         );
     }
 
