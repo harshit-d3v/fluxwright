@@ -3959,3 +3959,19 @@ async fn snapshot_revision_guardrails_and_cookie_banner_blocking() {
     eng.shutdown(Duration::from_secs(5)).await.unwrap();
     srv.abort();
 }
+
+/// `pages` counts open page leases, not contexts: one context with two tabs is two pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_count_pages_not_contexts() {
+    let eng = engine(1, 1).await;
+    let ctx = eng.acquire_context().await.unwrap();
+    let first = ctx.new_page().await.unwrap();
+    let second = ctx.new_page().await.unwrap();
+    let m = eng.metrics().await;
+    assert_eq!((m.contexts, m.pages), (1, 2));
+    drop(second);
+    assert_eq!(eng.metrics().await.pages, 1);
+    drop(first);
+    drop(ctx);
+    eng.shutdown(Duration::from_secs(5)).await.unwrap();
+}

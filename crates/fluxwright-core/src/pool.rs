@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,8 @@ struct Inner {
     rss_refreshing: AtomicBool,
     grants: Arc<tokio::sync::Semaphore>,
     hosts: HostLimits,
+    /// Page leases alive now (a context can hold several), for `MetricsSnapshot::pages`.
+    open_pages: AtomicUsize,
 }
 
 struct State {
@@ -497,6 +499,7 @@ impl Engine {
             rss_cache: Mutex::new((None, HashMap::new())),
             rss_refreshing: AtomicBool::new(false),
             grants: Arc::new(tokio::sync::Semaphore::new(hard_max.clamp(24, 128))),
+            open_pages: AtomicUsize::new(0),
         });
         // Weak: an engine dropped without shutdown() must free its browsers (see Inner's Drop),
         // and this loop holding it would keep it alive forever.
@@ -917,7 +920,7 @@ impl Engine {
         MetricsSnapshot {
             browsers,
             contexts,
-            pages: contexts,
+            pages: self.inner.open_pages.load(Ordering::Relaxed),
             active_leases: leases,
             queued_requests: queued,
             warm_contexts,
@@ -1844,6 +1847,7 @@ fn build_page_lease(
             None => (None, None),
         };
 
+        engine.open_pages.fetch_add(1, Ordering::Relaxed);
         PageLease {
             engine,
             context,
@@ -3968,6 +3972,7 @@ impl PageLease {
 
 impl Drop for PageLease {
     fn drop(&mut self) {
+        self.engine.open_pages.fetch_sub(1, Ordering::Relaxed);
         self.log_task.abort();
         self.popup_task.abort();
         for handle in self.har_route_tasks.lock().unwrap().drain(..) {
