@@ -748,8 +748,7 @@ pub(crate) async fn run_gateway_loop(
                                             {
                                                 g.owned_pages.push(child_tid.clone());
                                             }
-                                            if blocker.is_enabled()
-                                                && matches!(child_ty, "page" | "iframe")
+                                            if blocker.is_enabled() && blocker_guards(child_ty)
                                             {
                                                 blocker_child_tid = Some(child_tid);
                                             }
@@ -853,7 +852,7 @@ pub(crate) async fn run_gateway_loop(
                                 };
                                 let should_block = ev.method == "Target.targetCreated"
                                     && blocker.is_enabled()
-                                    && matches!(ty, "page" | "iframe")
+                                    && blocker_guards(ty)
                                     && !g.blocker_targets.contains(tid);
                                 (true, g.discover_targets, attach_tx, should_block)
                             }
@@ -1240,8 +1239,18 @@ async fn handle_client_text(
         }
         let conn = conn.clone();
         let state = state.clone();
+        let lease = lease.clone();
+        let blocker = policy.blocker_config();
         let out_tx = out_tx.clone();
         tasks.spawn(async move {
+            // A client's own auto-attach can resume a paused child (a service worker) before
+            // the gateway's blocker is on it: hold the resume until the blocker is installed.
+            if method == "Runtime.runIfWaitingForDebugger" && blocker.is_enabled() {
+                let tid = state.lock().await.owned_sessions.get(&sid).cloned();
+                if let Some(tid) = tid.filter(|t| !t.is_empty()) {
+                    ensure_preset_blocker(&conn, &state, &lease, &tid, blocker).await;
+                }
+            }
             let res = conn
                 .call_raw(&method, params, Some(&sid), CDP_CMD_TIMEOUT)
                 .await;
@@ -1318,6 +1327,18 @@ async fn handle_browser_command(
                     return;
                 }
             };
+            if policy.blocker_config().block_link_local
+                && proxy_server_blocked(&filtered["proxyServer"]).await
+            {
+                send_error(
+                    out_tx,
+                    id,
+                    None,
+                    -32000,
+                    "proxyServer must not be a link-local or cloud metadata host",
+                );
+                return;
+            }
             {
                 let mut g = state.lock().await;
                 if g.closing {
@@ -1894,9 +1915,16 @@ fn preset_fetch_patterns(preset: ResourcePreset) -> Vec<Value> {
         .collect()
 }
 
-/// Installs the request blocker on each new page or iframe of external context `ctx_id` while
-/// Chrome still holds it paused, so a popup's first request (`window.open` to the metadata
-/// address) is checked too; the blocker added after `Target.targetCreated` came too late for it.
+/// Target types the request blocker guards: each one sends requests of its own. A worker's
+/// requests skip its page's blocker (VIR-52).
+pub(crate) fn blocker_guards(ty: &str) -> bool {
+    matches!(ty, "page" | "iframe" | "worker" | "shared_worker" | "service_worker")
+}
+
+/// Installs the request blocker on each new page, iframe or top-level worker of external context
+/// `ctx_id` while Chrome still holds it paused, so a popup's first request (`window.open` to the
+/// metadata address) is checked too; the blocker added after `Target.targetCreated` came too late
+/// for it.
 /// Weak references: the hook lives in the browser, which the lease keeps alive.
 pub(crate) fn guard_new_targets(
     conn: &Arc<Connection>,
@@ -1916,7 +1944,7 @@ pub(crate) fn guard_new_targets(
     lease.set_external_target_hook(ctx_id, move |target_id: String, ty: String| {
         let (conn, state, lease) = (conn.upgrade(), state.upgrade(), weak_lease.upgrade());
         async move {
-            if !matches!(ty.as_str(), "page" | "iframe") {
+            if !blocker_guards(&ty) {
                 return;
             }
             if let (Some(conn), Some(state), Some(lease)) = (conn, state, lease) {
@@ -2044,6 +2072,7 @@ pub(crate) async fn ensure_preset_blocker(
                             g.blocker_targets.remove(&target_id);
                         }
                         lease.unmark_external_session(&bsid);
+                        tracing::warn!(%target_id, ?enabled, "request blocker could not enable Fetch; target runs unguarded");
                     }
                     state.lock().await.blocker_waiters.remove(&target_id);
                     let _ = tx.send(true);
@@ -2155,6 +2184,77 @@ fn filter_create_context_params(
         }
     }
     Ok(Value::Object(map))
+}
+
+/// The proxies a `--proxy-server`-style value names, as `http://<authority>/` URLs for the host
+/// checks: `host:port`, `scheme://host:port`, `http=a:1;https=b:2`, comma lists and
+/// `[v6]:port`. `direct://` names none. `None` (refused) when an entry's `host[:port]` is not
+/// plain: the host checks could misread anything else (`%` escapes, IDNA, userinfo, an IPv6
+/// address without brackets, whose port Chrome splits at the last `:`).
+fn proxy_server_urls(value: &str) -> Option<Vec<String>> {
+    let mut urls = Vec::new();
+    for entry in value.split([';', ',']).map(str::trim).filter(|e| !e.is_empty()) {
+        // `http=host:port` applies the proxy to one URL scheme only.
+        let entry = match entry.split_once('=') {
+            Some((scheme, rest)) if !scheme.contains([':', '/']) => rest.trim(),
+            _ => entry,
+        };
+        let authority = match entry.split_once("://") {
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("direct") => continue,
+            Some((_, rest)) => rest,
+            None => entry,
+        };
+        let authority = authority.split('/').next().unwrap_or("");
+        if !plain_host_port(authority) {
+            return None;
+        }
+        urls.push(format!("http://{authority}/"));
+    }
+    Some(urls)
+}
+
+/// `name[:digits]` (ASCII letters, digits, `.`, `-`, `_`) or `[hex:.][:digits]`.
+fn plain_host_port(authority: &str) -> bool {
+    let (host_ok, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((h, p)) => (
+                !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+                p,
+            ),
+            None => return false,
+        },
+        None => {
+            let (h, p) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            (
+                !h.is_empty()
+                    && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                p,
+            )
+        }
+    };
+    host_ok
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Whether a client's `proxyServer` names a link-local or cloud metadata host, literally or by
+/// its DNS answer. A value that does not parse is refused too; null passes.
+async fn proxy_server_blocked(value: &Value) -> bool {
+    let Some(s) = value.as_str() else {
+        return !value.is_null();
+    };
+    let Some(urls) = proxy_server_urls(s) else {
+        return true;
+    };
+    let verdicts = netguard::Verdicts::default();
+    for url in &urls {
+        if netguard::request_blocked(url) || netguard::resolves_to_blocked(url, &verdicts).await {
+            return true;
+        }
+    }
+    false
 }
 
 async fn filter_and_record_targets(
@@ -2360,7 +2460,7 @@ async fn attach_target(
             g.owned_pages.push(target_id.to_string());
         }
     }
-    if blocker.is_enabled() && matches!(ty, "page" | "iframe" | "") {
+    if blocker.is_enabled() && (ty.is_empty() || blocker_guards(ty)) {
         ensure_preset_blocker(conn, state, lease, target_id, blocker).await;
     }
 
@@ -2655,6 +2755,59 @@ mod tests {
         });
         let enforced_ok = filter_create_context_params(&no_proxy, true).unwrap();
         assert_eq!(enforced_ok, json!({ "disposeOnDetach": true }));
+    }
+
+    #[test]
+    fn proxy_server_urls_read_chrome_proxy_syntax() {
+        assert_eq!(
+            proxy_server_urls("http=a:1;https=socks5://b:2,c:3, direct://").unwrap(),
+            vec!["http://a:1/", "http://b:2/", "http://c:3/"]
+        );
+        // Chrome trims whitespace around `=` and each entry.
+        assert_eq!(
+            proxy_server_urls(" http = a:1 ; https= b:2 ").unwrap(),
+            vec!["http://a:1/", "http://b:2/"]
+        );
+        assert_eq!(proxy_server_urls("[fe80::1]:8080").unwrap(), vec!["http://[fe80::1]:8080/"]);
+        assert_eq!(proxy_server_urls("").unwrap(), Vec::<String>::new());
+        assert!(proxy_server_urls("http=").is_none());
+        assert!(proxy_server_urls("socks5://").is_none());
+    }
+
+    /// VIR-52: a client's own proxy must not be the metadata service, in any spelling.
+    #[tokio::test]
+    async fn proxy_server_refuses_link_local_hosts() {
+        for bad in [
+            json!("169.254.169.254:80"),
+            json!("http://169.254.169.254"),
+            json!("socks5://169.254.169.254:1080"),
+            json!("http=127.0.0.1:8080;https=169.254.169.254:80"),
+            json!("127.0.0.1:8888,169.254.169.254:80"),
+            json!("[fe80::1]:8080"),
+            json!("2852039166:80"),
+            json!("0xa9.0xfe.0xa9.0xfe:80"),
+            json!("%31%36%39.254.169.254:80"),
+            json!("metadata.google.internal:80"),
+            json!("user:pw@169.254.169.254:80"),
+            json!("::ffff:169.254.169.254:80"),
+            json!("socks5://fd00:ec2::254:1080"),
+            json!("①⑥⑨.254.169.254:80"),
+            json!("%E2%91%A0%E2%91%A5%E2%91%A8.254.169.254:80"),
+            json!("a:80\\169.254.169.254"),
+            json!("a:1 169.254.169.254:80"),
+            json!("https="),
+            json!(42),
+        ] {
+            assert!(proxy_server_blocked(&bad).await, "{bad} must be refused");
+        }
+        for ok in [
+            Value::Null,
+            json!("http://127.0.0.1:8888"),
+            json!("10.0.0.5:3128"),
+            json!("direct://"),
+        ] {
+            assert!(!proxy_server_blocked(&ok).await, "{ok} must pass");
+        }
     }
 
     #[tokio::test]
