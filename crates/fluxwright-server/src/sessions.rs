@@ -1050,6 +1050,9 @@ pub(crate) async fn create_session(
     };
     req.validate()
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?;
+    if req.profile.is_some() {
+        crate::require_profile_admin(&tenant)?;
+    }
 
     let validated_cdp_endpoint = match req.cdp_endpoint.as_deref() {
         Some(raw) => {

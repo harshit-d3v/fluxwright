@@ -1133,6 +1133,9 @@ async fn submit(
     request
         .validate_with(inner.allow_any_url())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?;
+    if request.profile.is_some() {
+        require_profile_admin(&tenant)?;
+    }
     if inner.engine.is_none()
         && request
             .steps
@@ -2020,7 +2023,25 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Json<Value> {
     Json(val)
 }
 
-async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, ApiError> {
+/// Named profiles share one directory and carry no tenant in their names, so a tenant could open
+/// or delete another tenant's saved login. Until profiles are kept per tenant, only the admin uses
+/// them.
+pub(crate) fn require_profile_admin(tenant: &tenants::TenantIdentity) -> Result<(), ApiError> {
+    if tenant.is_admin {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "profiles_admin_only",
+        "named profiles are shared by all tenants, so only the admin token may use them",
+    ))
+}
+
+async fn list_profiles(
+    State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
+    require_profile_admin(&tenant)?;
     let engine = inner
         .engine
         .as_ref()
@@ -2047,8 +2068,10 @@ async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, A
 
 async fn delete_profile(
     State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    require_profile_admin(&tenant)?;
     validate_profile_name(&name).map_err(|e| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
