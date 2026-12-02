@@ -832,6 +832,68 @@ fn eviction_keeps_active_jobs() {
     assert_eq!(registry.jobs.len(), 3);
 }
 
+/// A tenant's queued job still belongs to that tenant after a restart from `--store`: the owner
+/// can read it and another tenant gets 404.
+#[tokio::test]
+async fn stored_jobs_keep_their_tenant_across_a_restart() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dir = std::env::temp_dir();
+    let db_path = dir.join(format!("fluxwright-tenant-store-{}.sqlite", Uuid::new_v4()));
+    let tenants_path = dir.join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    // A coordinator runs nothing itself, so the job stays queued across the restart.
+    let start = || {
+        let mut cfg = ServerConfig::new(TOKEN.into())
+            .unwrap()
+            .with_tenants_file(&tenants_path)
+            .unwrap();
+        cfg.store = Some(db_path.clone());
+        HttpServer::coordinator(cfg).unwrap()
+    };
+
+    let first = start();
+    let submitted = call_with_token(
+        &first,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    drop(first);
+
+    let second = start();
+    let path = format!("/v1/jobs/{}", job.id);
+    assert_eq!(
+        call_with_token(&second, ACME_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_with_token(&second, BETA_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    drop(second);
+
+    let _ = std::fs::remove_file(&tenants_path);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = db_path.as_os_str().to_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(std::path::Path::new(&file));
+    }
+}
+
 /// Jobs still open when the server stops are queued again, under their ids, by the next one. A
 /// job the client cancelled is over and stays over.
 #[tokio::test]
