@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use fluxwright_cdp::InterceptedRequest;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::pool::PageLease;
+use crate::pool::{ContextLease, PageLease};
 use crate::Result;
 
 /// Whether `url` may be navigated to or fetched at all: web pages only, and never a
@@ -49,6 +49,16 @@ pub fn request_blocked(url: &str) -> bool {
 /// job's steps can slip past through a parser difference, a redirect or `evaluate`.
 pub async fn guard_requests(page: &PageLease) -> Result<()> {
     let requests = page.intercept().await?;
+    tokio::spawn(serve_guarded(requests));
+    Ok(())
+}
+
+/// The same guard for every page of `ctx`, popups included. Context-wide interception is set
+/// up on each new target before Chrome lets it run, so a popup's first request is checked too,
+/// which a per-page guard attached after the popup opens cannot promise. It takes the context's
+/// request channel: do not combine it with `ContextLease::route` on the same context.
+pub async fn guard_context(ctx: &ContextLease) -> Result<()> {
+    let requests = ctx.intercept().await?;
     tokio::spawn(serve_guarded(requests));
     Ok(())
 }

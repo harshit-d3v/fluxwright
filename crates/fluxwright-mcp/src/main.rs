@@ -378,6 +378,11 @@ impl FluxwrightMcp {
                 })
                 .await?;
             let ctx = engine.acquire_context().await?;
+            // One guard for the whole context: it also covers a popup's first request, which a
+            // per-page guard attached after the popup opened let through.
+            if !any_url() {
+                netguard::guard_context(&ctx).await?;
+            }
             st.context = Some(ctx);
             st.context_gen += 1;
         }
@@ -438,12 +443,7 @@ impl FluxwrightMcp {
         let mut popup_rx = page.subscribe_popups();
         let popup_task = tokio::spawn(async move {
             while let Some(popup_page) = popup_rx.recv().await {
-                if !any_url() {
-                    if let Err(err) = netguard::guard_requests(&popup_page).await {
-                        tracing::warn!(%err, "failed to guard popup requests");
-                        continue;
-                    }
-                }
+                // The context-wide guard from `ensure_context` already covers popups.
                 let Some(state_arc) = state.upgrade() else {
                     break;
                 };
@@ -482,9 +482,6 @@ impl FluxwrightMcp {
         next_dialog: &DialogRule,
         last_dialog: &LastDialog,
     ) -> fluxwright::Result<Tab> {
-        if !any_url() {
-            netguard::guard_requests(&page).await?;
-        }
         Ok(Self::wrap_tab(
             page,
             id,
