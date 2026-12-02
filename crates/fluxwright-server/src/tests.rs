@@ -673,6 +673,42 @@ async fn query_tokens_are_refused_everywhere() {
     srv.shutdown(Duration::ZERO).await.unwrap();
 }
 
+/// Worker management and the proxy pool are fleet-wide: a tenant token gets 404 there, so it
+/// cannot drain or remove the workers every tenant shares.
+#[tokio::test]
+async fn fleet_routes_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let coordinator = HttpServer::coordinator(cfg).unwrap();
+
+    for (method, path) in [
+        ("GET", "/v1/workers"),
+        ("POST", "/v1/workers/w1/drain"),
+        ("DELETE", "/v1/workers/w1"),
+    ] {
+        let response = call_with_token(&coordinator, ACME_TOKEN, method, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(
+        call(&coordinator, "GET", "/v1/workers", Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    coordinator.shutdown(Duration::ZERO).await.unwrap();
+}
+
 fn counts(server: &HttpServer) -> (u64, u64, u64) {
     let reg = server.inner.registry.lock().unwrap();
     (reg.succeeded_jobs, reg.failed_jobs, reg.cancelled_jobs)

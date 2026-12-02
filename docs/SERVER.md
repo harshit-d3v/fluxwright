@@ -311,7 +311,7 @@ or live contexts are shared between jobs. All steps in one job run on the same p
 | POST | `/v1/jobs/{id}/resume` | Bearer token | Resume a paused live job (standalone only) |
 | GET | `/v1/profiles` | Bearer token | List saved named profiles (metadata only; requires `--profiles-dir`) |
 | DELETE | `/v1/profiles/{name}` | Bearer token | Delete a saved named profile (requires `--profiles-dir`) |
-| GET | `/v1/proxies` | Bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
+| GET | `/v1/proxies` | Admin bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
 | GET | `/json/version` | Bearer (or `?token=` with `--allow-query-token`) | Standard DevTools discovery JSON pointing at `ws(s)://<host>/cdp` (standalone only) |
 | GET (WS) | `/cdp` | Bearer (or `?token=` with `--allow-query-token`) | Pooled, context-isolated Chrome DevTools Protocol WebSocket gateway (standalone only) |
 | POST | `/v1/sessions` | Bearer token | Mint a persistent managed cloud session (standalone) or assign a sticky worker session (coordinator) |
