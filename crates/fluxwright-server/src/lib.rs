@@ -1649,7 +1649,9 @@ pub(crate) async fn execute_job(
                             run_error = Some(err);
                         }
                     }
-                    if run_error.is_some() {
+                    // Only browser, network and proxy failures count against fleet health; one
+                    // tenant's broken script must not shrink the fleet or cool down shared proxies.
+                    if run_error.as_ref().is_some_and(|e| e.is_infrastructure()) {
                         page.mark_failed();
                     }
 
