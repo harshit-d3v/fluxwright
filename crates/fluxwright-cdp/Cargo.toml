@@ -16,6 +16,7 @@ readme = "../../README.md"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 rustls.workspace = true
+tokio-rustls.workspace = true
 webpki-roots.workspace = true
 futures-util.workspace = true
 serde.workspace = true
