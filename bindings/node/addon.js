@@ -40,7 +40,7 @@ const STATE = { state: ['attached', 'detached', 'visible', 'hidden'] }
 const TIMEOUT = { timeout: true }
 const SHOT = {
   path: true,
-  type: ['png', 'jpeg'],
+  type: ['png', 'jpeg', 'webp'],
   quality: true,
   omitBackground: true,
   annotate: true,
@@ -2647,8 +2647,8 @@ try {
       let type = options?.type
       if (!type && options?.path) {
         const ext = /\.([^./\\]+)$/.exec(options.path)?.[1]?.toLowerCase()
-        type = ext === 'png' ? 'png' : ext === 'jpg' || ext === 'jpeg' ? 'jpeg' : undefined
-        if (!type) throw new TypeError(`${label}.screenshot: ${options.path}: only .png, .jpg and .jpeg are supported`)
+        type = ext === 'png' || ext === 'webp' ? ext : ext === 'jpg' || ext === 'jpeg' ? 'jpeg' : undefined
+        if (!type) throw new TypeError(`${label}.screenshot: ${options.path}: only .png, .jpg, .jpeg and .webp are supported`)
       }
       const forwarded = options
         ? {

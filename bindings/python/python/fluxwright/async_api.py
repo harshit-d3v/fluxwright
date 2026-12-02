@@ -1828,7 +1828,7 @@ class Locator(_AsyncFinders):
         self,
         *,
         path: str | PathLike[str] | None = None,
-        type: Literal["png", "jpeg"] | None = None,
+        type: Literal["png", "jpeg", "webp"] | None = None,
         quality: int | None = None,
         omit_background: bool | None = None,
         annotate: bool | None = None,
@@ -1838,7 +1838,7 @@ class Locator(_AsyncFinders):
         caret: Literal["hide", "initial"] | None = None,
         timeout: float | None = None,
     ) -> bytes:
-        """PNG or JPEG of the element, once it is visible and still; with ``path``, also written there."""
+        """PNG, JPEG or WebP of the element, once it is visible and still; with ``path``, also written there."""
         return await self._trace(
             "screenshot",
             lambda: self._impl.screenshot(

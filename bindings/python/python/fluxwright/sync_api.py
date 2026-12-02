@@ -596,7 +596,7 @@ class Locator(_Finders):
         self,
         *,
         path: str | PathLike[str] | None = None,
-        type: Literal["png", "jpeg"] | None = None,
+        type: Literal["png", "jpeg", "webp"] | None = None,
         quality: int | None = None,
         omit_background: bool | None = None,
         annotate: bool | None = None,
@@ -606,7 +606,7 @@ class Locator(_Finders):
         caret: Literal["hide", "initial"] | None = None,
         timeout: float | None = None,
     ) -> bytes:
-        """PNG or JPEG of the element, once it is visible and still; with ``path``, also written there."""
+        """PNG, JPEG or WebP of the element, once it is visible and still; with ``path``, also written there."""
         return _run(
             self._impl.screenshot,
             path=path,
@@ -1851,7 +1851,7 @@ class Page(_Finders):
         *,
         path: str | PathLike[str] | None = None,
         full_page: bool | None = None,
-        type: Literal["png", "jpeg"] | None = None,
+        type: Literal["png", "jpeg", "webp"] | None = None,
         quality: int | None = None,
         clip: FloatRect | None = None,
         omit_background: bool | None = None,
@@ -1862,7 +1862,7 @@ class Page(_Finders):
         caret: Literal["hide", "initial"] | None = None,
         timeout: float | None = None,
     ) -> bytes:
-        """PNG or JPEG; with ``path``, also written there (extension picks type if omitted)."""
+        """PNG, JPEG or WebP; with ``path``, also written there (extension picks type if omitted)."""
         return _run(
             self._impl.screenshot,
             path=path,
