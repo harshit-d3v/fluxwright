@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::cdp_gateway::{
     compute_enforce_server_proxy, create_initial_page, detach_client_sessions,
-    ensure_preset_blocker, ensure_session_observer, host_base, percent_decode_str,
+    ensure_preset_blocker, ensure_session_observer, guard_new_targets, host_base, percent_decode_str,
     run_gateway_loop, spawn_fail_blocked_request, teardown_gateway_state, GatewayPolicy,
     GatewayState,
 };
@@ -1194,6 +1194,7 @@ pub(crate) async fn create_session(
         live_target,
         live_url.clone(),
     )));
+    guard_new_targets(&conn, &state, &lease, lease.context_id(), policy.blocker_config());
     // Subscribe before installing the page/blocker so no disconnect or Fetch.requestPaused is missed.
     let cdp_events = conn.subscribe_unbounded();
     let viewport = req.viewport.map(|v| (v.width, v.height));

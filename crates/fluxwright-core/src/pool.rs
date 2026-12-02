@@ -1971,6 +1971,22 @@ impl ContextLease {
         self.guard.browser.unmark_external_context(ctx_id);
     }
 
+    /// Runs `hook(target_id, target_type)` for each new target of external context `ctx_id`
+    /// before Chrome lets it run (see `CdpBrowser::set_external_target_hook`).
+    pub fn set_external_target_hook<F, Fut>(&self, ctx_id: &str, hook: F)
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.guard.browser.set_external_target_hook(
+            ctx_id,
+            Arc::new(move |target_id: String, ty: String| {
+                Box::pin(hook(target_id, ty))
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            }),
+        );
+    }
+
     pub fn mark_external_session(&self, session_id: &str) {
         self.guard.browser.mark_external_session(session_id);
     }
