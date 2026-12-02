@@ -1657,7 +1657,12 @@ impl CdpPage {
     }
 
     pub async fn evaluate(&self, expression: &str, timeout: Duration) -> Result<Value> {
+        // A script can change the URL (pushState, location.hash). Its event reaches us before the
+        // reply, but the shared URL is set by another task: read our own copy, so url() is current
+        // when evaluate returns, as in Playwright.
+        let mut events = self.browser.subscribe_session(self.sid());
         let res = self.eval_in(&self.main_scope(), expression, true, timeout).await?;
+        self.drain_url_events(&mut events.rx);
         Ok(res["value"].clone())
     }
 
