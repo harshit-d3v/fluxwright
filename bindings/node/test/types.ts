@@ -446,6 +446,54 @@ export function typedRunner(): void {
   test.describe.only('only suite', () => {})
   test.describe.skip('skipped suite', () => {})
 
+  // test.extend(): custom fixtures keep built-in autocomplete and add the new ones.
+  const todoTest = test.extend<{ todo: { title: string }; apiURL: string }>({
+    apiURL: 'https://api.example.com',
+    todo: async ({ page, apiURL }, use, info: TestInfo) => {
+      await page.goto(apiURL)
+      await use({ title: info.title })
+    },
+  })
+  todoTest.beforeEach(async ({ todo, context }) => {
+    void [todo.title, context.pages()]
+  })
+  todoTest('uses custom fixtures', async ({ todo, page, baseURL, apiURL }) => {
+    const title: string = todo.title
+    void [title, baseURL, apiURL]
+    await page.goto('/')
+  })
+  todoTest.only('focused custom test', async ({ todo }) => {
+    void todo
+  })
+  const countTest = todoTest.extend<{ count: number }>({
+    count: [
+      async ({ todo }, use) => {
+        await use(todo.title.length)
+      },
+      { scope: 'test' },
+    ],
+  })
+  countTest('chained fixtures', async ({ count, todo, browser }) => {
+    const n: number = count
+    void [n, todo.title, browser]
+  })
+  const navigatedTest = test.extend({
+    page: async ({ page }, use) => {
+      await page.goto('/')
+      await use(page)
+    },
+  })
+  navigatedTest('built-in override', async ({ page, context }) => {
+    await page.goto('/next')
+    void context
+  })
+  // @ts-expect-error use() must receive the declared fixture type
+  test.extend<{ n: number }>({ n: async ({}, use) => use('not a number') })
+  // @ts-expect-error worker-scoped fixtures are not supported
+  test.extend<{ w: number }>({ w: [async ({}, use) => use(1), { scope: 'worker' }] })
+  // @ts-expect-error unknown fixture name
+  todoTest('unknown fixture', async ({ nope }) => void nope)
+
   const fx: FluxwrightFixtures = createFluxwrightFixtures({ maxBrowsers: 2, baseURL: 'https://example.com' })
   void fx.vitest
   void fx.withPage(async ({ page, context, browser }) => {

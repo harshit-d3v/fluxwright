@@ -44,6 +44,8 @@ Single-page scripts usually need only an import change plus optional `maxBrowser
   });
 ```
 
+Custom fixtures from `test.extend({ ... })` carry over, including dependencies on `page`/`context`/`browser`/`baseURL`, chaining, and overriding built-ins. Only test-scoped fixtures are supported: a `{ scope: "worker" }` fixture throws, and `{ auto: true }` is ignored.
+
 Run tests in parallel across the pooled browser fleet:
 
 ```bash
