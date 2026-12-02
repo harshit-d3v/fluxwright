@@ -591,9 +591,9 @@ impl Inner {
 }
 
 impl Inner {
-    fn store_submitted(&self, job: &Job, request: &Value) {
+    fn store_submitted(&self, job: &Job, tenant: &str, request: &Value) {
         if let Some(store) = &self.store {
-            store.submitted(job, request);
+            store.submitted(job, tenant, request);
         }
     }
 
@@ -771,7 +771,7 @@ impl HttpServer {
                                 failure_evidence: None,
                             },
                         };
-                        valid_pending.push((job, request, trace_ctx));
+                        valid_pending.push((item.tenant, job, request, trace_ctx));
                     }
                     // Written by a version with other rules: it cannot run, so it is over.
                     _ => invalid_ids.push(item.id),
@@ -799,7 +799,7 @@ impl HttpServer {
                 let submitted_ns = telemetry::ms_to_unix_nano(item.job.submitted_at);
                 let started_ns = item.job.started_at.map(telemetry::ms_to_unix_nano);
                 registry.jobs.push_back(Record {
-                    tenant: tenants::DEFAULT_TENANT.to_string(),
+                    tenant: item.tenant,
                     job: item.job,
                     request,
                     trace_ctx,
@@ -810,12 +810,12 @@ impl HttpServer {
                     lease_until: None,
                 });
             }
-            for (job, request, trace_ctx) in valid_pending {
+            for (tenant, job, request, trace_ctx) in valid_pending {
                 tracing::info!(job_id = %job.id, "queued again from the durable store");
                 enqueue_job(
                     &inner,
                     &mut registry,
-                    tenants::DEFAULT_TENANT.to_string(),
+                    tenant,
                     job,
                     request,
                     trace_ctx,
@@ -1197,7 +1197,7 @@ async fn submit(
         let id = Uuid::new_v4();
         let job = new_queued_job(id, &trace_ctx);
         // Before the worker starts, so a job is never running without being on file.
-        inner.store_submitted(&job, &raw);
+        inner.store_submitted(&job, &tenant.id, &raw);
         enqueue_job(&inner, registry, tenant.id, job.clone(), request, trace_ctx);
         Ok(job)
     }) {
