@@ -936,6 +936,7 @@ async fn crawl_one_page(
         JobTraceContext::from_headers(None),
         0,
         progress,
+        Duration::ZERO,
     )
     .await
     {
