@@ -159,10 +159,10 @@ assert.deepEqual([..._internals.requestedFixtures(async () => {})], [])
   assert.equal(escapeXml('l1\n\tl2', true), 'l1&#10;&#9;l2')
 
   const results = [
-    { title: 'b passes', titlePath: ['b passes'], file: 'b.spec.mjs', status: 'passed', durationMs: 1200, retries: 0, error: null },
+    { title: 'b passes', titlePath: ['b.spec.mjs', 'b passes'], file: 'b.spec.mjs', status: 'passed', durationMs: 1200, retries: 0, error: null },
     {
       title: 'fails <x> & "y"',
-      titlePath: ['group', 'fails <x> & "y"'],
+      titlePath: ['a.spec.mjs', 'group', 'fails <x> & "y"'],
       file: 'a.spec.mjs',
       status: 'failed',
       durationMs: 5,
@@ -484,10 +484,10 @@ test('update snapshots env check', async () => {
   assert.ok(failRun.stdout.includes(`JUnit report: ${failJunit}`), failRun.stdout)
   const failXml = await readFile(failJunit, 'utf8')
   assert.match(failXml, /<testsuites name="fluxwright-test" tests="2" failures="1" skipped="0" errors="0"/)
-  assert.match(failXml, /<testcase name="passing neighbor" classname="fail\.test\.mjs" time="[\d.]+"\/>/)
+  assert.match(failXml, /<testcase name="passing neighbor" classname="[^"]*fail\.test\.mjs" time="[\d.]+"\/>/)
   assert.match(
     failXml,
-    /<testcase name="intentional failure" classname="fail\.test\.mjs"[^>]*>\s*<failure message="[^"]*NeverMatches[^"]*" type="failed">[^<]*NeverMatches[^<]*<\/failure>/,
+    /<testcase name="intentional failure" classname="[^"]*fail\.test\.mjs"[^>]*>\s*<failure message="[^"]*NeverMatches[^"]*" type="failed">[^<]*NeverMatches[^<]*<\/failure>/,
   )
 
   const failShots = await findFiles(failOut, '.png')

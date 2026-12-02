@@ -38,7 +38,9 @@ function counts(results) {
 }
 
 function formatTestCase(r) {
-  const name = (r.titlePath && r.titlePath.length ? r.titlePath : [r.title]).join(' › ')
+  const parts = r.titlePath && r.titlePath.length ? r.titlePath : [r.title]
+  // titlePath starts with the file, which is already the classname.
+  const name = (parts.length > 1 && parts[0] === r.file ? parts.slice(1) : parts).join(' › ')
   const open = `    <testcase name="${escapeXml(name, true)}" classname="${escapeXml(r.file, true)}" time="${seconds(r.durationMs)}"`
   const err = r.error || {}
   if (isFailure(r)) {
