@@ -16,6 +16,10 @@ use tracing::{info, warn};
 
 use crate::error::{Error, IgnoreDefaultArgs, LaunchOptions, Result};
 
+/// Win32 `CREATE_NO_WINDOW`: a console program gets no console of its own and shares none.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|v| !v.is_empty())
@@ -504,6 +508,11 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
             Stdio::piped()
         })
         .kill_on_drop(true);
+    // chrome-headless-shell.exe is a console program: without this it shares our console (and
+    // dies at start with 0xc0000142 if that console is gone) or opens a window under a GUI
+    // parent. chrome.exe is a GUI program, for which Windows ignores the flag.
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     #[cfg(unix)]
     {
