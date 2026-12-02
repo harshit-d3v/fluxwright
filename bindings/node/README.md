@@ -120,6 +120,8 @@ test("homepage renders", async ({ page }) => {
 });
 ```
 
+For CI, `--reporter=list,junit` also writes JUnit XML to `test-results/junit.xml`. Change the path with `--junit-output=<path>`, the `FLUXWRIGHT_JUNIT_OUTPUT_FILE` environment variable, or `reporter: [['junit', { outputFile: 'results.xml' }]]` in `fluxwright.config.mjs`, in that order of precedence.
+
 Use `createFluxwrightFixtures()` from `fluxwright/test` to reuse the same pooled browser fixtures inside `node:test` or Vitest.
 
 ## Develop
