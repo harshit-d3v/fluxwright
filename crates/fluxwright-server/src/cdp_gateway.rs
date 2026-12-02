@@ -2028,12 +2028,8 @@ pub(crate) async fn ensure_preset_blocker(
                         )
                         .await;
                     if !matches!(enabled, Ok(Ok(_))) {
-                        {
-                            let mut g = state.lock().await;
-                            g.blocker_sessions.remove(&bsid);
-                            g.blocker_targets.remove(&target_id);
-                        }
-                        lease.unmark_external_session(&bsid);
+                        // Detach first: until then the gateway still answers this session's
+                        // paused requests (Fetch.enable may have applied despite the error).
                         let _ = conn
                             .call_raw(
                                 "Target.detachFromTarget",
@@ -2042,6 +2038,12 @@ pub(crate) async fn ensure_preset_blocker(
                                 CLEANUP_TIMEOUT,
                             )
                             .await;
+                        {
+                            let mut g = state.lock().await;
+                            g.blocker_sessions.remove(&bsid);
+                            g.blocker_targets.remove(&target_id);
+                        }
+                        lease.unmark_external_session(&bsid);
                     }
                     state.lock().await.blocker_waiters.remove(&target_id);
                     let _ = tx.send(true);
