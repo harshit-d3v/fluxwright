@@ -5916,7 +5916,7 @@ fn otlp_endpoint_flag_validates_and_derives_traces_path() {
         "http://127.0.0.1:0",
         "http://127.0.0.1:notaport",
         "http://[::1",
-        "http://127.0.0.1:4318\v1",
+        r"http://127.0.0.1:4318\v1",
     ] {
         assert!(
             matches!(
