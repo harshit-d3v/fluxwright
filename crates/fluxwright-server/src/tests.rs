@@ -691,6 +691,9 @@ async fn fleet_routes_are_admin_only_with_tenants() {
         .unwrap();
     let _ = std::fs::remove_file(&tenants_path);
     let coordinator = HttpServer::coordinator(cfg).unwrap();
+    // A real worker, so a 404 below comes from the admin check, not from "worker not found".
+    let lease = call(&coordinator, "POST", "/v1/workers/w1/lease", r#"{"max_jobs":1}"#).await;
+    assert_eq!(lease.status(), StatusCode::OK);
 
     for (method, path) in [
         ("GET", "/v1/workers"),
@@ -700,12 +703,18 @@ async fn fleet_routes_are_admin_only_with_tenants() {
         let response = call_with_token(&coordinator, ACME_TOKEN, method, path, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
     }
-    assert_eq!(
-        call(&coordinator, "GET", "/v1/workers", Body::empty())
-            .await
-            .status(),
-        StatusCode::OK
-    );
+
+    // The worker is still there and not draining.
+    let listed = call(&coordinator, "GET", "/v1/workers", Body::empty()).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = body(listed).await;
+    let w1 = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker"] == "w1")
+        .unwrap_or_else(|| panic!("w1 was removed: {listed}"));
+    assert_eq!(w1["draining"], false, "{listed}");
     coordinator.shutdown(Duration::ZERO).await.unwrap();
 }
 
