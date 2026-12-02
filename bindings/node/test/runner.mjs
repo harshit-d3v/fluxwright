@@ -12,6 +12,7 @@ import { createFluxwrightFixtures, expect as runnerExpect, _internals } from 'fl
 
 const require = createRequire(import.meta.url)
 const { runCli, compileGrepMatcher } = require('../cli_test.js')
+const { escapeXml, formatJunitReport } = require('../junit_report.js')
 
 const execFileAsync = promisify(execFile)
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -147,6 +148,80 @@ assert.deepEqual([..._internals.requestedFixtures(async () => {})], [])
   assert.throws(() => compileGrepMatcher('(unclosed'), /Invalid --grep regex/)
   assert.throws(() => compileGrepMatcher('*bad'), /Invalid --grep regex/)
   assert.throws(() => compileGrepMatcher('a{3,1}'), /Invalid --grep regex/)
+}
+
+// 1b. JUnit XML formatter: structure, status mapping, escaping, determinism.
+{
+  assert.equal(escapeXml(`<a href="x">&'`), '&lt;a href=&quot;x&quot;&gt;&amp;&apos;')
+  assert.equal(escapeXml('a\u0000b\u0008c\u000bd\u001be\ufffef\uffffg\ud800h\udc00i'), 'abcdefghi')
+  assert.equal(escapeXml('ok \ud83d\ude00 \u00e9'), 'ok \ud83d\ude00 \u00e9', 'valid astral and BMP chars are kept')
+  assert.equal(escapeXml('l1\n\tl2\r'), 'l1\n\tl2&#13;')
+  assert.equal(escapeXml('l1\n\tl2', true), 'l1&#10;&#9;l2')
+
+  const results = [
+    { title: 'b passes', titlePath: ['b passes'], file: 'b.spec.mjs', status: 'passed', durationMs: 1200, retries: 0, error: null },
+    {
+      title: 'fails <x> & "y"',
+      titlePath: ['group', 'fails <x> & "y"'],
+      file: 'a.spec.mjs',
+      status: 'failed',
+      durationMs: 5,
+      retries: 0,
+      error: { message: "expected 'A' <got> B\nline2\u001b[31m", stack: 'Error: boom\n    at a.spec.mjs:3:9 \u0000' },
+    },
+    { title: 'slow', titlePath: ['slow'], file: 'a.spec.mjs', status: 'timedOut', durationMs: 30000, retries: 0, error: { message: 'Timeout 30000ms exceeded' } },
+    { title: 'later', titlePath: ['later'], file: 'b.spec.mjs', status: 'skipped', durationMs: 0, retries: 0, error: null },
+    {
+      title: 'wobbly',
+      titlePath: ['wobbly'],
+      file: 'c.spec.mjs',
+      status: 'flaky',
+      durationMs: 7,
+      retries: 1,
+      error: { message: 'first try failed', stack: 'Error: first try failed\n    at c.spec.mjs:2:1' },
+    },
+  ]
+  const report = { startedAt: '2026-01-02T03:04:05.000Z', durationMs: 31212, results }
+  const xml = formatJunitReport(report)
+  assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites '))
+  assert.ok(xml.endsWith('</testsuites>\n'))
+  assert.match(xml, /<testsuites name="fluxwright-test" tests="5" failures="2" skipped="1" errors="0" time="31\.212">/)
+  assert.doesNotMatch(xml, /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/, 'no XML 1.0 invalid chars')
+  // Suites are sorted by file, and every suite is closed.
+  const suiteNames = [...xml.matchAll(/<testsuite name="([^"]*)"/g)].map((m) => m[1])
+  assert.deepEqual(suiteNames, ['a.spec.mjs', 'b.spec.mjs', 'c.spec.mjs'])
+  assert.equal(xml.split('</testsuite>').length - 1, 3)
+  assert.equal(xml.split('<testcase ').length - 1, 5)
+  assert.match(
+    xml,
+    /<testsuite name="a\.spec\.mjs" tests="2" failures="2" skipped="0" errors="0" time="30\.005" timestamp="2026-01-02T03:04:05\.000Z">/,
+  )
+  assert.match(xml, /<testsuite name="b\.spec\.mjs" tests="2" failures="0" skipped="1" errors="0" time="1\.200"/)
+  // Failure: escaped name, message attribute with encoded newline, stack trace as body.
+  assert.ok(
+    xml.includes(
+      '<testcase name="group \u203a fails &lt;x&gt; &amp; &quot;y&quot;" classname="a.spec.mjs" time="0.005">\n' +
+        '      <failure message="expected &apos;A&apos; &lt;got&gt; B&#10;line2[31m" type="failed">Error: boom\n    at a.spec.mjs:3:9 </failure>\n' +
+        '    </testcase>',
+    ),
+    xml,
+  )
+  // timedOut without a stack falls back to the message.
+  assert.ok(xml.includes('<failure message="Timeout 30000ms exceeded" type="timedOut">Timeout 30000ms exceeded</failure>'), xml)
+  assert.ok(xml.includes('<testcase name="later" classname="b.spec.mjs" time="0.000">\n      <skipped/>\n    </testcase>'), xml)
+  assert.ok(xml.includes('<testcase name="b passes" classname="b.spec.mjs" time="1.200"/>'), xml)
+  // Flaky counts as passed: no <failure>, the earlier error goes to system-out.
+  const flakyStart = xml.indexOf('<testcase name="wobbly"')
+  const flakyCase = xml.slice(flakyStart, xml.indexOf('</testsuite>', flakyStart))
+  assert.doesNotMatch(flakyCase, /<failure/)
+  assert.match(flakyCase, /<system-out>Flaky: passed on retry 1\.\nError: first try failed\n {4}at c\.spec\.mjs:2:1<\/system-out>/)
+  // Deterministic: worker completion order across files does not change the output.
+  const reordered = [results[4], results[0], results[1], results[3], results[2]]
+  assert.equal(formatJunitReport({ ...report, results: reordered }), xml)
+  assert.equal(
+    formatJunitReport({ results: [] }),
+    '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="fluxwright-test" tests="0" failures="0" skipped="0" errors="0" time="0.000">\n</testsuites>\n',
+  )
 }
 
 const tmpBase = await mkdtemp(join(__dirname, '.tmp-runner-'))
@@ -393,10 +468,12 @@ test('update snapshots env check', async () => {
   assert.equal(snapJson.results.length, 1)
   assert.equal(snapJson.results[0].status, 'passed')
 
+  const failJunit = join(tmpBase, 'fail-junit', 'custom.xml')
   const failRun = await runCliSubprocess([
     failDir,
     '--grep=intentional failure|passing neighbor',
-    '--reporter=list,html',
+    '--reporter=list,html,junit',
+    `--junit-output=${failJunit}`,
     '--trace=retain-on-failure',
     '--video=retain-on-failure',
     `--output=${failOut}`,
@@ -404,6 +481,14 @@ test('update snapshots env check', async () => {
   ])
   assert.equal(failRun.code, 1, 'failing test suite must exit 1')
   assert.match(failRun.stdout, /1 passed, 1 failed/)
+  assert.ok(failRun.stdout.includes(`JUnit report: ${failJunit}`), failRun.stdout)
+  const failXml = await readFile(failJunit, 'utf8')
+  assert.match(failXml, /<testsuites name="fluxwright-test" tests="2" failures="1" skipped="0" errors="0"/)
+  assert.match(failXml, /<testcase name="passing neighbor" classname="fail\.test\.mjs" time="[\d.]+"\/>/)
+  assert.match(
+    failXml,
+    /<testcase name="intentional failure" classname="fail\.test\.mjs"[^>]*>\s*<failure message="[^"]*NeverMatches[^"]*" type="failed">[^<]*NeverMatches[^<]*<\/failure>/,
+  )
 
   const failShots = await findFiles(failOut, '.png')
   assert.equal(failShots.length, 1, 'expected exactly one failure screenshot')
@@ -780,6 +865,76 @@ test('sibling test', async () => {
     const tvVideos = [...(await findFiles(fxTvDir, '.avi')), ...(await findFiles(fxTvDir, '.webm'))]
     assert.equal(tvTraces.length, 2, `expected 2 traces from withPage + vitest, got ${tvTraces.length}`)
     assert.equal(tvVideos.length, 2, `expected 2 videos from withPage + vitest, got ${tvVideos.length}`)
+  }
+
+  // 12. JUnit reporter from the CLI: default path, config/env/flag precedence, skipped and flaky, escaping.
+  {
+    const junitDir = join(tmpBase, 'junit-project')
+    await mkdir(junitDir, { recursive: true })
+    const oddTitle = 'odd <a> & "b" \'c\' \u0001\u001b end'
+    await writeFile(
+      join(junitDir, 'junit.test.mjs'),
+      `
+import { test, expect } from 'fluxwright/test'
+test('plain pass', async () => { expect(1).toBe(1) })
+test.skip('skipped one', async () => {})
+test(${JSON.stringify(oddTitle)}, async () => { expect(2).toBe(2) })
+test('flaky one', async ({}, info) => {
+  if (info.retry === 0) throw new Error('first <try> & \\u0007 fails')
+})
+`,
+      'utf8',
+    )
+    await writeFile(
+      join(junitDir, 'junit.config.mjs'),
+      `export default { retries: 1, reporter: [['junit', { outputFile: 'cfg-out/junit.xml' }]] }\n`,
+      'utf8',
+    )
+    // An empty env value counts as unset.
+    const noEnv = { FLUXWRIGHT_JUNIT_OUTPUT_FILE: '' }
+
+    // Default path; --reporter=junit alone writes nothing to stdout.
+    const defRun = await runCliSubprocess(['junit.test.mjs', '--reporter=junit', '--retries=1'], noEnv, junitDir)
+    assert.equal(defRun.code, 0, defRun.stderr)
+    assert.equal(defRun.stdout, '')
+    const defXml = await readFile(join(junitDir, 'test-results', 'junit.xml'), 'utf8')
+    assert.match(defXml, /<testsuites name="fluxwright-test" tests="4" failures="0" skipped="1" errors="0"/)
+    assert.match(defXml, /<testsuite name="junit\.test\.mjs" tests="4" failures="0" skipped="1"/)
+    assert.match(defXml, /<testcase name="skipped one" classname="junit\.test\.mjs" time="0\.000">\s*<skipped\/>\s*<\/testcase>/)
+    assert.match(defXml, /<testcase name="flaky one"[^>]*>\s*<system-out>Flaky: passed on retry 1\.\nError: first &lt;try&gt; &amp;  fails/)
+    assert.ok(defXml.includes('<testcase name="odd &lt;a&gt; &amp; &quot;b&quot; &apos;c&apos;  end" classname="junit.test.mjs"'), defXml)
+    assert.doesNotMatch(defXml, /<failure/)
+    assert.doesNotMatch(defXml, /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/)
+
+    // Config [['junit', { outputFile }]] resolves against the config dir; combined list,junit keeps the list output.
+    const cfgRun = await runCliSubprocess(['junit.test.mjs', '--config=junit.config.mjs', '--reporter=list,junit'], noEnv, junitDir)
+    assert.equal(cfgRun.code, 0, cfgRun.stderr)
+    const cfgXmlPath = join(junitDir, 'cfg-out', 'junit.xml')
+    assert.match(cfgRun.stdout, /2 passed, 1 flaky, 1 skipped/)
+    assert.ok(cfgRun.stdout.includes(`JUnit report: ${cfgXmlPath}`), cfgRun.stdout)
+    assert.match(await readFile(cfgXmlPath, 'utf8'), /tests="4" failures="0" skipped="1"/)
+
+    // FLUXWRIGHT_JUNIT_OUTPUT_FILE beats config; --junit-output beats both.
+    const envRun = await runCliSubprocess(
+      ['junit.test.mjs', '--config=junit.config.mjs', '--grep=plain pass'],
+      { FLUXWRIGHT_JUNIT_OUTPUT_FILE: 'env-out/env.xml' },
+      junitDir,
+    )
+    assert.equal(envRun.code, 0, envRun.stderr)
+    assert.match(await readFile(join(junitDir, 'env-out', 'env.xml'), 'utf8'), /tests="1" failures="0" skipped="0"/)
+    const flagRun = await runCliSubprocess(
+      ['junit.test.mjs', '--config=junit.config.mjs', '--grep=plain pass', '--junit-output=flag-out/flag.xml'],
+      { FLUXWRIGHT_JUNIT_OUTPUT_FILE: 'env-out/ignored.xml' },
+      junitDir,
+    )
+    assert.equal(flagRun.code, 0, flagRun.stderr)
+    assert.ok(existsSync(join(junitDir, 'flag-out', 'flag.xml')))
+    assert.ok(!existsSync(join(junitDir, 'env-out', 'ignored.xml')))
+
+    // Unknown reporter names still fail cleanly.
+    const badRun = await runCliSubprocess(['junit.test.mjs', '--reporter=list,xunit'], noEnv, junitDir)
+    assert.equal(badRun.code, 1)
+    assert.match(badRun.stderr, /expected list \| html \| json \| junit/)
   }
 } finally {
   await rm(tmpBase, { recursive: true, force: true })

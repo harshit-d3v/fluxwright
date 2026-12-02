@@ -5,6 +5,7 @@ const { fork, spawnSync } = require('node:child_process')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { writeHtmlReport, formatDuration } = require('./html_report.js')
+const { writeJunitReport } = require('./junit_report.js')
 const { _internals } = require('./test_runner.js')
 
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:js|mjs|cjs|ts|mts|cts)$/i
@@ -38,9 +39,11 @@ Options:
   --grep=<pattern>, -g <pat>   Only run tests matching regex/substring
   --grep-invert=<pattern>      Skip tests matching regex/substring
   --update-snapshots, -u       Set FLUXWRIGHT_UPDATE_SNAPSHOTS=1
-  --reporter=<list>            Comma-separated: list,html,json (default: list)
+  --reporter=<list>            Comma-separated: list,html,json,junit (default: list)
   --output=<dir>               Artifacts directory (default: test-results)
   --report-dir=<dir>           HTML report directory (default: fluxwright-report)
+  --junit-output=<path>        JUnit XML file (default: $FLUXWRIGHT_JUNIT_OUTPUT_FILE,
+                               then config, then test-results/junit.xml)
   --headed                     Run browsers in headed mode
   --screenshot=<mode>          off | on | only-on-failure (default: only-on-failure)
   --trace=<mode>               off | on | retain-on-failure (default: off)
@@ -559,17 +562,28 @@ function compileGrepMatcher(pattern, flag = '--grep') {
   }
 }
 
-function normalizeReporters(raw, label) {
+function normalizeReporters(raw, label, reporterOptions) {
   let list
   if (typeof raw === 'string') {
     list = raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
   } else if (Array.isArray(raw)) {
-    list = raw.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
+    list = raw.map((s) => {
+      if (!Array.isArray(s)) return String(s).trim().toLowerCase()
+      // Playwright-style [name, options] entry.
+      const name = String(s[0]).trim().toLowerCase()
+      if (s[1] !== undefined) {
+        if (!s[1] || typeof s[1] !== 'object' || Array.isArray(s[1])) {
+          throw new Error(`Invalid ${label}: options for "${name}" must be an object`)
+        }
+        if (reporterOptions) reporterOptions[name] = s[1]
+      }
+      return name
+    }).filter(Boolean)
   } else {
     throw new Error(`Invalid ${label}: expected string or string[]`)
   }
   if (!list.length) throw new Error(`Invalid ${label}: must specify at least one reporter`)
-  for (const r of list) parseEnum(r, ['list', 'html', 'json'], label)
+  for (const r of list) parseEnum(r, ['list', 'html', 'json', 'junit'], label)
   return [...new Set(list)]
 }
 
@@ -620,6 +634,7 @@ function parseArgs(argv) {
     reporters: undefined,
     outputDir: undefined,
     reportDir: undefined,
+    junitOutput: undefined,
     headed: undefined,
     screenshot: undefined,
     trace: undefined,
@@ -693,6 +708,8 @@ function parseArgs(argv) {
       opts.outputDir = takeValue()
     } else if (flag === '--report-dir') {
       opts.reportDir = takeValue()
+    } else if (flag === '--junit-output') {
+      opts.junitOutput = takeValue()
     } else if (flag === '--screenshot') {
       opts.screenshot = parseEnum(takeValue(), ['off', 'on', 'only-on-failure'], '--screenshot')
     } else if (flag === '--trace') {
@@ -774,7 +791,15 @@ async function loadConfig(configPath) {
     config.reportDir = raw.reportDir
   }
   if (raw.reporter !== undefined) {
-    config.reporters = normalizeReporters(raw.reporter, 'config.reporter')
+    const reporterOptions = {}
+    config.reporters = normalizeReporters(raw.reporter, 'config.reporter', reporterOptions)
+    const junitFile = reporterOptions.junit?.outputFile
+    if (junitFile !== undefined) {
+      if (typeof junitFile !== 'string' || !junitFile) {
+        throw new Error(`Invalid config.reporter junit outputFile in ${configPath}: must be a non-empty string`)
+      }
+      config.junitOutput = junitFile
+    }
   }
   if (raw.use !== undefined) {
     if (!raw.use || typeof raw.use !== 'object' || Array.isArray(raw.use)) {
@@ -1251,6 +1276,14 @@ async function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
       : config.reportDir !== undefined
         ? path.resolve(configDir, config.reportDir)
         : process.env.FLUXWRIGHT_HTML_REPORT || 'fluxwright-report'
+  const junitOutput =
+    opts.junitOutput !== undefined
+      ? path.resolve(cwd, opts.junitOutput)
+      : process.env.FLUXWRIGHT_JUNIT_OUTPUT_FILE
+        ? path.resolve(cwd, process.env.FLUXWRIGHT_JUNIT_OUTPUT_FILE)
+        : config.junitOutput !== undefined
+          ? path.resolve(configDir, config.junitOutput)
+          : path.resolve(cwd, 'test-results', 'junit.xml')
 
   const effectiveTargets =
     opts.targets.length > 0
@@ -1397,6 +1430,13 @@ async function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
       const written = await writeHtmlReport(report, reportPath)
       if (listEnabled) {
         listStream.write(`HTML report: ${written}\n`)
+      }
+    }
+
+    if (reporters.includes('junit')) {
+      const written = await writeJunitReport(report, junitOutput)
+      if (listEnabled) {
+        listStream.write(`JUnit report: ${written}\n`)
       }
     }
 
