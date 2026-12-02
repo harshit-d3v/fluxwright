@@ -673,6 +673,51 @@ async fn query_tokens_are_refused_everywhere() {
     srv.shutdown(Duration::ZERO).await.unwrap();
 }
 
+/// Worker management and the proxy pool are fleet-wide: a tenant token gets 404 there, so it
+/// cannot drain or remove the workers every tenant shares.
+#[tokio::test]
+async fn fleet_routes_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let coordinator = HttpServer::coordinator(cfg).unwrap();
+    // A real worker, so a 404 below comes from the admin check, not from "worker not found".
+    let lease = call(&coordinator, "POST", "/v1/workers/w1/lease", r#"{"max_jobs":1}"#).await;
+    assert_eq!(lease.status(), StatusCode::OK);
+
+    for (method, path) in [
+        ("GET", "/v1/workers"),
+        ("POST", "/v1/workers/w1/drain"),
+        ("DELETE", "/v1/workers/w1"),
+    ] {
+        let response = call_with_token(&coordinator, ACME_TOKEN, method, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    // The worker is still there and not draining.
+    let listed = call(&coordinator, "GET", "/v1/workers", Body::empty()).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = body(listed).await;
+    let w1 = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker"] == "w1")
+        .unwrap_or_else(|| panic!("w1 was removed: {listed}"));
+    assert_eq!(w1["draining"], false, "{listed}");
+    coordinator.shutdown(Duration::ZERO).await.unwrap();
+}
+
 fn counts(server: &HttpServer) -> (u64, u64, u64) {
     let reg = server.inner.registry.lock().unwrap();
     (reg.succeeded_jobs, reg.failed_jobs, reg.cancelled_jobs)
@@ -830,6 +875,68 @@ fn eviction_keeps_active_jobs() {
     // Only active jobs left: no room, and none of them evicted.
     assert!(!registry.make_room(3));
     assert_eq!(registry.jobs.len(), 3);
+}
+
+/// A tenant's queued job still belongs to that tenant after a restart from `--store`: the owner
+/// can read it and another tenant gets 404.
+#[tokio::test]
+async fn stored_jobs_keep_their_tenant_across_a_restart() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dir = std::env::temp_dir();
+    let db_path = dir.join(format!("fluxwright-tenant-store-{}.sqlite", Uuid::new_v4()));
+    let tenants_path = dir.join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    // A coordinator runs nothing itself, so the job stays queued across the restart.
+    let start = || {
+        let mut cfg = ServerConfig::new(TOKEN.into())
+            .unwrap()
+            .with_tenants_file(&tenants_path)
+            .unwrap();
+        cfg.store = Some(db_path.clone());
+        HttpServer::coordinator(cfg).unwrap()
+    };
+
+    let first = start();
+    let submitted = call_with_token(
+        &first,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    drop(first);
+
+    let second = start();
+    let path = format!("/v1/jobs/{}", job.id);
+    assert_eq!(
+        call_with_token(&second, ACME_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_with_token(&second, BETA_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    drop(second);
+
+    let _ = std::fs::remove_file(&tenants_path);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = db_path.as_os_str().to_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(std::path::Path::new(&file));
+    }
 }
 
 /// Jobs still open when the server stops are queued again, under their ids, by the next one. A
@@ -5036,6 +5143,58 @@ async fn call_with_token(
         .unwrap()
 }
 
+/// Named profiles share one directory with no tenant in their names, so tenant tokens may not
+/// use, list or delete them; the admin token passes the check.
+#[tokio::test]
+async fn named_profiles_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+
+    for (method, path, payload) in [
+        ("POST", "/v1/jobs", r#"{"steps":[{"action":"title"}],"profile":"shop"}"#),
+        ("POST", "/v1/sessions", r#"{"profile":"shop"}"#),
+        ("POST", "/v1/scrape", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("POST", "/v1/map", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("POST", "/v1/crawl", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("GET", "/v1/profiles", ""),
+        ("DELETE", "/v1/profiles/shop", ""),
+    ] {
+        let response = call_with_token(&srv, ACME_TOKEN, method, path, payload).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(body(response).await["error"]["code"], "profiles_admin_only");
+    }
+
+    // A job without a profile still runs for the tenant.
+    let plain = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(plain.status(), StatusCode::ACCEPTED);
+
+    // The admin passes the check and reaches the store, which is not configured here.
+    let admin = call(&srv, "GET", "/v1/profiles", Body::empty()).await;
+    assert_eq!(admin.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(admin).await["error"]["code"], "profiles_not_configured");
+
+    srv.shutdown(Duration::ZERO).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn multi_tenant_auth_quotas_rate_limits_and_isolation() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -5247,6 +5406,103 @@ async fn multi_tenant_auth_quotas_rate_limits_and_isolation() {
 
     srv.shutdown(Duration::ZERO).await.unwrap();
     site_task.abort();
+}
+
+/// Live view, its tickets and embeds, and pause/resume reach a job only for the tenant that
+/// submitted it (or the admin); another tenant gets the same 404 as for a missing id.
+#[tokio::test]
+async fn live_routes_are_scoped_to_the_owning_tenant() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+
+    // The engine never starts a browser, so acme's job stays queued and owned by acme.
+    let submitted = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    let id = job.id.to_string();
+
+    let (cdp_addr, _cmds, cdp_task) = spawn_mock_cdp_server().await;
+    let conn = fluxwright_cdp::Connection::connect(&format!("ws://{cdp_addr}"))
+        .await
+        .unwrap();
+    let (pause_tx, _pause_rx) = tokio::sync::watch::channel(false);
+    let guard = srv.inner.live.register_job(
+        id.clone(),
+        conn,
+        "target-1".into(),
+        "https://example.com".into(),
+        now_ms(),
+        pause_tx,
+        Arc::new(Mutex::new(None)),
+    );
+
+    let callers = [
+        ("beta", BETA_TOKEN, false),
+        ("acme", ACME_TOKEN, true),
+        ("admin", TOKEN, true),
+    ];
+    for (who, token, allowed) in callers {
+        let list = body(call_with_token(&srv, token, "GET", "/v1/live", Body::empty()).await).await;
+        let listed = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str());
+        assert_eq!(listed, allowed, "{who}: {list}");
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        for path in [
+            format!("/v1/live/{id}/ticket"),
+            format!("/v1/live/{id}/embed"),
+            format!("/v1/jobs/{id}/pause"),
+            format!("/v1/jobs/{id}/resume"),
+        ] {
+            let status = call_with_token(&srv, token, "POST", &path, Body::empty())
+                .await
+                .status();
+            assert_eq!(status, expected, "{who}: POST {path}");
+        }
+    }
+
+    // The fleet-wide event stream lists every tenant's jobs, so only the admin gets it.
+    assert_eq!(
+        call_with_token(&srv, BETA_TOKEN, "GET", "/v1/events", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&srv, "GET", "/v1/events", Body::empty()).await.status(),
+        StatusCode::OK
+    );
+
+    drop(guard);
+    srv.shutdown(Duration::ZERO).await.unwrap();
+    cdp_task.abort();
 }
 
 #[tokio::test]
@@ -5867,4 +6123,34 @@ async fn cancellation_and_shutdown_audit() {
     .expect("Inner should drop promptly once HttpServer is dropped");
 
     slow_task.abort();
+}
+
+/// A job may run EVIDENCE_GRACE past its deadline to record failure evidence, but only once a
+/// page took it: a job still queued at its deadline fails then.
+#[tokio::test]
+async fn evidence_grace_applies_only_once_a_job_started() {
+    use std::sync::atomic::AtomicBool;
+    let deadline = Duration::from_millis(100);
+    let finishes_in_grace = || async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok::<_, fluxwright::Error>(())
+    };
+
+    let queued = AtomicBool::new(false);
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &queued, finishes_in_grace()).await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "a queued job gets no grace");
+
+    let started = AtomicBool::new(true);
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &started, finishes_in_grace()).await;
+    assert!(res.is_ok(), "a started job may finish during the grace");
+
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, Duration::ZERO, &started, finishes_in_grace()).await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "no grace (scrape, map, crawl) ends at the deadline");
+
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &started, async {
+        tokio::time::sleep(deadline + EVIDENCE_GRACE + Duration::from_millis(200)).await;
+        Ok::<_, fluxwright::Error>(())
+    })
+    .await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "but not past it");
 }

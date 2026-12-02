@@ -361,6 +361,15 @@ async fn per_host_limits_gate_goto() {
     first.goto(&srv.base_url).await.unwrap();
     assert!(start.elapsed() >= Duration::from_millis(300), "{:?}", start.elapsed());
 
+    // The wait for the place counts against the navigation timeout, so it fails instead of
+    // hanging while the host stays full.
+    second.set_default_navigation_timeout(Duration::from_millis(300));
+    let gave_up = std::time::Instant::now();
+    let err = second.goto(&srv.base_url).await.unwrap_err();
+    assert!(err.is_timeout(), "{err}");
+    assert!(gave_up.elapsed() < Duration::from_secs(5), "{:?}", gave_up.elapsed());
+    second.set_default_navigation_timeout(Duration::from_secs(30));
+
     let url = srv.base_url.clone();
     let waiting = tokio::spawn(async move {
         second.goto(&url).await.unwrap();
@@ -3958,4 +3967,20 @@ async fn snapshot_revision_guardrails_and_cookie_banner_blocking() {
 
     eng.shutdown(Duration::from_secs(5)).await.unwrap();
     srv.abort();
+}
+
+/// `pages` counts open page leases, not contexts: one context with two tabs is two pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_count_pages_not_contexts() {
+    let eng = engine(1, 1).await;
+    let ctx = eng.acquire_context().await.unwrap();
+    let first = ctx.new_page().await.unwrap();
+    let second = ctx.new_page().await.unwrap();
+    let m = eng.metrics().await;
+    assert_eq!((m.contexts, m.pages), (1, 2));
+    drop(second);
+    assert_eq!(eng.metrics().await.pages, 1);
+    drop(first);
+    drop(ctx);
+    eng.shutdown(Duration::from_secs(5)).await.unwrap();
 }

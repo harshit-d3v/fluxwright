@@ -63,6 +63,19 @@ impl TenantIdentity {
     pub(crate) fn can_access(&self, owner: &str) -> bool {
         self.is_admin || self.id == owner
     }
+
+    /// For fleet-wide routes (workers, proxies): a tenant token gets the same 404 as an unknown
+    /// route, so the route itself is not revealed.
+    pub(crate) fn require_admin(&self) -> Result<(), crate::ApiError> {
+        if self.is_admin {
+            return Ok(());
+        }
+        Err(crate::ApiError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "not_found",
+            "endpoint not found",
+        ))
+    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for TenantIdentity {
