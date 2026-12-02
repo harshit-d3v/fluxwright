@@ -5249,6 +5249,103 @@ async fn multi_tenant_auth_quotas_rate_limits_and_isolation() {
     site_task.abort();
 }
 
+/// Live view, its tickets and embeds, and pause/resume reach a job only for the tenant that
+/// submitted it (or the admin); another tenant gets the same 404 as for a missing id.
+#[tokio::test]
+async fn live_routes_are_scoped_to_the_owning_tenant() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+
+    // The engine never starts a browser, so acme's job stays queued and owned by acme.
+    let submitted = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    let id = job.id.to_string();
+
+    let (cdp_addr, _cmds, cdp_task) = spawn_mock_cdp_server().await;
+    let conn = fluxwright_cdp::Connection::connect(&format!("ws://{cdp_addr}"))
+        .await
+        .unwrap();
+    let (pause_tx, _pause_rx) = tokio::sync::watch::channel(false);
+    let guard = srv.inner.live.register_job(
+        id.clone(),
+        conn,
+        "target-1".into(),
+        "https://example.com".into(),
+        now_ms(),
+        pause_tx,
+        Arc::new(Mutex::new(None)),
+    );
+
+    let callers = [
+        ("beta", BETA_TOKEN, false),
+        ("acme", ACME_TOKEN, true),
+        ("admin", TOKEN, true),
+    ];
+    for (who, token, allowed) in callers {
+        let list = body(call_with_token(&srv, token, "GET", "/v1/live", Body::empty()).await).await;
+        let listed = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str());
+        assert_eq!(listed, allowed, "{who}: {list}");
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        for path in [
+            format!("/v1/live/{id}/ticket"),
+            format!("/v1/live/{id}/embed"),
+            format!("/v1/jobs/{id}/pause"),
+            format!("/v1/jobs/{id}/resume"),
+        ] {
+            let status = call_with_token(&srv, token, "POST", &path, Body::empty())
+                .await
+                .status();
+            assert_eq!(status, expected, "{who}: POST {path}");
+        }
+    }
+
+    // The fleet-wide event stream lists every tenant's jobs, so only the admin gets it.
+    assert_eq!(
+        call_with_token(&srv, BETA_TOKEN, "GET", "/v1/events", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&srv, "GET", "/v1/events", Body::empty()).await.status(),
+        StatusCode::OK
+    );
+
+    drop(guard);
+    srv.shutdown(Duration::ZERO).await.unwrap();
+    cdp_task.abort();
+}
+
 #[tokio::test]
 async fn session_files_validation_crud_and_traversal_blocked() {
     // 1. Strict filename validation blocks traversal, hidden files, separators, and whitespace.
