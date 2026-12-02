@@ -357,17 +357,35 @@ pub async fn run(args: InstallArgs) -> Result<()> {
         #[cfg(unix)]
         ensure_executable_permissions(&staged_exe);
 
-        if install_dir.exists() {
-            std::fs::remove_dir_all(&install_dir)
-                .with_context(|| format!("replacing {}", install_dir.display()))?;
+        // Move the old install aside rather than deleting it first. While its browser runs,
+        // Windows refuses the rename as a whole, so the old install stays intact; a delete
+        // stopped halfway left a broken one that still looked installed.
+        let old_dir = target_root.join(format!(".old-{pid}-{stamp}-{idx}"));
+        let had_old = install_dir.exists();
+        if had_old {
+            std::fs::rename(&install_dir, &old_dir).with_context(|| {
+                format!(
+                    "moving the old {} aside (is its browser still running?)",
+                    install_dir.display()
+                )
+            })?;
+            cleanup.dirs.push(old_dir.clone());
         }
-        std::fs::rename(&stage_dir, &install_dir).with_context(|| {
-            format!(
-                "moving {} -> {}",
-                stage_dir.display(),
-                install_dir.display()
-            )
-        })?;
+        std::fs::rename(&stage_dir, &install_dir)
+            .map_err(|err| {
+                if had_old {
+                    // Put the old install back, so a failed swap changes nothing.
+                    let _ = std::fs::rename(&old_dir, &install_dir);
+                }
+                err
+            })
+            .with_context(|| {
+                format!(
+                    "moving {} -> {}",
+                    stage_dir.display(),
+                    install_dir.display()
+                )
+            })?;
         drop(cleanup);
 
         records.push(InstallRecord {
