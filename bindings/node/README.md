@@ -120,6 +120,29 @@ test("homepage renders", async ({ page }) => {
 });
 ```
 
+Add your own fixtures with `test.extend()`, as in Playwright. A fixture is set up only when a test, hook, or another fixture asks for it by name. The code after `await use(value)` is its teardown, which runs in reverse setup order even when the test fails:
+
+```ts
+import { test as base, expect } from "fluxwright/test";
+
+export const test = base.extend<{ todoPage: TodoPage; apiURL: string }>({
+  apiURL: "http://localhost:3000/api",                  // plain values work too
+  todoPage: async ({ page, apiURL }, use) => {          // depends on built-in and custom fixtures
+    const todoPage = await TodoPage.open(page, apiURL);
+    await use(todoPage);
+    await todoPage.cleanup();                           // teardown
+  },
+  page: async ({ page }, use) => {                      // override a built-in; `page` here is the original
+    await page.goto("/");
+    await use(page);
+  },
+});
+
+test("adds a todo", async ({ todoPage }) => { /* ... */ });
+```
+
+Chain with `test.extend(a).extend(b)`. Only test-scoped fixtures are supported: `[fn, { scope: "worker" }]` throws, and `beforeAll`/`afterAll` still receive only `{ browser }`. Hooks get the fixtures of the test they run around. Overriding `context` or `browser` changes what tests receive, not the context the built-in `page` is opened in. In TypeScript, name new fixtures in the generic (`base.extend<{ todoPage: TodoPage }>(...)`); overrides of existing fixtures need no generic.
+
 Use `createFluxwrightFixtures()` from `fluxwright/test` to reuse the same pooled browser fixtures inside `node:test` or Vitest.
 
 ## Develop
