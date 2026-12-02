@@ -458,10 +458,16 @@ async fn captures_failure_screenshot_on_step_timeout() {
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
     let server = server().await;
 
+    // The deadline counts queue time, and a job that never gets a page has no evidence by design.
+    // On macOS runners even a warm browser took over 1.5 s to open a context for the job
+    // (attempts=0), so start the browser first and give the job 5 s.
+    let warm = submit(&server, json!({ "steps": [{ "action": "title" }] })).await;
+    assert_eq!(finish(&server, warm).await.status, JobStatus::Succeeded);
+
     let submitted = submit(
         &server,
         json!({
-            "timeout_ms": 1500,
+            "timeout_ms": 5000,
             "steps": [
                 { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
                 { "action": "wait_for_selector", "selector": "#never-appears-in-dom" }
@@ -479,7 +485,12 @@ async fn captures_failure_screenshot_on_step_timeout() {
     );
 
     // Verify failure evidence captured screenshot on timeout
-    let evidence = job.evidence().expect("failure evidence should be present on timeout");
+    let evidence = job.evidence().unwrap_or_else(|| {
+        panic!(
+            "failure evidence should be present on timeout (attempts={}, started_at={:?}, step_index={:?})",
+            job.attempts, job.started_at, job.step_index
+        )
+    });
     let screenshot_b64 = evidence.screenshot.as_ref().expect("screenshot must be captured on timeout");
     assert!(
         screenshot_b64.starts_with("iVBOR"),
@@ -3838,4 +3849,98 @@ async fn browser_job_delivers_signed_completion_webhook() {
     server.shutdown(Duration::from_secs(5)).await.unwrap();
     fixture.abort();
     hook_task.abort();
+}
+
+/// Waits until `/v1/live` lists `job_id` with `paused` equal to `paused`.
+async fn wait_live_paused(server: &HttpServer, job_id: &str, paused: bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (_, live) = get_authed(server, "GET", "/v1/live").await;
+            let found = live["sessions"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|s| s["id"] == job_id).cloned());
+            if found.is_some_and(|s| s["paused"] == paused) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("job {job_id} never showed paused={paused} in /v1/live"));
+}
+
+/// REST `POST /v1/jobs/{id}/resume` releases a pause_for_human step, and
+/// `POST /v1/jobs/{id}/pause` holds a running job before its next step until resumed. Only their
+/// 404 and auth paths had tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_pause_and_resume_drive_a_real_job() {
+    let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    let server = server().await;
+
+    // resume releases pause_for_human.
+    let held = submit(
+        &server,
+        json!({
+            "timeout_ms": 60_000,
+            "steps": [
+                { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                { "action": "pause_for_human", "message": "approve", "timeout_ms": 30_000 },
+                { "action": "title" }
+            ]
+        }),
+    )
+    .await;
+    let held_id = held.id.to_string();
+    wait_live_paused(&server, &held_id, true).await;
+    let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{held_id}/resume")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], false, "{body}");
+    let done = finish(&server, held).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    let results = done.results.unwrap();
+    assert_eq!(results[1], json!({ "resumed": true }));
+    assert_eq!(results[2], "forms");
+
+    // pause holds a running job before its next step; resume lets it finish.
+    let running = submit(
+        &server,
+        json!({
+            "timeout_ms": 60_000,
+            "steps": [
+                { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                { "action": "evaluate", "expression": "new Promise(r => setTimeout(() => r('slow'), 1500))" },
+                { "action": "title" }
+            ]
+        }),
+    )
+    .await;
+    let running_id = running.id.to_string();
+    // Pause while the slow step runs, so the job must hold before the step after it.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (_, job) = get_authed(&server, "GET", &format!("/v1/jobs/{running_id}")).await;
+            if job["step_index"] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the slow step never started");
+    let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{running_id}/pause")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
+    // The slow step finishes; the job must then wait before the last step.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (_, job) = get_authed(&server, "GET", &format!("/v1/jobs/{running_id}")).await;
+    assert_eq!(job["status"], "running", "{job}");
+    assert_eq!(job["step_index"], 2, "{job}");
+    let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{running_id}/resume")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = finish(&server, running).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(done.results.unwrap()[2], "forms");
+
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    fixture.abort();
 }

@@ -708,6 +708,11 @@ impl SessionStoreState {
         self.inner.lock().unwrap().sessions.get(id).cloned()
     }
 
+    /// The tenant that owns the open managed session `id`.
+    pub(crate) fn tenant_of(&self, id: &str) -> Option<String> {
+        self.get(id).map(|s| s.tenant.clone())
+    }
+
     fn close_and_retain(
         &self,
         session: &ManagedSession,

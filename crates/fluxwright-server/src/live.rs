@@ -25,6 +25,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::cdp_gateway::percent_decode_str;
+use crate::tenants::TenantIdentity;
 use crate::{now_ms, parse_id, same_token, ApiError, Inner};
 
 const MAX_LIVE_VIEWERS: usize = 16;
@@ -732,14 +733,47 @@ impl LiveStreamQuery {
     }
 }
 
-pub(crate) async fn list_sessions(State(inner): State<Arc<Inner>>) -> Json<Value> {
-    Json(json!({ "sessions": inner.live.snapshot() }))
+/// Whether `tenant` may see or drive live session `id`: an admin always, otherwise only the tenant
+/// that owns the job or managed session behind it. A `/cdp` gateway connection has no owner, so
+/// only an admin reaches it.
+fn may_use_live(inner: &Inner, tenant: &TenantIdentity, id: &str) -> bool {
+    if tenant.is_admin {
+        return true;
+    }
+    let job_owner = Uuid::parse_str(id).ok().and_then(|uuid| {
+        inner.with_registry(|reg, _| reg.find_mut(uuid).map(|r| r.tenant.clone()))
+    });
+    job_owner
+        .or_else(|| inner.sessions.tenant_of(id))
+        .is_some_and(|owner| owner == tenant.id)
+}
+
+/// The same answer for "not yours" as for "missing", so other tenants' ids stay hidden.
+fn live_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "live session not found")
+}
+
+pub(crate) async fn list_sessions(
+    State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
+) -> Json<Value> {
+    let sessions: Vec<LiveSessionInfo> = inner
+        .live
+        .snapshot()
+        .into_iter()
+        .filter(|s| may_use_live(&inner, &tenant, &s.id))
+        .collect();
+    Json(json!({ "sessions": sessions }))
 }
 
 pub(crate) async fn create_ticket(
     State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if !may_use_live(&inner, &tenant, &id) {
+        return Err(live_not_found());
+    }
     let ticket = inner.live.issue_ticket(&id)?;
     Ok(Json(json!({
         "ticket": ticket,
@@ -752,9 +786,13 @@ const MAX_EMBED_REQUEST_BYTES: usize = 4096;
 
 pub(crate) async fn create_embed(
     State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>, ApiError> {
+    if !may_use_live(&inner, &tenant, &id) {
+        return Err(live_not_found());
+    }
     let bytes = to_bytes(request.into_body(), MAX_EMBED_REQUEST_BYTES)
         .await
         .map_err(|_| {
@@ -817,18 +855,26 @@ pub(crate) async fn embed_html(
 
 pub(crate) async fn pause_job(
     State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let uuid = parse_id(&id)?;
+    if !may_use_live(&inner, &tenant, &uuid.to_string()) {
+        return Err(live_not_found());
+    }
     let paused = inner.live.set_paused(&uuid.to_string(), true)?;
     Ok(Json(json!({ "id": uuid, "paused": paused })))
 }
 
 pub(crate) async fn resume_job(
     State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let uuid = parse_id(&id)?;
+    if !may_use_live(&inner, &tenant, &uuid.to_string()) {
+        return Err(live_not_found());
+    }
     let paused = inner.live.set_paused(&uuid.to_string(), false)?;
     Ok(Json(json!({ "id": uuid, "paused": paused })))
 }
