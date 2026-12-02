@@ -958,6 +958,143 @@ async fn cdp_rpc(
     .unwrap()
 }
 
+/// Sends `Runtime.evaluate` (awaiting its promise) and also reports whether a
+/// `Network.loadingFailed` with `net::ERR_BLOCKED_BY_CLIENT` arrived for the session meanwhile.
+async fn eval_seeing_blocked(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+    sid: &str,
+    expression: &str,
+) -> (Value, bool) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let payload = json!({
+        "id": id,
+        "sessionId": sid,
+        "method": "Runtime.evaluate",
+        "params": { "expression": expression, "awaitPromise": true, "returnByValue": true },
+    });
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .unwrap();
+    let mut blocked = false;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(msg) = ws.next().await {
+            let Message::Text(text) = msg.unwrap() else {
+                continue;
+            };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["method"] == "Network.loadingFailed"
+                && v["params"]["errorText"] == "net::ERR_BLOCKED_BY_CLIENT"
+            {
+                blocked = true;
+            }
+            if v.get("id").and_then(Value::as_u64) == Some(id) {
+                return (v, blocked);
+            }
+        }
+        panic!("WebSocket closed waiting for evaluate {id}");
+    })
+    .await
+    .unwrap()
+}
+
+/// A `/cdp` client cannot reach the cloud metadata address from its page: not through a
+/// redirect from an allowed URL, and not with the host percent-encoded so the URL text check
+/// misses it. The gateway's Fetch blocker fails both requests with ERR_BLOCKED_BY_CLIENT.
+#[tokio::test(flavor = "multi_thread")]
+async fn cdp_gateway_blocks_link_local_requests() {
+    let app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async {
+                axum::response::Html("<!doctype html><title>GuardTest</title>")
+            }),
+        )
+        .route(
+            "/redir",
+            axum::routing::get(|| async {
+                axum::response::Redirect::temporary("http://169.254.169.254/latest/meta-data/")
+            }),
+        );
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", app_listener.local_addr().unwrap().port());
+    let app_task = tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
+
+    let engine = BrowserEngine::builder()
+        .max_browsers(1)
+        .memory_ceiling_mb(16_384)
+        .acquire_timeout(Duration::from_secs(60))
+        .build()
+        .await
+        .unwrap();
+    let server = HttpServer::new(engine, ServerConfig::new(TOKEN.into()).unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn({
+        let router = server.router();
+        async move { axum::serve(listener, router).await }
+    });
+
+    let mut ws = connect_cdp_ws(&format!("ws://{addr}/cdp"), Some(TOKEN)).await;
+    let tid = cdp_rpc(&mut ws, 1, "Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["result"]["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid = cdp_rpc(
+        &mut ws,
+        2,
+        "Target.attachToTarget",
+        json!({ "targetId": tid, "flatten": true }),
+        None,
+    )
+    .await["result"]["sessionId"]
+    .as_str()
+    .unwrap()
+    .to_string();
+    cdp_rpc(&mut ws, 3, "Network.enable", json!({}), Some(&sid)).await;
+    cdp_rpc(&mut ws, 4, "Page.navigate", json!({ "url": format!("{base}/") }), Some(&sid)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for seq in 5.. {
+            let res = cdp_rpc(
+                &mut ws,
+                seq,
+                "Runtime.evaluate",
+                json!({ "expression": "document.title === 'GuardTest'", "returnByValue": true }),
+                Some(&sid),
+            )
+            .await;
+            if res["result"]["result"]["value"] == json!(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("page loaded");
+
+    for (id, url) in [
+        (900, format!("{base}/redir")),
+        (901, "http://%31%36%39.254.169.254/latest/meta-data/".to_string()),
+    ] {
+        let expression = format!(
+            "fetch({url:?}, {{ mode: 'no-cors' }}).then(() => 'reached', e => 'failed')"
+        );
+        let (res, blocked) = eval_seeing_blocked(&mut ws, id, &sid, &expression).await;
+        assert_eq!(res["result"]["result"]["value"], "failed", "{url}: {res}");
+        assert!(blocked, "{url} must fail with ERR_BLOCKED_BY_CLIENT, not a network error");
+    }
+
+    drop(ws);
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    srv_handle.abort();
+    app_task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cdp_gateway_serves_json_version_and_connect_over_cdp() {
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
