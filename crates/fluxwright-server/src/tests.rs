@@ -5165,6 +5165,9 @@ async fn named_profiles_are_admin_only_with_tenants() {
     for (method, path, payload) in [
         ("POST", "/v1/jobs", r#"{"steps":[{"action":"title"}],"profile":"shop"}"#),
         ("POST", "/v1/sessions", r#"{"profile":"shop"}"#),
+        ("POST", "/v1/scrape", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("POST", "/v1/map", r#"{"url":"https://example.com/","profile":"shop"}"#),
+        ("POST", "/v1/crawl", r#"{"url":"https://example.com/","profile":"shop"}"#),
         ("GET", "/v1/profiles", ""),
         ("DELETE", "/v1/profiles/shop", ""),
     ] {

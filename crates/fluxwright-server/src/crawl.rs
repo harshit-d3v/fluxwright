@@ -428,6 +428,9 @@ pub(crate) async fn start_crawl(
 
     let Json(req) =
         payload.map_err(|e| ApiError::new(e.status(), "invalid_request", e.body_text()))?;
+    if req.profile.is_some() {
+        crate::require_profile_admin(&tenant)?;
+    }
 
     if req.max_depth > MAX_CRAWL_DEPTH {
         return Err(ApiError::new(
