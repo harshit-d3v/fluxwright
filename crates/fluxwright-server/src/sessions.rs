@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::cdp_gateway::{
     compute_enforce_server_proxy, create_initial_page, detach_client_sessions,
     ensure_preset_blocker, ensure_session_observer, guard_new_targets, host_base, percent_decode_str,
-    run_gateway_loop, spawn_fail_blocked_request, teardown_gateway_state, GatewayPolicy,
+    run_gateway_loop, spawn_answer_paused_request, teardown_gateway_state, GatewayPolicy,
     GatewayState,
 };
 use crate::job::{JobPriority, ServerResourcePreset};
@@ -1981,6 +1981,7 @@ fn spawn_session_reaper(
         let conn = session.lease.cdp_connection();
         let blocker = session.policy.blocker_config();
         let has_blocker = blocker.is_enabled();
+        let verdicts = netguard::Verdicts::default();
         let observer_sids: Arc<StdMutex<HashSet<String>>> =
             Arc::new(StdMutex::new(initial_observer.into_iter().collect()));
         let mut observed_targets: HashSet<String> = HashSet::from([initial_tid]);
@@ -2025,11 +2026,7 @@ fn spawn_session_reaper(
                         if has_blocker && ev.method == "Fetch.requestPaused"
                             && session.state.lock().await.is_blocker_session(sid)
                         {
-                            if let Some(req_id) =
-                                ev.params["requestId"].as_str().map(str::to_owned)
-                            {
-                                spawn_fail_blocked_request(&conn, sid, req_id);
-                            }
+                            spawn_answer_paused_request(&conn, sid, &ev.params, blocker, &verdicts);
                         }
                         if observer_sids.lock().unwrap().contains(sid) {
                             match ev.method.as_str() {

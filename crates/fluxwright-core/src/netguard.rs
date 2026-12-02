@@ -63,8 +63,8 @@ pub async fn guard_context(ctx: &ContextLease) -> Result<()> {
     Ok(())
 }
 
-/// Per-host DNS verdicts, kept for the life of the page.
-type Verdicts = Arc<Mutex<HashMap<String, bool>>>;
+/// Per-host DNS verdicts, kept for the life of the page (or gateway connection).
+pub type Verdicts = Arc<Mutex<HashMap<String, bool>>>;
 
 async fn serve_guarded(mut requests: UnboundedReceiver<InterceptedRequest>) {
     let verdicts = Verdicts::default();
@@ -97,7 +97,7 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
 /// `request_blocked`'s literal check misses; a DNS answer can still change between this check
 /// and Chrome's own connect (rebinding), so deployments should also block these ranges at the
 /// network level — see docs/SERVER.md.
-async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
+pub async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
     let Some(scheme) = url.split("://").next() else {
         return false;
     };

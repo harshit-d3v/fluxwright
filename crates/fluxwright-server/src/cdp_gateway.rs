@@ -35,32 +35,12 @@ const SAFE_CREATE_CONTEXT_FIELDS: &[&str] = &[
     "proxyBypassList",
 ];
 
-/// Link-local and cloud-metadata hosts, as they appear in a request URL after Chrome has made it
-/// canonical: `%31%36%39.254.169.254`, `2852039166` and `0xa9.0xfe.0xa9.0xfe` all arrive as
-/// `169.254.169.254`, and `[::ffff:169.254.169.254]` as `[::ffff:a9fe:a9fe]`.
-/// shortcut: literal hosts only. A name whose DNS answer is link-local passes, and so can the
-/// first request of a target opened before its blocker attaches. Deployments block
-/// 169.254.0.0/16 at the network (docs/SERVER.md); per-request DNS checks are a follow-up.
-const LINK_LOCAL_HOST_PATTERNS: &[&str] = &[
-    "169.254.*",
-    "[fe8*",
-    "[fe9*",
-    "[fea*",
-    "[feb*",
-    "[fd00:ec2::254]*",
-    "[::ffff:a9fe:*",
-    "metadata.google.internal*",
-    "metadata/*",
-    "metadata:*",
-    "metadata./*",
-    "metadata.:*",
-];
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BlockerConfig {
     pub(crate) resource_preset: Option<ResourcePreset>,
     pub(crate) block_cookie_banners: bool,
-    /// Fail requests to link-local and cloud-metadata hosts (on unless `allow_any_url`).
+    /// Fail requests to link-local and cloud-metadata hosts, including names whose DNS answer
+    /// is one (on unless `allow_any_url`).
     pub(crate) block_link_local: bool,
 }
 
@@ -70,6 +50,11 @@ impl BlockerConfig {
     }
 
     fn fetch_patterns(self) -> Vec<Value> {
+        // A host's DNS answer is not something a URL pattern can express, so link-local
+        // blocking pauses every request and `should_fail` decides each one (other rules too).
+        if self.block_link_local {
+            return vec![json!({ "urlPattern": "*", "requestStage": "Request" })];
+        }
         let mut patterns = match self.resource_preset {
             Some(preset) => preset_fetch_patterns(preset),
             None => Vec::new(),
@@ -81,16 +66,61 @@ impl BlockerConfig {
                     .map(|pat| json!({ "urlPattern": pat, "requestStage": "Request" })),
             );
         }
-        if self.block_link_local {
-            for host in LINK_LOCAL_HOST_PATTERNS {
-                // With and without userinfo (`http://user@169.254.169.254/`).
-                for url in [format!("*://{host}"), format!("*://*@{host}")] {
-                    patterns.push(json!({ "urlPattern": url, "requestStage": "Request" }));
-                }
-            }
-        }
         patterns
     }
+
+    /// Whether a request the blocker paused must fail. Without link-local blocking only
+    /// blocked requests pause, so all of them fail; with it every request pauses, and this
+    /// applies the preset and cookie-banner rules, the literal host check (Chrome's canonical
+    /// URL: `2852039166` arrives as `169.254.169.254`) and the cached DNS check.
+    async fn should_fail(
+        self,
+        url: &str,
+        resource_type: &str,
+        verdicts: &netguard::Verdicts,
+    ) -> bool {
+        if !self.block_link_local {
+            return true;
+        }
+        self.resource_preset
+            .is_some_and(|p| preset_resource_types(p).contains(&resource_type))
+            || (self.block_cookie_banners
+                && fluxwright::COOKIE_BANNER_URL_PATTERNS
+                    .iter()
+                    .any(|p| fetch_url_pattern_matches(p, url)))
+            // `file:` is not a host check; /cdp keeps the behaviour it had.
+            || (!url.starts_with("file:") && netguard::request_blocked(url))
+            || netguard::resolves_to_blocked(url, verdicts).await
+    }
+}
+
+/// Chrome's Fetch `urlPattern` match: `*` is any run of characters, `?` exactly one.
+/// shortcut: no `\` escapes, which the cookie-banner patterns never use.
+fn fetch_url_pattern_matches(pattern: &str, url: &str) -> bool {
+    let (p, u): (Vec<char>, Vec<char>) = (pattern.chars().collect(), url.chars().collect());
+    let (mut pi, mut ui) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ui < u.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some((pi + 1, ui));
+                pi += 1;
+            }
+            Some(&c) if c == '?' || c == u[ui] => {
+                pi += 1;
+                ui += 1;
+            }
+            _ => match star {
+                Some((after_star, matched)) => {
+                    star = Some((after_star, matched + 1));
+                    pi = after_star;
+                    ui = matched + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 #[derive(Clone)]
@@ -621,20 +651,30 @@ async fn run_gateway(
     teardown_gateway_state(&conn, &state, &lease, &policy).await;
 }
 
-pub(crate) fn spawn_fail_blocked_request(conn: &Arc<Connection>, sid: &str, req_id: String) {
-    let conn = conn.clone();
-    let sid = sid.to_string();
+/// Fails or continues a request a blocker session paused (`Fetch.requestPaused` `params`).
+/// One task per request: a slow DNS answer for one host holds up no other request.
+pub(crate) fn spawn_answer_paused_request(
+    conn: &Arc<Connection>,
+    sid: &str,
+    params: &Value,
+    blocker: BlockerConfig,
+    verdicts: &netguard::Verdicts,
+) {
+    let Some(req_id) = params["requestId"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let url = params["request"]["url"].as_str().unwrap_or_default().to_owned();
+    let resource_type = params["resourceType"].as_str().unwrap_or_default().to_owned();
+    let (conn, sid, verdicts) = (conn.clone(), sid.to_string(), verdicts.clone());
     tokio::spawn(async move {
+        let (method, params) = if blocker.should_fail(&url, &resource_type, &verdicts).await {
+            let reason = "BlockedByClient";
+            ("Fetch.failRequest", json!({ "requestId": req_id, "errorReason": reason }))
+        } else {
+            ("Fetch.continueRequest", json!({ "requestId": req_id }))
+        };
         let _ = conn
-            .call_raw(
-                "Fetch.failRequest",
-                json!({
-                    "requestId": req_id,
-                    "errorReason": "BlockedByClient",
-                }),
-                Some(&sid),
-                Duration::from_secs(5),
-            )
+            .call_raw(method, params, Some(&sid), Duration::from_secs(5))
             .await;
     });
 }
@@ -670,6 +710,7 @@ pub(crate) async fn run_gateway_loop(
         let lease = lease.clone();
         let out_tx = out_tx.clone();
         let blocker = policy.blocker_config();
+        let verdicts = netguard::Verdicts::default();
         tokio::spawn(async move {
             while let Some(ev) = cdp_events.recv().await {
                 if ev.method == "Fluxwright.disconnected" {
@@ -727,10 +768,7 @@ pub(crate) async fn run_gateway_loop(
                     };
                     if is_blocker {
                         if handle_blockers && ev.method == "Fetch.requestPaused" {
-                            if let Some(req_id) = ev.params["requestId"].as_str().map(str::to_owned)
-                            {
-                                spawn_fail_blocked_request(&conn, sid, req_id);
-                            }
+                            spawn_answer_paused_request(&conn, sid, &ev.params, blocker, &verdicts);
                         }
                         continue;
                     }
@@ -1841,13 +1879,16 @@ async fn prepare_download_behavior(
     Ok(())
 }
 
-fn preset_fetch_patterns(preset: ResourcePreset) -> Vec<Value> {
-    let types: &[&str] = match preset {
+fn preset_resource_types(preset: ResourcePreset) -> &'static [&'static str] {
+    match preset {
         ResourcePreset::Scraping => &["Image", "Font", "Media"],
         ResourcePreset::Minimal => &["Image", "Font", "Media", "Stylesheet"],
         ResourcePreset::NoMedia => &["Image", "Media"],
-    };
-    types
+    }
+}
+
+fn preset_fetch_patterns(preset: ResourcePreset) -> Vec<Value> {
+    preset_resource_types(preset)
         .iter()
         .map(|t| json!({ "urlPattern": "*", "resourceType": t, "requestStage": "Request" }))
         .collect()
@@ -2710,28 +2751,70 @@ mod tests {
     }
 
     /// The link-local block is on whenever `allow_any_url` is off, even with no preset, and
-    /// covers the metadata host with and without userinfo.
+    /// then pauses every request so each can be checked (DNS included).
     #[test]
     fn gateway_blocks_link_local_hosts_unless_any_url_is_allowed() {
         let policy = |allow_any_url| GatewayPolicy {
             allow_any_url,
             enforce_server_proxy: false,
-            resource_preset: None,
-            block_cookie_banners: false,
+            resource_preset: Some(ResourcePreset::Scraping),
+            block_cookie_banners: true,
             download_dir: PathBuf::new(),
         };
-        assert!(!policy(true).has_blocker());
+        assert!(!policy(true).blocker_config().block_link_local);
         let guarded = policy(false);
         assert!(guarded.has_blocker());
-        let urls: Vec<String> = guarded
-            .blocker_config()
-            .fetch_patterns()
-            .iter()
-            .map(|p| p["urlPattern"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(urls.len(), 2 * LINK_LOCAL_HOST_PATTERNS.len());
-        for expected in ["*://169.254.*", "*://*@169.254.*", "*://[::ffff:a9fe:*", "*://metadata/*"] {
-            assert!(urls.iter().any(|u| u == expected), "{expected} missing from {urls:?}");
-        }
+        let patterns = guarded.blocker_config().fetch_patterns();
+        assert_eq!(
+            patterns,
+            vec![json!({ "urlPattern": "*", "requestStage": "Request" })]
+        );
+    }
+
+    /// With every request paused, each is failed only for the rule that blocks it: preset
+    /// type, cookie-banner URL, literal link-local host, or a name whose DNS answer is
+    /// link-local (seeded here, so no lookup runs).
+    #[tokio::test]
+    async fn paused_requests_fail_only_when_a_rule_blocks_them() {
+        let verdicts = netguard::Verdicts::default();
+        verdicts
+            .lock()
+            .unwrap()
+            .extend([("rebind.example".to_string(), true), ("ok.example".to_string(), false)]);
+        let all = BlockerConfig {
+            resource_preset: Some(ResourcePreset::Scraping),
+            block_cookie_banners: true,
+            block_link_local: true,
+        };
+        let fails = |url: &'static str, ty: &'static str| {
+            let verdicts = verdicts.clone();
+            async move { all.should_fail(url, ty, &verdicts).await }
+        };
+        assert!(!fails("https://ok.example/app.js", "Script").await);
+        assert!(!fails("http://127.0.0.1:8080/", "Document").await);
+        assert!(fails("https://ok.example/a.png", "Image").await);
+        assert!(fails("https://cdn.cookielaw.org/x.js", "Script").await);
+        assert!(fails("http://169.254.169.254/latest/meta-data/", "Document").await);
+        assert!(fails("http://user@[::ffff:a9fe:a9fe]/", "Document").await);
+        assert!(fails("http://metadata.google.internal/", "XHR").await);
+        assert!(fails("http://REBIND.example:8080/creds", "Fetch").await);
+
+        // Without link-local blocking only blocked requests pause, so each one fails.
+        let preset_only = BlockerConfig {
+            block_link_local: false,
+            ..all
+        };
+        assert!(preset_only.should_fail("https://ok.example/", "Document", &verdicts).await);
+    }
+
+    #[test]
+    fn fetch_url_patterns_match_like_chrome() {
+        assert!(fetch_url_pattern_matches("*cdn.cookielaw.org/*", "https://cdn.cookielaw.org/a.js"));
+        assert!(fetch_url_pattern_matches("*", ""));
+        assert!(fetch_url_pattern_matches("a?c*", "abcdef"));
+        assert!(fetch_url_pattern_matches("*b*b*", "abxxb"));
+        assert!(!fetch_url_pattern_matches("*cdn.cookielaw.org/*", "https://example.com/"));
+        assert!(!fetch_url_pattern_matches("*cmp.osano.com/*", "https://cmp.osano.com"));
+        assert!(!fetch_url_pattern_matches("a?c", "ac"));
     }
 }
