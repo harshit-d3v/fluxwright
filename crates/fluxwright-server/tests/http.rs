@@ -3386,6 +3386,136 @@ async fn managed_session_blocks_cookie_banners_via_gateway() {
     app_task.abort();
 }
 
+/// Workers get the gateway's request blocker too (VIR-52): each worker type fetches a
+/// cookie-banner URL as its first act, and the client never attaches to a worker. The blocker
+/// shares one rule path with the link-local check, so a worker the cookie rule reaches cannot
+/// fetch the metadata address either. `/done/<kind>` is the control: the worker ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_session_blocks_worker_requests_via_gateway() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let worker_js = |kind: &'static str| {
+        format!(
+            "fetch('/cmp/cdn.cookielaw.org/{kind}.js').catch(() => {{}})\
+             .finally(() => fetch('/done/{kind}'));"
+        )
+    };
+    let app = axum::Router::new()
+        .route(
+            "/w",
+            axum::routing::get(|| async {
+                axum::response::Html(concat!(
+                    "<!doctype html><title>Workers</title><script>",
+                    "new Worker('/dedicated.js');",
+                    "new SharedWorker('/shared.js');",
+                    "navigator.serviceWorker.register('/service.js');",
+                    "</script>"
+                ))
+            }),
+        )
+        .route(
+            "/{*rest}",
+            axum::routing::get({
+                let seen = seen.clone();
+                move |axum::extract::Path(rest): axum::extract::Path<String>| {
+                    seen.lock().unwrap().push(format!("/{rest}"));
+                    let body = match rest.as_str() {
+                        "dedicated.js" => worker_js("dedicated"),
+                        "shared.js" => worker_js("shared"),
+                        "service.js" => worker_js("service"),
+                        _ => String::new(),
+                    };
+                    async move { ([(header::CONTENT_TYPE, "application/javascript")], body) }
+                }
+            }),
+        );
+
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_base = format!("http://127.0.0.1:{}", app_listener.local_addr().unwrap().port());
+    let app_task = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, app).await;
+    });
+
+    let server = server().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn({
+        let router = server.router();
+        async move { axum::serve(listener, router).await }
+    });
+
+    let (st_create, created) = request(
+        &server,
+        "POST",
+        "/v1/sessions",
+        json!({ "block_cookie_banners": true, "ttl_secs": 120 }),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "{created}");
+    let sess_id = created["id"].as_str().unwrap().to_string();
+    let cdp_path = created["cdp_path"].as_str().unwrap().to_string();
+
+    let mut ws = connect_cdp_ws(&format!("ws://{addr}{cdp_path}"), Some(TOKEN)).await;
+    let targets = cdp_rpc(&mut ws, 1, "Target.getTargets", json!({}), None).await;
+    let tid = targets["result"]["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "page")
+        .unwrap()["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid = cdp_rpc(
+        &mut ws,
+        2,
+        "Target.attachToTarget",
+        json!({ "targetId": tid, "flatten": true }),
+        None,
+    )
+    .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    cdp_rpc(&mut ws, 3, "Page.navigate", json!({ "url": format!("{app_base}/w") }), Some(&sid))
+        .await;
+
+    let kinds = ["dedicated", "shared", "service"];
+    let all_done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            {
+                let reqs = seen.lock().unwrap();
+                if kinds.iter().all(|k| reqs.iter().any(|p| p == &format!("/done/{k}"))) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let reqs = seen.lock().unwrap().clone();
+    assert!(all_done.is_ok(), "every worker ran: {reqs:?}");
+    let leaked: Vec<&str> = kinds
+        .iter()
+        .copied()
+        .filter(|k| reqs.iter().any(|p| p == &format!("/cmp/cdn.cookielaw.org/{k}.js")))
+        .collect();
+    assert!(leaked.is_empty(), "workers whose request got past the blocker: {leaked:?}; {reqs:?}");
+
+    drop(ws);
+    let (st_del, _) = request(
+        &server,
+        "DELETE",
+        &format!("/v1/sessions/{sess_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    srv_task.abort();
+    app_task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fastpath_http_scrape_and_map_with_sitemap_and_browser_escalations() {
     use std::sync::atomic::{AtomicUsize, Ordering};
