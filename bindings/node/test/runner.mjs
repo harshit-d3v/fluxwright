@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { promisify } from 'node:util'
-import { createFluxwrightFixtures, expect as runnerExpect, _internals } from 'fluxwright/test'
+import { createFluxwrightFixtures, expect as runnerExpect, test as runnerTest, _internals } from 'fluxwright/test'
 
 const require = createRequire(import.meta.url)
 const { runCli, compileGrepMatcher } = require('../cli_test.js')
@@ -737,6 +737,100 @@ test.describe('suite with failing afterAll', () => {
     assert.ok(
       hookFailJson.results.some((r) => r.status === 'failed' && /afterAll teardown exploded/.test(r.error?.message || '')),
       'afterAll error must be surfaced as a failed result',
+    )
+  }
+
+  // 8b. test.extend(): dependent/chained/overridden fixtures, lazy setup, reverse teardown even on failure, clear errors.
+  {
+    const extDir = join(tmpBase, 'extend')
+    const extLog = join(tmpBase, 'extend-log.txt')
+    await mkdir(extDir, { recursive: true })
+    await writeFile(extLog, '', 'utf8')
+    await writeFile(
+      join(extDir, 'extend.test.mjs'),
+      `
+import { appendFileSync } from 'node:fs'
+import { test as baseTest, expect } from 'fluxwright/test'
+
+const log = (tag, event) => appendFileSync(${JSON.stringify(extLog)}, tag + ':' + event + '\\n')
+
+const test = baseTest.extend({
+  greeting: 'hi',
+  a: async ({}, use, info) => { log(info.title, 'setup a'); await use('A'); log(info.title, 'teardown a') },
+  b: async ({ a, greeting }, use, info) => { log(info.title, 'setup b'); await use(a + 'B' + greeting); log(info.title, 'teardown b') },
+  unused: async ({}, use, info) => { log(info.title, 'setup unused'); await use(1) },
+})
+const chained = test.extend({
+  c: async ({ b }, use, info) => { log(info.title, 'setup c'); await use(b + 'C'); log(info.title, 'teardown c') },
+  a: async ({ a }, use) => { await use(a + '!') },
+})
+const pageTest = baseTest.extend({
+  page: async ({ page }, use) => { await page.goto(${JSON.stringify(base)} + '/page-a'); await use(page) },
+  title: async ({ page }, use) => { await use(await page.title()) },
+})
+const broken = baseTest.extend({
+  never: async () => {},
+  throws: async () => { throw new Error('fixture setup exploded') },
+  x: async ({ y }, use) => { await use(1) },
+  y: async ({ x }, use) => { await use(2) },
+  ok: async ({}, use, info) => { await use(1); log(info.title, 'teardown ok') },
+})
+let attempts = 0
+const counted = baseTest.extend({ attempt: async ({}, use) => { attempts += 1; await use(attempts) } })
+
+test.describe('extend', () => {
+  test.beforeEach(async ({ a }, info) => { log(info.title, 'beforeEach ' + a) })
+  test.afterEach(async ({ b }, info) => { log(info.title, 'afterEach ' + b) })
+
+  test('dependent', async ({ b }, info) => { log(info.title, 'body ' + b) })
+  test('fails', async ({ b }, info) => { log(info.title, 'body'); throw new Error('body exploded') })
+  chained('chained', async ({ c, a }, info) => { log(info.title, 'body ' + c + ' ' + a) })
+})
+
+pageTest('page override', async ({ page, title }) => {
+  expect(title).toBe('Page A')
+  await expect(page.locator('#msg')).toHaveText('Alpha')
+})
+broken('no use', async ({ ok, never }) => {})
+broken('setup throws', async ({ ok, throws }) => {})
+broken('cycle', async ({ x }) => {})
+counted('retried', async ({ attempt }) => { if (attempt < 2) throw new Error('first attempt') })
+`,
+      'utf8',
+    )
+    const extRun = await runCliSubprocess([extDir, '--workers=2', '--retries=1', '--reporter=json'])
+    assert.equal(extRun.code, 1, `extend suite must exit 1 (it has intentional failures):\n${extRun.stdout}\n${extRun.stderr}`)
+    const extJson = JSON.parse(extRun.stdout)
+    const byTitle = Object.fromEntries(extJson.results.map((r) => [r.title, r]))
+    assert.equal(byTitle.dependent.status, 'passed', byTitle.dependent.error?.message)
+    assert.equal(byTitle.chained.status, 'passed', byTitle.chained.error?.message)
+    assert.equal(byTitle['page override'].status, 'passed', byTitle['page override'].error?.message)
+    assert.equal(byTitle.retried.status, 'flaky', 'each retry attempt must get a fresh fixture instance')
+    assert.equal(byTitle.fails.status, 'failed')
+    assert.match(byTitle.fails.error.message, /body exploded/)
+    assert.match(byTitle['no use'].error.message, /Fixture "never" finished without calling use\(\)/)
+    assert.match(byTitle['setup throws'].error.message, /fixture setup exploded/)
+    assert.match(byTitle.cycle.error.message, /Fixture dependency cycle: x -> y -> x/)
+
+    const events = (await readFile(extLog, 'utf8')).trim().split('\n')
+    const eventsFor = (title) => events.filter((l) => l.startsWith(title + ':')).map((l) => l.slice(title.length + 1))
+    assert.deepEqual(eventsFor('dependent'), [
+      'setup a', 'setup b', 'beforeEach A', 'body ABhi', 'afterEach ABhi', 'teardown b', 'teardown a',
+    ])
+    // Teardown still runs (in reverse) when the test body fails; --retries=1 repeats the whole sequence.
+    const failSeq = ['setup a', 'setup b', 'beforeEach A', 'body', 'afterEach ABhi', 'teardown b', 'teardown a']
+    assert.deepEqual(eventsFor('fails'), [...failSeq, ...failSeq])
+    assert.deepEqual(eventsFor('chained'), [
+      'setup a', 'setup b', 'setup c', 'beforeEach A!', 'body A!BhiC A!', 'afterEach A!Bhi', 'teardown c', 'teardown b', 'teardown a',
+    ])
+    assert.ok(!events.some((l) => l.includes('setup unused')), 'unrequested fixtures must not be set up')
+    // Fixtures already set up are torn down when a later one fails (once per attempt).
+    assert.deepEqual(eventsFor('no use'), ['teardown ok', 'teardown ok'])
+    assert.deepEqual(eventsFor('setup throws'), ['teardown ok', 'teardown ok'])
+
+    assert.throws(
+      () => runnerTest.extend({ w: [async ({}, use) => use(1), { scope: 'worker' }] }),
+      /only scope "test" is supported/,
     )
   }
 

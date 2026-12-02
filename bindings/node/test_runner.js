@@ -313,6 +313,12 @@ const state = {
   nextId: 1,
 }
 
+// Built-in fixtures are created by executeSingleAttempt itself; custom ones come from test.extend().
+const BUILTIN_FIXTURE_NAMES = ['browser', 'context', 'page', 'baseURL']
+const BUILTIN_FIXTURES = Object.freeze(
+  Object.fromEntries(BUILTIN_FIXTURE_NAMES.map((name) => [name, Object.freeze({ name, builtin: true })])),
+)
+
 function currentSuite() {
   if (state.suiteStack.length > 0) {
     return state.suiteStack[state.suiteStack.length - 1]
@@ -339,6 +345,7 @@ function registerTest(title, fn, opts = {}) {
     only: Boolean(opts.only),
     skipped: Boolean(opts.skipped),
     skipReason: opts.skipReason || null,
+    fixtures: opts.fixtures || BUILTIN_FIXTURES,
   })
 }
 
@@ -437,6 +444,114 @@ test.info = function () {
 }
 
 test.expect = expect
+
+function isFixtureTuple(raw) {
+  return Array.isArray(raw) && raw.length === 2 && raw[1] !== null && typeof raw[1] === 'object' && !Array.isArray(raw[1])
+}
+
+function buildFixtureRegistry(base, defs) {
+  if (!defs || typeof defs !== 'object' || Array.isArray(defs)) {
+    throw new TypeError('test.extend: fixtures must be an object')
+  }
+  const registry = { ...base }
+  for (const [name, raw] of Object.entries(defs)) {
+    const [impl, options = {}] = isFixtureTuple(raw) ? raw : [raw]
+    // shortcut: test scope only; worker scope needs a lifetime owned by the fluxwright-test worker loop.
+    if (options.scope !== undefined && options.scope !== 'test') {
+      throw new TypeError(`test.extend: fixture "${name}" has scope "${options.scope}"; only scope "test" is supported`)
+    }
+    registry[name] =
+      typeof impl === 'function'
+        ? { name, fn: impl, deps: requestedFixtures(impl, []), prev: base[name] || null }
+        : { name, value: impl, deps: new Set(), prev: null }
+  }
+  return registry
+}
+
+// Depth-first walk from the requested names: returns fixture definitions in setup order (deps first).
+function planFixtures(registry, names) {
+  const order = []
+  const done = new Set()
+  const stack = []
+  const visit = (def) => {
+    if (done.has(def)) return
+    if (stack.includes(def)) {
+      const cycle = [...stack.slice(stack.indexOf(def)), def].map((d) => d.name).join(' -> ')
+      throw new Error(`Fixture dependency cycle: ${cycle}`)
+    }
+    stack.push(def)
+    for (const dep of def.deps || []) {
+      // A fixture asking for its own name gets the definition it overrides.
+      const target = dep === def.name ? def.prev : Object.hasOwn(registry, dep) ? registry[dep] : null
+      if (!target) {
+        throw new Error(
+          dep === def.name
+            ? `Fixture "${def.name}" depends on itself but does not override an existing fixture`
+            : `Fixture "${def.name}" depends on unknown fixture "${dep}"`,
+        )
+      }
+      visit(target)
+    }
+    stack.pop()
+    done.add(def)
+    order.push(def)
+  }
+  for (const name of names) {
+    if (Object.hasOwn(registry, name)) visit(registry[name])
+  }
+  return order
+}
+
+// Runs a fixture function up to its `use(value)` call; the returned teardown resumes it.
+async function setupFixture(def, deps, testInfo) {
+  let release
+  const released = new Promise((resolve) => {
+    release = resolve
+  })
+  let provide
+  let fail
+  const provided = new Promise((resolve, reject) => {
+    provide = resolve
+    fail = reject
+  })
+  const run = Promise.resolve().then(() =>
+    def.fn(
+      deps,
+      async (value) => {
+        provide({ value })
+        await released
+      },
+      testInfo,
+    ),
+  )
+  run.then(
+    () => fail(new Error(`Fixture "${def.name}" finished without calling use()`)),
+    (err) => fail(err),
+  )
+  const { value } = await provided
+  return {
+    value,
+    teardown: () => {
+      release()
+      return run
+    },
+  }
+}
+
+function extendTest(baseRegistry, defs) {
+  const registry = buildFixtureRegistry(baseRegistry, defs)
+  const extended = function (title, fn) {
+    registerTest(title, fn, { fixtures: registry })
+  }
+  Object.assign(extended, test)
+  extended.only = function (title, fn) {
+    registerTest(title, fn, { only: true, fixtures: registry })
+  }
+  extended.extend = (more) => extendTest(registry, more)
+  return extended
+}
+
+test.extend = (defs) => extendTest(BUILTIN_FIXTURES, defs)
 
 function defineConfig(config) {
   return config
@@ -588,7 +703,7 @@ function skipStringLiteral(text, startIdx) {
   return startIdx
 }
 
-function requestedFixtures(fn) {
+function requestedFixtures(fn, allNames = BUILTIN_FIXTURE_NAMES) {
   const result = new Set()
   if (typeof fn !== 'function') return result
   const src = stripComments(fn.toString()).trim()
@@ -690,10 +805,7 @@ function requestedFixtures(fn) {
   }
 
   // Non-destructured parameter like `async (fixtures) => ...`
-  result.add('browser')
-  result.add('context')
-  result.add('page')
-  result.add('baseURL')
+  for (const name of allNames) result.add(name)
   return result
 }
 
@@ -865,6 +977,7 @@ function flattenSuiteTests(rootSuite, relFile) {
         only: only || item.only,
         skipped: Boolean(skipReason || item.skipped),
         skipReason: skipReason || item.skipReason || null,
+        fixtures: item.fixtures,
       })
     }
     for (const child of suite.suites) {
@@ -1220,14 +1333,28 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
   const beforeHooks = ancestors.flatMap((s) => s.beforeEach)
   const afterHooks = ancestors.slice().reverse().flatMap((s) => s.afterEach)
 
+  // Hooks resolve against the running test's fixtures; only what is requested (transitively) is set up.
+  const registry = testCase.fixtures || BUILTIN_FIXTURES
   const needed = new Set()
   for (const fn of [...beforeHooks, testCase.fn, ...afterHooks]) {
-    for (const k of requestedFixtures(fn)) needed.add(k)
+    for (const k of requestedFixtures(fn, Object.keys(registry))) needed.add(k)
   }
+  let plan = []
+  let planError = null
+  try {
+    plan = planFixtures(registry, needed)
+  } catch (err) {
+    planError = err
+  }
+  const customPlan = plan.filter((def) => !def.builtin)
+  const customValues = {}
+  const fixtureValues = new Map()
+  const teardowns = []
+  let fixturesClosed = false
 
-  const needPage = needed.has('page')
-  const needContext = needPage || needed.has('context')
-  const needBrowser = needContext || needed.has('browser')
+  const needPage = plan.includes(BUILTIN_FIXTURES.page)
+  const needContext = needPage || plan.includes(BUILTIN_FIXTURES.context)
+  const needBrowser = needContext || plan.includes(BUILTIN_FIXTURES.browser)
 
   const launchOpts = resolveLaunchOptions(mergedUse)
 
@@ -1250,6 +1377,7 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
   })
 
   try {
+    if (planError) throw planError
     if (needBrowser) {
       browser = await pool.getBrowser(launchOpts)
     }
@@ -1297,7 +1425,24 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
       baseURL: mergedUse.baseURL,
     }
 
+    for (const name of BUILTIN_FIXTURE_NAMES) fixtureValues.set(BUILTIN_FIXTURES[name], fixtures[name])
+
     await runWithTimeout(async () => {
+      for (const def of customPlan) {
+        if (fixturesClosed) return
+        const deps = { ...fixtures, ...customValues }
+        if (def.prev) deps[def.name] = fixtureValues.get(def.prev)
+        const fx = 'value' in def ? { value: def.value, teardown: null } : await setupFixture(def, deps, testInfo)
+        if (fx.teardown && fixturesClosed) {
+          // Setup outlived a timeout: teardown already ran for the others, so close this one now.
+          await fx.teardown().catch(() => {})
+          return
+        }
+        if (fx.teardown) teardowns.push(fx.teardown)
+        fixtureValues.set(def, fx.value)
+        if (registry[def.name] === def) customValues[def.name] = fx.value
+      }
+      Object.assign(fixtures, customValues)
       for (const hook of beforeHooks) {
         await hook(fixtures, testInfo)
       }
@@ -1350,6 +1495,7 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
       context,
       page,
       baseURL: mergedUse.baseURL,
+      ...customValues,
     }
     for (const hook of afterHooks) {
       try {
@@ -1357,6 +1503,19 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
       } catch (hookErr) {
         if (!caughtError && !(hookErr instanceof SkipSignal)) {
           caughtError = hookErr instanceof Error ? hookErr : new Error(String(hookErr))
+          testInfo.status = 'failed'
+          testInfo.error = caughtError
+        }
+      }
+    }
+    // Custom fixture teardown: reverse setup order, every one runs, first error wins.
+    fixturesClosed = true
+    for (const teardown of teardowns.reverse()) {
+      try {
+        await teardown()
+      } catch (fxErr) {
+        if (!caughtError && !(fxErr instanceof SkipSignal)) {
+          caughtError = fxErr instanceof Error ? fxErr : new Error(String(fxErr))
           testInfo.status = 'failed'
           testInfo.error = caughtError
         }
