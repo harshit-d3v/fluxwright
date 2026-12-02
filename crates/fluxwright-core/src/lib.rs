@@ -30,7 +30,7 @@ pub use config::{
     EngineConfig, JobOptions, Priority, QueueFullMode, ResourcePreset, COOKIE_BANNER_URL_PATTERNS,
 };
 pub use error::{Error, Result};
-pub use expect::{expect_locator, expect_page, LocatorExpect, PageExpect};
+pub use expect::{expect_locator, expect_page, expect_poll, LocatorExpect, PageExpect};
 pub use metrics::MetricsSnapshot;
 pub use pool::{
     with_timeout, ApiRequestContext, BrowserInfo, Clock, ContextLease, Downloads, Engine,
