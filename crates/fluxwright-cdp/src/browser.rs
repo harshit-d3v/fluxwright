@@ -2823,6 +2823,21 @@ fn check_prepare_results_with(
 mod tests {
     use super::*;
 
+    /// A "Chrome" that exits at once is reported with its exit status, not only as a closed pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_failure_reports_how_chrome_ended() {
+        let opts = LaunchOptions {
+            executable: Some("/usr/bin/false".into()),
+            ..LaunchOptions::default()
+        };
+        let err = match CdpBrowser::launch(opts).await {
+            Ok(_) => panic!("/usr/bin/false cannot answer CDP"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("chrome exit status: 1"), "{err}");
+    }
+
     /// A closed browser is freed: its tasks end and its profile folder goes. Its own event loop
     /// used to keep it alive until the process exited.
     #[tokio::test(flavor = "multi_thread")]
