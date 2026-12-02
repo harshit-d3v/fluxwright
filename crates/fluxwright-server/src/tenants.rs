@@ -442,4 +442,110 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn rejects_zero_quotas_and_too_many_tenants() {
+        for (max_concurrent_jobs, rate_limit_per_min, expected) in [
+            (Some(0), None, "max_concurrent_jobs must be at least 1"),
+            (None, Some(0), "rate_limit_per_min must be at least 1"),
+        ] {
+            let cfg = [TenantConfig {
+                id: "acme".into(),
+                token: TENANT_A.into(),
+                max_concurrent_jobs,
+                rate_limit_per_min,
+            }];
+            match validate_tenants(&cfg, ADMIN.as_bytes()) {
+                Err(ConfigError::InvalidTenants(msg)) => assert!(msg.contains(expected), "{msg}"),
+                other => panic!("expected InvalidTenants({expected:?}), got {other:?}"),
+            }
+        }
+        let many: Vec<TenantConfig> = (0..=MAX_TENANTS)
+            .map(|i| TenantConfig {
+                id: format!("t{i}"),
+                token: format!("{i:x>64}"),
+                max_concurrent_jobs: None,
+                rate_limit_per_min: None,
+            })
+            .collect();
+        match validate_tenants(&many, ADMIN.as_bytes()) {
+            Err(ConfigError::InvalidTenants(msg)) => {
+                assert!(msg.contains("at most 256 tenants"), "{msg}")
+            }
+            other => panic!("expected InvalidTenants, got {other:?}"),
+        }
+    }
+
+    fn tenants_file(name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("fluxwright-tenants-{}-{name}.json", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn load_error(name: &str, contents: &[u8]) -> String {
+        let path = tenants_file(name, contents);
+        let result = load_tenants_file(&path);
+        let _ = std::fs::remove_file(&path);
+        match result {
+            Err(ConfigError::InvalidTenants(msg)) => msg,
+            other => panic!("expected InvalidTenants for {name}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_tenants_file_parses_valid_files_and_rejects_bad_ones() {
+        let path = tenants_file(
+            "valid",
+            format!(
+                r#"[{{"id":"acme","token":"{TENANT_A}","max_concurrent_jobs":2,"rate_limit_per_min":30}},
+                    {{"id":"beta","token":"{TENANT_B}"}}]"#
+            )
+            .as_bytes(),
+        );
+        let tenants = load_tenants_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tenants.len(), 2);
+        assert_eq!(tenants[0].id, "acme");
+        assert_eq!(tenants[0].token, TENANT_A);
+        assert_eq!(tenants[0].max_concurrent_jobs, Some(2));
+        assert_eq!(tenants[0].rate_limit_per_min, Some(30));
+        assert_eq!(tenants[1].id, "beta");
+        assert_eq!(tenants[1].max_concurrent_jobs, None);
+        assert_eq!(tenants[1].rate_limit_per_min, None);
+        assert!(validate_tenants(&tenants, ADMIN.as_bytes()).is_ok());
+        let empty = tenants_file("empty-list", b"[]");
+        assert!(load_tenants_file(&empty).unwrap().is_empty());
+        let _ = std::fs::remove_file(&empty);
+
+        let missing = std::env::temp_dir()
+            .join(format!("fluxwright-tenants-{}-missing.json", std::process::id()));
+        match load_tenants_file(&missing) {
+            Err(ConfigError::InvalidTenants(msg)) => {
+                assert!(msg.contains("failed to open tenants file"), "{msg}")
+            }
+            other => panic!("expected InvalidTenants for a missing file, got {other:?}"),
+        }
+
+        let msg = load_error("not-json", b"{not json");
+        assert!(msg.contains("invalid JSON in tenants file"), "{msg}");
+        let msg = load_error("object", br#"{"id":"acme"}"#);
+        assert!(msg.contains("invalid JSON in tenants file"), "{msg}");
+        let msg = load_error(
+            "unknown-field",
+            format!(r#"[{{"id":"acme","token":"{TENANT_A}","admin":true}}]"#).as_bytes(),
+        );
+        assert!(msg.contains("unknown field"), "{msg}");
+        let msg = load_error("missing-token", br#"[{"id":"acme"}]"#);
+        assert!(msg.contains("missing field"), "{msg}");
+
+        let oversized = vec![b' '; MAX_TENANTS_FILE_BYTES as usize + 1];
+        let msg = load_error("oversized", &oversized);
+        assert!(msg.contains("exceeds 1 MiB limit"), "{msg}");
+
+        let entry = format!(r#"{{"id":"t","token":"{TENANT_A}"}}"#);
+        let too_many = format!("[{}]", vec![entry; MAX_TENANTS + 1].join(","));
+        let msg = load_error("too-many", too_many.as_bytes());
+        assert!(msg.contains("exceeds maximum of 256 tenants"), "{msg}");
+    }
 }

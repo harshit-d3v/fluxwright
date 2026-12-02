@@ -6125,6 +6125,88 @@ async fn cancellation_and_shutdown_audit() {
     slow_task.abort();
 }
 
+#[test]
+fn otlp_service_name_flag_trims_and_ignores_invalid_names() {
+    let base = || ServerConfig::new(TOKEN.into()).unwrap();
+    assert_eq!(base().otlp_service_name, "fluxwright-server");
+    assert_eq!(
+        base().with_otlp_service_name("  fw-svc  ".into()).otlp_service_name,
+        "fw-svc"
+    );
+    assert_eq!(
+        base().with_otlp_service_name("a".repeat(256)).otlp_service_name.len(),
+        256
+    );
+    for bad in [String::new(), "   ".into(), "a".repeat(257), "fw\nsvc".into()] {
+        assert_eq!(
+            base().with_otlp_service_name(bad.clone()).otlp_service_name,
+            "fluxwright-server",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn otlp_endpoint_flag_validates_and_derives_traces_path() {
+    for (raw, traces_path) in [
+        ("http://127.0.0.1:4318/", "/v1/traces"),
+        ("https://otlp.example.com", "/v1/traces"),
+        ("https://otlp.example.com/base/", "/base/v1/traces"),
+        ("http://127.0.0.1:4318/v1/traces/", "/v1/traces"),
+        ("http://127.0.0.1:4318/otlp?tenant=a", "/otlp/v1/traces?tenant=a"),
+        ("http://[::1]:4318", "/v1/traces"),
+    ] {
+        assert_eq!(otlp::parse_otlp_endpoint(raw).unwrap().1, traces_path, "{raw}");
+        let cfg = ServerConfig::new(TOKEN.into())
+            .unwrap()
+            .with_otlp_endpoint(raw.into())
+            .unwrap();
+        assert_eq!(cfg.otlp_endpoint.as_deref(), Some(raw));
+    }
+    for bad in [
+        "",
+        "127.0.0.1:4318",
+        "grpc://127.0.0.1:4317",
+        "http://user:pw@127.0.0.1:4318",
+        "http://127.0.0.1:4318/a b",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:notaport",
+        "http://[::1",
+        r"http://127.0.0.1:4318\v1",
+    ] {
+        assert!(
+            matches!(
+                ServerConfig::new(TOKEN.into())
+                    .unwrap()
+                    .with_otlp_endpoint(bad.into()),
+                Err(ConfigError::InvalidOtlpEndpoint(_))
+            ),
+            "{bad:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn session_extensions_reject_missing_or_non_directory_extensions_dir() {
+    let missing = std::env::temp_dir().join(format!("fluxwright-ext-missing-{}", Uuid::new_v4()));
+    let file = std::env::temp_dir().join(format!("fluxwright-ext-file-{}", Uuid::new_v4()));
+    std::fs::write(&file, b"not a directory").unwrap();
+    for (dir, message) in [
+        (missing.as_path(), "does not exist"),
+        (file.as_path(), "is not a directory"),
+    ] {
+        let err = sessions::resolve_session_extensions(Some(dir), &["my-ext".into()]).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "extensions_not_configured");
+        assert!(err.message.contains(message), "{}", err.message);
+    }
+    // A session that asks for no extensions never touches the directory.
+    assert!(sessions::resolve_session_extensions(Some(missing.as_path()), &[])
+        .unwrap()
+        .is_empty());
+    let _ = std::fs::remove_file(&file);
+}
+
 /// A job may run EVIDENCE_GRACE past its deadline to record failure evidence, but only once a
 /// page took it: a job still queued at its deadline fails then.
 #[tokio::test]
