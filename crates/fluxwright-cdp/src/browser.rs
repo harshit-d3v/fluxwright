@@ -546,7 +546,7 @@ impl CdpBrowser {
         };
         // Over a pipe nothing has waited for Chrome to start yet. A first, cold start on a busy CI
         // machine has taken over 20 s.
-        let version = call_cdp(
+        let version = match call_cdp(
             &conn,
             "Browser.getVersion",
             json!({}),
@@ -554,11 +554,22 @@ impl CdpBrowser {
             Duration::from_secs(60),
         )
         .await
-        .map_err(|e| {
-            Error::Launch(format!(
-                "chromium did not answer on its DevTools connection: {e}"
-            ))
-        })?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // Say how Chrome ended (an OOM kill, a crash, an exit code), if it did: the pipe
+                // closing only shows that it is gone.
+                let mut child = launched.child;
+                let ended = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+                {
+                    Ok(Ok(status)) => format!(" (chrome {status})"),
+                    _ => String::new(),
+                };
+                return Err(Error::Launch(format!(
+                    "chromium did not answer on its DevTools connection: {e}{ended}"
+                )));
+            }
+        };
         let mut capabilities = CdpCapabilities::from_version(&version);
         if capabilities.product.is_empty() {
             capabilities.is_chromium = true;
