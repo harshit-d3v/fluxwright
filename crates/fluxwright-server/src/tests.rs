@@ -5143,6 +5143,55 @@ async fn call_with_token(
         .unwrap()
 }
 
+/// Named profiles share one directory with no tenant in their names, so tenant tokens may not
+/// use, list or delete them; the admin token passes the check.
+#[tokio::test]
+async fn named_profiles_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+
+    for (method, path, payload) in [
+        ("POST", "/v1/jobs", r#"{"steps":[{"action":"title"}],"profile":"shop"}"#),
+        ("POST", "/v1/sessions", r#"{"profile":"shop"}"#),
+        ("GET", "/v1/profiles", ""),
+        ("DELETE", "/v1/profiles/shop", ""),
+    ] {
+        let response = call_with_token(&srv, ACME_TOKEN, method, path, payload).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(body(response).await["error"]["code"], "profiles_admin_only");
+    }
+
+    // A job without a profile still runs for the tenant.
+    let plain = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(plain.status(), StatusCode::ACCEPTED);
+
+    // The admin passes the check and reaches the store, which is not configured here.
+    let admin = call(&srv, "GET", "/v1/profiles", Body::empty()).await;
+    assert_eq!(admin.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(admin).await["error"]["code"], "profiles_not_configured");
+
+    srv.shutdown(Duration::ZERO).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn multi_tenant_auth_quotas_rate_limits_and_isolation() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
