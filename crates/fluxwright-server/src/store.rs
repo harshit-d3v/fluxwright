@@ -26,12 +26,14 @@ const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 pub(crate) struct PendingRecord {
     pub(crate) id: Uuid,
+    pub(crate) tenant: String,
     pub(crate) request: Value,
     pub(crate) job: Option<Job>,
 }
 
 pub(crate) struct FinishedRecord {
     pub(crate) job: Job,
+    pub(crate) tenant: String,
     pub(crate) request_json: String,
 }
 
@@ -41,7 +43,7 @@ pub(crate) struct LoadedJobs {
 }
 
 pub(crate) trait JobStore: Send + Sync {
-    fn submitted(&self, job: &Job, request: &Value);
+    fn submitted(&self, job: &Job, tenant: &str, request: &Value);
     fn finished(&self, job: &Job, now_ms: u64);
     fn invalid_pending(&self, id: Uuid);
 }
@@ -60,8 +62,9 @@ pub(crate) fn open_job_store(
         let loaded = LoadedJobs {
             pending: pending
                 .into_iter()
-                .map(|(id, request)| PendingRecord {
+                .map(|(id, tenant, request)| PendingRecord {
                     id,
+                    tenant,
                     request,
                     job: None,
                 })
@@ -117,6 +120,7 @@ impl SqliteStore {
                  ON jobs (status, finished_at);",
         )
         .map_err(|e| ConfigError::Store(e.to_string()))?;
+        add_tenant_column(&conn).map_err(|e| ConfigError::Store(e.to_string()))?;
 
         #[cfg(unix)]
         if !is_memory_path(path) {
@@ -158,7 +162,7 @@ impl SqliteStore {
 }
 
 impl JobStore for SqliteStore {
-    fn submitted(&self, job: &Job, request: &Value) {
+    fn submitted(&self, job: &Job, tenant: &str, request: &Value) {
         let Ok(request_json) = serde_json::to_string(request) else {
             tracing::warn!(job_id = %job.id, "could not serialize job request for SQLite store");
             return;
@@ -172,9 +176,9 @@ impl JobStore for SqliteStore {
         let created_at = job.submitted_at.min(i64::MAX as u64) as i64;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = conn.execute(
-            "INSERT OR REPLACE INTO jobs (id, status, request_json, job_json, created_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-            params![id, status, request_json, job_json, created_at],
+            "INSERT OR REPLACE INTO jobs (id, status, request_json, job_json, created_at, finished_at, tenant)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+            params![id, status, request_json, job_json, created_at, tenant],
         );
         if let Err(e) = res {
             tracing::warn!(error = %e, job_id = %job.id, "could not persist submitted job to SQLite store");
@@ -242,9 +246,21 @@ fn purge_expired_conn(
     )
 }
 
+/// Stores written before tenants were recorded have no `tenant` column; their jobs belong to the
+/// admin (`default`), as they did when they were submitted without tenants.
+fn add_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has_tenant = conn
+        .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'tenant'")?
+        .exists([])?;
+    if !has_tenant {
+        conn.execute_batch("ALTER TABLE jobs ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default'")?;
+    }
+    Ok(())
+}
+
 fn load_pending(conn: &Connection) -> rusqlite::Result<Vec<PendingRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, status, request_json, job_json, created_at
+        "SELECT id, status, request_json, job_json, created_at, tenant
          FROM jobs
          WHERE status IN ('queued', 'running')
          ORDER BY created_at ASC, rowid ASC",
@@ -256,6 +272,7 @@ fn load_pending(conn: &Connection) -> rusqlite::Result<Vec<PendingRecord>> {
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
 
@@ -264,7 +281,7 @@ fn load_pending(conn: &Connection) -> rusqlite::Result<Vec<PendingRecord>> {
     let mut reset_rows: Vec<(String, String)> = Vec::new();
 
     for row in rows {
-        let (id_str, status, request_json, job_json, created_at) = row?;
+        let (id_str, status, request_json, job_json, created_at, tenant) = row?;
         let Ok(id) = Uuid::parse_str(&id_str) else {
             delete_ids.push(id_str);
             continue;
@@ -310,6 +327,7 @@ fn load_pending(conn: &Connection) -> rusqlite::Result<Vec<PendingRecord>> {
         }
         out.push(PendingRecord {
             id,
+            tenant,
             request,
             job: Some(job),
         });
@@ -335,7 +353,7 @@ fn load_finished(conn: &Connection, max_finished: usize) -> rusqlite::Result<Vec
     }
     let limit = max_finished.min(i64::MAX as usize) as i64;
     let mut stmt = conn.prepare(
-        "SELECT id, request_json, job_json, finished_at
+        "SELECT id, request_json, job_json, finished_at, tenant
          FROM jobs
          WHERE status IN ('succeeded', 'failed', 'cancelled')
          ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC
@@ -347,12 +365,13 @@ fn load_finished(conn: &Connection, max_finished: usize) -> rusqlite::Result<Vec
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, Option<i64>>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (id_str, request_json, job_json, finished_at) = row?;
+        let (id_str, request_json, job_json, finished_at, tenant) = row?;
         let Ok(mut job) = serde_json::from_str::<Job>(&job_json) else {
             tracing::warn!(job_id = %id_str, "skipping corrupt finished job_json in SQLite store");
             continue;
@@ -360,7 +379,11 @@ fn load_finished(conn: &Connection, max_finished: usize) -> rusqlite::Result<Vec
         if job.finished_at.is_none() {
             job.finished_at = finished_at.map(|v| v.max(0) as u64);
         }
-        out.push(FinishedRecord { job, request_json });
+        out.push(FinishedRecord {
+            job,
+            tenant,
+            request_json,
+        });
     }
     Ok(out)
 }
@@ -486,11 +509,11 @@ mod tests {
         let id_cancel = Uuid::new_v4();
 
         let req = json!({ "steps": [{ "action": "title" }] });
-        store.submitted(&sample_job(id_queued, 1_000), &req);
-        store.submitted(&sample_job(id_running, 1_100), &req);
-        store.submitted(&sample_job(id_ok, 1_200), &req);
-        store.submitted(&sample_job(id_fail, 1_300), &req);
-        store.submitted(&sample_job(id_cancel, 1_400), &req);
+        store.submitted(&sample_job(id_queued, 1_000), "acme", &req);
+        store.submitted(&sample_job(id_running, 1_100), "default", &req);
+        store.submitted(&sample_job(id_ok, 1_200), "beta", &req);
+        store.submitted(&sample_job(id_fail, 1_300), "default", &req);
+        store.submitted(&sample_job(id_cancel, 1_400), "default", &req);
 
         // Simulate a row transitioning to 'running' in SQLite (e.g. mid-flight crash).
         {
@@ -550,6 +573,8 @@ mod tests {
             SqliteStore::open_at(&db.0, Duration::from_secs(3600), 128, 2_000).unwrap();
         let pending_ids: Vec<Uuid> = loaded.pending.iter().map(|p| p.id).collect();
         assert_eq!(pending_ids, vec![id_queued, id_running]);
+        assert_eq!(loaded.pending[0].tenant, "acme");
+        assert_eq!(loaded.pending[1].tenant, "default");
         for p in &loaded.pending {
             let j = p.job.as_ref().unwrap();
             assert_eq!(j.status, JobStatus::Queued);
@@ -561,6 +586,7 @@ mod tests {
         // Finished rows are returned newest-first by finished_at.
         let finished_ids: Vec<Uuid> = loaded.finished.iter().map(|f| f.job.id).collect();
         assert_eq!(finished_ids, vec![id_cancel, id_fail, id_ok]);
+        assert_eq!(loaded.finished[2].tenant, "beta");
         let restored_ok = &loaded.finished[2].job;
         assert_eq!(restored_ok.status, JobStatus::Succeeded);
         assert_eq!(restored_ok.results, Some(vec![json!("Example Domain")]));
@@ -588,9 +614,9 @@ mod tests {
         let id_fresh_done = Uuid::new_v4();
         let req = json!({ "steps": [{ "action": "title" }] });
 
-        store.submitted(&sample_job(id_pending, 1_000), &req);
-        store.submitted(&sample_job(id_old_done, 1_000), &req);
-        store.submitted(&sample_job(id_fresh_done, 25_000), &req);
+        store.submitted(&sample_job(id_pending, 1_000), "default", &req);
+        store.submitted(&sample_job(id_old_done, 1_000), "default", &req);
+        store.submitted(&sample_job(id_fresh_done, 25_000), "default", &req);
 
         let mut old_done = sample_job(id_old_done, 1_000);
         old_done.status = JobStatus::Succeeded;
@@ -627,7 +653,7 @@ mod tests {
         let (store, _) = SqliteStore::open_at(&db.0, Duration::ZERO, 128, 1_000).unwrap();
         let id = Uuid::new_v4();
         let req = json!({ "steps": [{ "action": "title" }] });
-        store.submitted(&sample_job(id, 1_000), &req);
+        store.submitted(&sample_job(id, 1_000), "default", &req);
         let mut done = sample_job(id, 1_000);
         done.status = JobStatus::Succeeded;
         done.finished_at = Some(1_100);
@@ -636,6 +662,46 @@ mod tests {
 
         let (_, loaded) = SqliteStore::open_at(&db.0, Duration::ZERO, 128, 1_200).unwrap();
         assert!(loaded.finished.is_empty());
+    }
+
+    /// A store from before tenants were recorded gains the column, and its jobs load as the
+    /// admin's (`default`).
+    #[test]
+    fn sqlite_store_adds_tenant_column_to_an_older_store() {
+        let db = temp_sqlite_path("migrate");
+        let id = Uuid::new_v4();
+        {
+            let conn = Connection::open(&db.0).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                     id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL,
+                     request_json TEXT NOT NULL,
+                     job_json TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     finished_at INTEGER
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (id, status, request_json, job_json, created_at)
+                 VALUES (?1, 'queued', ?2, ?3, 1000)",
+                params![
+                    id.to_string(),
+                    json!({ "steps": [{ "action": "title" }] }).to_string(),
+                    serde_json::to_string(&sample_job(id, 1_000)).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+
+        let (store, loaded) =
+            SqliteStore::open_at(&db.0, Duration::from_secs(3600), 128, 2_000).unwrap();
+        assert_eq!(loaded.pending.len(), 1);
+        assert_eq!(loaded.pending[0].tenant, "default");
+        drop(store);
+        // Opening again finds the column and does not try to add it twice.
+        SqliteStore::open_at(&db.0, Duration::from_secs(3600), 128, 2_000).unwrap();
     }
 
     #[test]

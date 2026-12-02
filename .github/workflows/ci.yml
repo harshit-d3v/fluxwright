@@ -149,13 +149,10 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
         timeout-minutes: 20
         run: cargo test -p fluxwright-mcp -- --test-threads=1
-      # Known macOS failure, skipped there only: a job keeps 500 ms of its deadline for failure
-      # evidence, and a screenshot on these runners takes longer, so a job that times out records
-      # no screenshot (failed 2 of 2 runs). Remove the skip once evidence capture gets more time.
       - name: HTTP server (fluxwright-server)
         if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
         timeout-minutes: 40
-        run: cargo test -p fluxwright-server -- --test-threads=1 ${{ matrix.os == 'macos-latest' && '--skip captures_failure_screenshot_on_step_timeout' || '' }}
+        run: cargo test -p fluxwright-server -- --test-threads=1
 
   # Chrome comes preinstalled on all three runners, where the engine finds it by itself.
   node:

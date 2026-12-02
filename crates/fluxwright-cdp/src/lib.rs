@@ -16,7 +16,9 @@ mod route;
 mod snapshot;
 mod worker;
 
-pub use browser::{BrowserId, CdpBrowser, ContextId, FrameInfo, Proxy, SessionId, TargetId};
+pub use browser::{
+    BrowserId, CdpBrowser, ContextId, ExternalTargetHook, FrameInfo, Proxy, SessionId, TargetId,
+};
 pub use cdp_session::{CdpSession, CdpSessionEvent};
 pub use clock::{
     parse_clock_ticks, parse_clock_time, ClockInstallOptions, ClockTicks, ClockTime, CLOCK_JS,
