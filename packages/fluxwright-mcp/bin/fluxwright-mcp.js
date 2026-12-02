@@ -87,6 +87,10 @@ function main() {
   });
   child.on("exit", (code, signal) => {
     if (signal) {
+      // Our own listeners would catch the re-sent signal and Node would exit 0; without them
+      // the default action ends this process by the same signal the child got.
+      process.removeListener("SIGINT", forward);
+      process.removeListener("SIGTERM", forward);
       process.kill(process.pid, signal);
     } else {
       process.exit(code == null ? 1 : code);

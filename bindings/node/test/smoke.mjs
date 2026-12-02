@@ -149,6 +149,11 @@ try {
   assert.equal(await page.evaluate(() => document.title), 'Hi')
   assert.equal(await page.evaluate(({ a, b }) => a + b, { a: 2, b: 3 }), 5)
   assert.equal(await page.evaluate(async (s) => s.toUpperCase(), 'ok'), 'OK')
+  // A string that looks like a function is called, with arg, as in Playwright and the Python binding.
+  assert.equal(await page.evaluate('(x) => x * 2', 21), 42)
+  assert.equal(await page.evaluate('() => document.title'), 'Hi')
+  assert.equal(await page.evaluate('x => x + 1', 1), 2)
+  assert.equal(await page.evaluate('document.title', 'ignored'), 'Hi')
   assert.deepEqual(await page.evaluate((xs) => xs.map((x) => x * 2), [1, 2]), [2, 4])
   await assert.rejects(
     page.evaluate(() => {

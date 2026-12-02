@@ -278,10 +278,26 @@ function late(what) {
 }
 
 // Playwright-style `page.evaluate(fn, arg)`. As in Playwright, the function is sent to the page as
-// source text, so it can use `arg` but not variables from Node. Strings run as expressions.
+// source text, so it can use `arg` but not variables from Node. A string is read as Playwright
+// reads it, and as the Python binding's `page_function` does: one that looks like a function
+// (arrow, `function`, `async`) is called with `arg` (`null` when omitted); any other string is an
+// expression, or statements when there is no `arg`.
 function toExpression(pageFunction, arg) {
-  if (typeof pageFunction !== 'function') return pageFunction
-  return `(${functionSource(pageFunction)})(${arg === undefined ? '' : JSON.stringify(arg)})`
+  if (typeof pageFunction === 'function') {
+    return `(${functionSource(pageFunction)})(${arg === undefined ? '' : JSON.stringify(arg)})`
+  }
+  if (typeof pageFunction !== 'string') return pageFunction
+  const e = pageFunction.trim().replace(/[;\s]+$/, '')
+  if (arg === undefined && !looksLikeFunction(e)) return pageFunction
+  const a = arg === undefined ? 'null' : JSON.stringify(arg)
+  // The newlines keep a trailing `// comment` from swallowing the parenthesis.
+  return `(() => { const __fluxwright_fn = (\n${e}\n); return typeof __fluxwright_fn === 'function' ? __fluxwright_fn(${a}) : __fluxwright_fn; })()`
+}
+
+function looksLikeFunction(e) {
+  if (e.startsWith('function') || e.startsWith('async') || e.startsWith('(')) return true
+  const rest = e.replace(/^[\p{L}\p{N}_$]+/u, '')
+  return rest.length < e.length && rest.trimStart().startsWith('=>')
 }
 
 // Object and class methods stringify as `name(x) { ... }`, which is not an expression on its own.

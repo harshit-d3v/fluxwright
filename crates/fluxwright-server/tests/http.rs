@@ -458,10 +458,16 @@ async fn captures_failure_screenshot_on_step_timeout() {
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
     let server = server().await;
 
+    // The deadline counts queue time, and a job that never gets a page has no evidence by design.
+    // On macOS runners even a warm browser took over 1.5 s to open a context for the job
+    // (attempts=0), so start the browser first and give the job 5 s.
+    let warm = submit(&server, json!({ "steps": [{ "action": "title" }] })).await;
+    assert_eq!(finish(&server, warm).await.status, JobStatus::Succeeded);
+
     let submitted = submit(
         &server,
         json!({
-            "timeout_ms": 1500,
+            "timeout_ms": 5000,
             "steps": [
                 { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
                 { "action": "wait_for_selector", "selector": "#never-appears-in-dom" }
@@ -479,7 +485,12 @@ async fn captures_failure_screenshot_on_step_timeout() {
     );
 
     // Verify failure evidence captured screenshot on timeout
-    let evidence = job.evidence().expect("failure evidence should be present on timeout");
+    let evidence = job.evidence().unwrap_or_else(|| {
+        panic!(
+            "failure evidence should be present on timeout (attempts={}, started_at={:?}, step_index={:?})",
+            job.attempts, job.started_at, job.step_index
+        )
+    });
     let screenshot_b64 = evidence.screenshot.as_ref().expect("screenshot must be captured on timeout");
     assert!(
         screenshot_b64.starts_with("iVBOR"),
@@ -956,6 +967,148 @@ async fn cdp_rpc(
     })
     .await
     .unwrap()
+}
+
+/// Sends `Runtime.evaluate` (awaiting its promise) and returns its reply with the `errorText` of
+/// every `Network.loadingFailed` seen meanwhile and for 2 s after, since the event can trail the
+/// rejected promise.
+async fn eval_collecting_load_failures(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+    sid: &str,
+    expression: &str,
+) -> (Value, Vec<String>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let payload = json!({
+        "id": id,
+        "sessionId": sid,
+        "method": "Runtime.evaluate",
+        "params": { "expression": expression, "awaitPromise": true, "returnByValue": true },
+    });
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .unwrap();
+    let mut failures = Vec::new();
+    let mut reply = None;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await else {
+            break;
+        };
+        let Message::Text(text) = msg.unwrap() else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        if v["method"] == "Network.loadingFailed" {
+            failures.push(v["params"]["errorText"].as_str().unwrap_or("").to_string());
+        }
+        if reply.is_none() && v.get("id").and_then(Value::as_u64) == Some(id) {
+            reply = Some(v);
+            deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        }
+    }
+    (reply.expect("evaluate reply"), failures)
+}
+
+/// A `/cdp` client cannot reach the cloud metadata address from its page: not through a
+/// redirect from an allowed URL, and not with the host percent-encoded so the URL text check
+/// misses it. The gateway's Fetch blocker fails both requests with ERR_BLOCKED_BY_CLIENT.
+#[tokio::test(flavor = "multi_thread")]
+async fn cdp_gateway_blocks_link_local_requests() {
+    let app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async {
+                axum::response::Html("<!doctype html><title>GuardTest</title>")
+            }),
+        )
+        .route(
+            "/redir",
+            axum::routing::get(|| async {
+                axum::response::Redirect::temporary("http://169.254.169.254/latest/meta-data/")
+            }),
+        );
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", app_listener.local_addr().unwrap().port());
+    let app_task = tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
+
+    let engine = BrowserEngine::builder()
+        .max_browsers(1)
+        .memory_ceiling_mb(16_384)
+        .acquire_timeout(Duration::from_secs(60))
+        .build()
+        .await
+        .unwrap();
+    let server = HttpServer::new(engine, ServerConfig::new(TOKEN.into()).unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn({
+        let router = server.router();
+        async move { axum::serve(listener, router).await }
+    });
+
+    let mut ws = connect_cdp_ws(&format!("ws://{addr}/cdp"), Some(TOKEN)).await;
+    let tid = cdp_rpc(&mut ws, 1, "Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["result"]["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid = cdp_rpc(
+        &mut ws,
+        2,
+        "Target.attachToTarget",
+        json!({ "targetId": tid, "flatten": true }),
+        None,
+    )
+    .await["result"]["sessionId"]
+    .as_str()
+    .unwrap()
+    .to_string();
+    cdp_rpc(&mut ws, 3, "Network.enable", json!({}), Some(&sid)).await;
+    cdp_rpc(&mut ws, 4, "Page.navigate", json!({ "url": format!("{base}/") }), Some(&sid)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for seq in 5.. {
+            let res = cdp_rpc(
+                &mut ws,
+                seq,
+                "Runtime.evaluate",
+                json!({ "expression": "document.title === 'GuardTest'", "returnByValue": true }),
+                Some(&sid),
+            )
+            .await;
+            if res["result"]["result"]["value"] == json!(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("page loaded");
+
+    for (id, url) in [
+        (900, format!("{base}/redir")),
+        (901, "http://%31%36%39.254.169.254/latest/meta-data/".to_string()),
+    ] {
+        let expression = format!(
+            "fetch({url:?}, {{ mode: 'no-cors' }}).then(() => 'reached', e => 'failed')"
+        );
+        let (res, failures) = eval_collecting_load_failures(&mut ws, id, &sid, &expression).await;
+        assert_eq!(res["result"]["result"]["value"], "failed", "{url}: {res}");
+        assert!(
+            // Chrome reports a request a DevTools client failed as `...BLOCKED_BY_CLIENT.Inspector`.
+            failures.iter().any(|e| e.starts_with("net::ERR_BLOCKED_BY_CLIENT")),
+            "{url} must fail with ERR_BLOCKED_BY_CLIENT, saw {failures:?}"
+        );
+    }
+
+    drop(ws);
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    srv_handle.abort();
+    app_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3838,4 +3991,98 @@ async fn browser_job_delivers_signed_completion_webhook() {
     server.shutdown(Duration::from_secs(5)).await.unwrap();
     fixture.abort();
     hook_task.abort();
+}
+
+/// Waits until `/v1/live` lists `job_id` with `paused` equal to `paused`.
+async fn wait_live_paused(server: &HttpServer, job_id: &str, paused: bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (_, live) = get_authed(server, "GET", "/v1/live").await;
+            let found = live["sessions"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|s| s["id"] == job_id).cloned());
+            if found.is_some_and(|s| s["paused"] == paused) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("job {job_id} never showed paused={paused} in /v1/live"));
+}
+
+/// REST `POST /v1/jobs/{id}/resume` releases a pause_for_human step, and
+/// `POST /v1/jobs/{id}/pause` holds a running job before its next step until resumed. Only their
+/// 404 and auth paths had tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_pause_and_resume_drive_a_real_job() {
+    let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    let server = server().await;
+
+    // resume releases pause_for_human.
+    let held = submit(
+        &server,
+        json!({
+            "timeout_ms": 60_000,
+            "steps": [
+                { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                { "action": "pause_for_human", "message": "approve", "timeout_ms": 30_000 },
+                { "action": "title" }
+            ]
+        }),
+    )
+    .await;
+    let held_id = held.id.to_string();
+    wait_live_paused(&server, &held_id, true).await;
+    let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{held_id}/resume")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], false, "{body}");
+    let done = finish(&server, held).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    let results = done.results.unwrap();
+    assert_eq!(results[1], json!({ "resumed": true }));
+    assert_eq!(results[2], "forms");
+
+    // pause holds a running job before its next step; resume lets it finish.
+    let running = submit(
+        &server,
+        json!({
+            "timeout_ms": 60_000,
+            "steps": [
+                { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                { "action": "evaluate", "expression": "new Promise(r => setTimeout(() => r('slow'), 1500))" },
+                { "action": "title" }
+            ]
+        }),
+    )
+    .await;
+    let running_id = running.id.to_string();
+    // Pause while the slow step runs, so the job must hold before the step after it.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (_, job) = get_authed(&server, "GET", &format!("/v1/jobs/{running_id}")).await;
+            if job["step_index"] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the slow step never started");
+    let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{running_id}/pause")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
+    // The slow step finishes; the job must then wait before the last step.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (_, job) = get_authed(&server, "GET", &format!("/v1/jobs/{running_id}")).await;
+    assert_eq!(job["status"], "running", "{job}");
+    assert_eq!(job["step_index"], 2, "{job}");
+    let (status, body) = get_authed(&server, "POST", &format!("/v1/jobs/{running_id}/resume")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = finish(&server, running).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(done.results.unwrap()[2], "forms");
+
+    server.shutdown(Duration::from_secs(5)).await.unwrap();
+    fixture.abort();
 }

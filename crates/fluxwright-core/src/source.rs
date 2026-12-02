@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use fluxwright_cdp::{CdpBrowser, LaunchOptions, Result as CdpResult};
+use fluxwright_cdp::{CdpBrowser, Error as CdpError, LaunchOptions, Result as CdpResult};
 
 /// How the engine obtains browsers. Local Chromium is the v0 implementation;
 /// a remote CDP endpoint can be a second impl later.
@@ -21,7 +21,17 @@ impl BrowserSource for LocalChromium {
         opts: &LaunchOptions,
     ) -> Pin<Box<dyn Future<Output = CdpResult<Arc<CdpBrowser>>> + Send + '_>> {
         let opts = opts.clone();
-        Box::pin(async move { CdpBrowser::launch(opts).await })
+        Box::pin(async move {
+            match CdpBrowser::launch(opts.clone()).await {
+                // A busy machine sometimes loses a Chrome while it starts (its DevTools connection
+                // closes before the first reply). One more start beats failing the job.
+                Err(CdpError::Launch(msg)) => {
+                    tracing::warn!(error = %msg, "chromium failed to start; retrying once");
+                    CdpBrowser::launch(opts).await
+                }
+                other => other,
+            }
+        })
     }
 }
 
