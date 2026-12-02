@@ -231,6 +231,8 @@ def test_sync_expect(base):
             sync_expect(page.locator("#edt")).not_to_be_editable()
             sync_expect(page.locator("#late")).not_to_be_attached()
             page_assert.not_to_have_url("/done")
+            # The poll callback runs on this thread, so it may call the sync API.
+            sync_expect.poll(lambda: page.title()).to_equal("Start Title")
 
             page.evaluate(SCHEDULE_MUTATIONS_JS)
 
@@ -391,3 +393,76 @@ def test_expect_unit_url_fatal_bounded_probes_and_async_soft():
         assert async_expect.soft_errors() == []
 
     asyncio.run(_run_unit())
+
+
+def test_expect_poll_without_a_browser():
+    calls = 0
+
+    def count() -> int:
+        nonlocal calls
+        calls += 1
+        return calls
+
+    sync_expect.poll(count, intervals=[10]).to_equal(3)
+    assert calls == 3, "passes on the third call"
+
+    flaky_calls = 0
+
+    def flaky() -> str:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls < 3:
+            raise RuntimeError("not up yet")
+        return "up"
+
+    sync_expect.poll(flaky, intervals=[10]).to_equal("up")
+    sync_expect.poll(lambda: "fluxwright").to_match(re.compile("^flux"))
+    sync_expect.poll(lambda: [1, 2]).not_to_contain(3)
+
+    with pytest.raises(AssertionError) as info:
+        sync_expect.poll(lambda: 1, timeout=150, intervals=[20], message="status check").to_equal(2)
+    msg = str(info.value)
+    assert msg.startswith("status check\nexpect.poll(fn).to_equal: Timed out 150ms"), msg
+    assert "Expected: 2\nActual: 1" in msg, msg
+    with pytest.raises(AssertionError, match="Expected: not 3"):
+        sync_expect.poll(lambda: 3, timeout=100, intervals=[20]).not_to_equal(3)
+    with pytest.raises(AssertionError, match="error: boom"):
+        sync_expect.poll(lambda: (_ for _ in ()).throw(RuntimeError("boom")), timeout=100, intervals=[20]).to_equal(1)
+    with pytest.raises(RuntimeError, match="page is closed"):
+        sync_expect.poll(lambda: (_ for _ in ()).throw(RuntimeError("page is closed"))).to_equal(1)
+    with pytest.raises(AssertionError, match="Timed out 100ms"):
+        sync_expect.configure(timeout=100).poll(lambda: 0, intervals=[20]).to_be_truthy()
+
+    with pytest.raises(TypeError):
+        sync_expect.poll(1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        sync_expect.poll(lambda: 1, intervals=[])
+    with pytest.raises(ValueError):
+        sync_expect.poll(lambda: 1, intervals=[-1])
+
+    async def _run_async() -> None:
+        ready = 0
+
+        async def status() -> str:
+            nonlocal ready
+            ready += 1
+            await asyncio.sleep(0)
+            return "ready" if ready >= 3 else "loading"
+
+        await async_expect.poll(status, intervals=[10]).not_to_equal("loading")
+        await async_expect.poll(lambda: 7).to_be_greater_than(5)
+        with pytest.raises(AssertionError, match=r"Expected: < 1\nActual: 5"):
+            await async_expect.poll(lambda: 5, timeout=100, intervals=[20]).to_be_less_than(1)
+
+        async_expect.clear_soft_errors()
+        await async_expect.soft.poll(lambda: 1, timeout=60, intervals=[20]).to_equal(2)
+        await async_expect.configure(soft=True).poll(lambda: 1, timeout=60, intervals=[20]).to_equal(2)
+        assert len(async_expect.soft_errors()) == 2
+        async_expect.clear_soft_errors()
+
+    asyncio.run(_run_async())
+
+    sync_expect.clear_soft_errors()
+    sync_expect.soft.poll(lambda: 0, timeout=60, intervals=[20]).to_be_truthy()
+    assert len(sync_expect.soft_errors()) == 1
+    sync_expect.clear_soft_errors()

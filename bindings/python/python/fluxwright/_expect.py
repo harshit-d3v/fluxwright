@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
+import itertools
 import math
 import re
 import time
@@ -11,7 +13,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 from urllib.parse import urljoin
 
 try:
@@ -43,7 +45,9 @@ DEFAULT_TIMEOUT_MS = 5000.0
 POLL_INTERVAL_S = 0.05
 MIN_PROBE_TIMEOUT_MS = 50.0
 MAX_PROBE_TIMEOUT_MS = 500.0
+DEFAULT_POLL_INTERVALS_MS: tuple[float, ...] = (100.0, 250.0, 500.0, 1000.0)
 
+_R = TypeVar("_R")
 _ProbeKind = Literal["value", "not-attached", "transient"]
 _ProbeResult = tuple[_ProbeKind, bool, str]
 
@@ -187,11 +191,13 @@ async def _poll_until(
     negated: bool,
     timeout_ms: float,
     probe: Callable[[float], Awaitable[_ProbeResult]],
+    intervals: Sequence[float] = (POLL_INTERVAL_S * 1000.0,),
 ) -> None:
     unlimited = timeout_ms == 0.0
     deadline = None if unlimited else time.monotonic() + (timeout_ms / 1000.0)
     last_known_desc: str | None = None
-    while True:
+    for attempt in itertools.count():
+        interval_s = intervals[min(attempt, len(intervals) - 1)] / 1000.0
         remaining_ms = None if deadline is None else max(0.0, (deadline - time.monotonic()) * 1000.0)
         try:
             kind, matched, actual_desc = await probe(_probe_timeout(remaining_ms))
@@ -220,9 +226,9 @@ async def _poll_until(
                     f"Expected: {exp_text}\n"
                     f"Actual: {actual_desc}"
                 )
-            await asyncio.sleep(min(POLL_INTERVAL_S, rem_s))
+            await asyncio.sleep(min(interval_s, rem_s))
         else:
-            await asyncio.sleep(POLL_INTERVAL_S)
+            await asyncio.sleep(interval_s)
 
 
 class LocatorAssertions:
@@ -1236,6 +1242,128 @@ async def _run_to_have_screenshot(
             await restore_animations()
 
 
+def _poll_options(
+    fn: Callable[[], Any], timeout: float | None, intervals: Sequence[float] | None, default_timeout: float
+) -> tuple[float, tuple[float, ...]]:
+    if not callable(fn):
+        raise TypeError(f"expect.poll: expected a function, got {type(fn).__name__}")
+    steps = DEFAULT_POLL_INTERVALS_MS if intervals is None else tuple(intervals)
+    if not steps or any(
+        isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s < 0 for s in steps
+    ):
+        raise ValueError("expect.poll: intervals must be a non-empty sequence of non-negative numbers")
+    return _validate_timeout(timeout, default_timeout), tuple(float(s) for s in steps)
+
+
+class _PollMatchers(Generic[_R]):
+    """Matchers of ``expect.poll(fn)``: each calls ``fn`` again until it passes or the timeout ends.
+
+    Errors raised by ``fn`` are retried like a locator probe's; fatal ones (a closed page or
+    browser) fail at once.
+    """
+
+    def __init__(
+        self,
+        fn: Callable[[], Any],
+        timeout: float,
+        intervals: Sequence[float],
+        *,
+        soft: bool = False,
+        message: str | None = None,
+    ) -> None:
+        self._fn = fn
+        self._timeout = timeout
+        self._intervals = intervals
+        self._soft = soft
+        self._message = message
+
+    async def _poll(self, matcher: str, expected_desc: str, negated: bool, test: Callable[[Any], bool]) -> None:
+        async def probe(_limit_ms: float) -> _ProbeResult:
+            value = self._fn()
+            if inspect.isawaitable(value):
+                value = await value
+            return "value", bool(test(value)), repr(value)
+
+        try:
+            await _poll_until(
+                target_label="expect.poll(fn)",
+                matcher=matcher,
+                expected_desc=expected_desc,
+                negated=negated,
+                timeout_ms=self._timeout,
+                probe=probe,
+                intervals=self._intervals,
+            )
+        except AssertionError as exc:
+            if self._soft:
+                _record_soft_error(exc, self._message)
+                return
+            if self._message:
+                raise AssertionError(f"{self._message}\n{exc}") from None
+            raise
+
+    def _check(self, matcher: str, expected_desc: str, negated: bool, test: Callable[[Any], bool]) -> _R:
+        raise NotImplementedError
+
+    def to_equal(self, expected: Any) -> _R:
+        return self._check("to_equal", repr(expected), False, lambda v: v == expected)
+
+    def not_to_equal(self, expected: Any) -> _R:
+        return self._check("not_to_equal", repr(expected), True, lambda v: v == expected)
+
+    def to_contain(self, expected: Any) -> _R:
+        return self._check("to_contain", repr(expected), False, lambda v: expected in v)
+
+    def not_to_contain(self, expected: Any) -> _R:
+        return self._check("not_to_contain", repr(expected), True, lambda v: expected in v)
+
+    def to_match(self, expected: str | re.Pattern[str]) -> _R:
+        _validate_pattern(expected, "expect.poll(fn).to_match")
+        return self._check(
+            "to_match", _format_expected(expected), False, lambda v: _match_pattern(str(v), expected, substring=True)
+        )
+
+    def not_to_match(self, expected: str | re.Pattern[str]) -> _R:
+        _validate_pattern(expected, "expect.poll(fn).not_to_match")
+        return self._check(
+            "not_to_match", _format_expected(expected), True, lambda v: _match_pattern(str(v), expected, substring=True)
+        )
+
+    def to_be_truthy(self) -> _R:
+        return self._check("to_be_truthy", "truthy", False, bool)
+
+    def not_to_be_truthy(self) -> _R:
+        return self._check("not_to_be_truthy", "truthy", True, bool)
+
+    def to_be_greater_than(self, expected: float) -> _R:
+        return self._check("to_be_greater_than", f"> {expected!r}", False, lambda v: v > expected)
+
+    def not_to_be_greater_than(self, expected: float) -> _R:
+        return self._check("not_to_be_greater_than", f"> {expected!r}", True, lambda v: v > expected)
+
+    def to_be_less_than(self, expected: float) -> _R:
+        return self._check("to_be_less_than", f"< {expected!r}", False, lambda v: v < expected)
+
+    def not_to_be_less_than(self, expected: float) -> _R:
+        return self._check("not_to_be_less_than", f"< {expected!r}", True, lambda v: v < expected)
+
+
+class PollAssertions(_PollMatchers[Awaitable[None]]):
+    """``expect.poll(fn)`` matchers for the async API: ``await expect.poll(fn).to_equal(200)``."""
+
+    def _check(self, matcher: str, expected_desc: str, negated: bool, test: Callable[[Any], bool]) -> Awaitable[None]:
+        return self._poll(matcher, expected_desc, negated, test)
+
+
+class SyncPollAssertions(_PollMatchers[None]):
+    """``expect.poll(fn)`` matchers for the sync API: ``expect.poll(fn).to_equal(200)``."""
+
+    def _check(self, matcher: str, expected_desc: str, negated: bool, test: Callable[[Any], bool]) -> None:
+        # On the calling thread, not fluxwright's loop thread: fn may call the sync API, which
+        # refuses to run there.
+        asyncio.run(self._poll(matcher, expected_desc, negated, test))
+
+
 class _AsyncExpect:
     def __init__(self, default_timeout: float = DEFAULT_TIMEOUT_MS, *, soft: bool = False) -> None:
         self._default_timeout = default_timeout
@@ -1263,6 +1391,21 @@ class _AsyncExpect:
     @property
     def soft(self) -> _AsyncExpect:
         return _AsyncExpect(self._default_timeout, soft=True)
+
+    def poll(
+        self,
+        fn: Callable[[], Any],
+        *,
+        timeout: float | None = None,
+        intervals: Sequence[float] | None = None,
+        message: str | None = None,
+    ) -> PollAssertions:
+        """Calls ``fn`` (plain or ``async``) until the chained matcher passes.
+
+        ``intervals`` are the waits between calls in ms; the last one repeats.
+        """
+        timeout_ms, steps = _poll_options(fn, timeout, intervals, self._default_timeout)
+        return PollAssertions(fn, timeout_ms, steps, soft=self._soft, message=message)
 
     def configure(self, *, timeout: float | None = None, soft: bool | None = None) -> _AsyncExpect:
         next_timeout = _validate_timeout(timeout, self._default_timeout)
@@ -1561,6 +1704,21 @@ class SyncExpect:
             self._default_timeout,
             soft=True,
         )
+
+    def poll(
+        self,
+        fn: Callable[[], Any],
+        *,
+        timeout: float | None = None,
+        intervals: Sequence[float] | None = None,
+        message: str | None = None,
+    ) -> SyncPollAssertions:
+        """Calls ``fn`` until the chained matcher passes.
+
+        ``intervals`` are the waits between calls in ms; the last one repeats.
+        """
+        timeout_ms, steps = _poll_options(fn, timeout, intervals, self._default_timeout)
+        return SyncPollAssertions(fn, timeout_ms, steps, soft=self._soft, message=message)
 
     def configure(self, *, timeout: float | None = None, soft: bool | None = None) -> SyncExpect:
         next_timeout = _validate_timeout(timeout, self._default_timeout)

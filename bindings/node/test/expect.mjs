@@ -82,6 +82,62 @@ for (const msg of [
   assert.ok(Date.now() - t2 < 1500, 'toHaveCount hung beyond bounded timeout')
 }
 
+// expect.poll retries a plain sync or async function; no browser needed.
+{
+  let calls = 0
+  await expect.poll(() => ++calls, { intervals: [10] }).toBe(3)
+  assert.equal(calls, 3, 'passes on the third call')
+
+  let ready = 0
+  await expect.poll(async () => (++ready < 3 ? 'loading' : 'ready'), { intervals: [10] }).not.toBe('loading')
+  await expect.poll(async () => ({ status: 200, items: [1, 2] })).toEqual({ status: 200, items: [1, 2] })
+  await expect.poll(() => 'fluxwright').toMatch(/^flux/)
+  await expect.poll(() => 7).toBeGreaterThan(5)
+
+  // Errors are retried like a locator probe's; the last one is reported.
+  let flaky = 0
+  await expect.poll(() => {
+    if (++flaky < 3) throw new Error('not up yet')
+    return 'up'
+  }, { intervals: [10] }).toBe('up')
+  await assert.rejects(
+    () => expect.poll(() => { throw new Error('boom') }, { timeout: 100, intervals: [20] }).toBe(1),
+    /Received: error: boom/,
+  )
+  await assert.rejects(() => expect.poll(() => { throw new Error('page is closed') }).toBe(1), /page is closed/)
+
+  await assert.rejects(
+    () => expect.poll(() => 1, { timeout: 150, intervals: [20], message: 'status check' }).toBe(2),
+    (err) => {
+      assert.match(err.message, /^status check\nexpect\.poll\(fn\)\.toBe: Timed out 150ms waiting for assertion\./)
+      assert.match(err.message, /Expected: 2\nReceived: 1/)
+      return true
+    },
+  )
+  await assert.rejects(() => expect.poll(() => 3, { timeout: 100, intervals: [20] }).not.toBe(3), /Expected: not 3/)
+  await assert.rejects(() => expect.configure({ timeout: 100 }).poll(() => 0, { intervals: [20] }).toBe(1), /Timed out 100ms/)
+
+  const softErrors = []
+  const prev = setSoftErrorCollector((err) => softErrors.push(err))
+  try {
+    await expect.soft.poll(() => 1, { timeout: 60, intervals: [20] }).toBe(2)
+  } finally {
+    setSoftErrorCollector(prev)
+  }
+  assert.equal(softErrors.length, 1)
+  assert.match(softErrors[0].message, /expect\.poll\(fn\)\.toBe: Timed out 60ms/)
+
+  assert.throws(() => expect.poll(1), TypeError)
+  assert.throws(() => expect.poll(() => 1, { intervals: [] }), TypeError)
+  assert.throws(() => expect.poll(() => 1, { intervals: [-1] }), TypeError)
+  assert.throws(() => expect.poll(() => 1, { bogus: true }), TypeError)
+  assert.throws(() => expect.soft.poll(() => 1, { message: 3 }), TypeError)
+
+  const { expect: runnerExpect } = require('../test_runner.js')
+  await runnerExpect.poll(async () => [1, 2]).toContain(2)
+  assert.equal(runnerExpect.soft.poll, expect.soft.poll)
+}
+
 const browser = await chromium.launch({ maxBrowsers: 1 })
 try {
   const page = await browser.newPage({ baseURL: base })

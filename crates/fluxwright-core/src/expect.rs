@@ -272,6 +272,23 @@ async fn poll_until<F, Fut>(
     negated: bool,
     timeout: Duration,
     poll_interval: Duration,
+    probe: F,
+) -> Result<()>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<Probe>>,
+{
+    poll_until_intervals(target, matcher, expected, negated, timeout, &[poll_interval], probe).await
+}
+
+/// [`poll_until`] that waits `intervals[n]` after the n-th probe; the last interval repeats.
+async fn poll_until_intervals<F, Fut>(
+    target: &str,
+    matcher: &str,
+    expected: &str,
+    negated: bool,
+    timeout: Duration,
+    intervals: &[Duration],
     mut probe: F,
 ) -> Result<()>
 where
@@ -279,6 +296,7 @@ where
     Fut: std::future::Future<Output = Result<Probe>>,
 {
     let start = Instant::now();
+    let mut attempt = 0usize;
     loop {
         let remaining = timeout.saturating_sub(start.elapsed());
         let actual = match probe(probe_timeout(remaining)).await? {
@@ -300,11 +318,69 @@ where
             ));
         }
 
-        let wait = poll_interval.min(timeout - elapsed);
+        let wait = intervals[attempt.min(intervals.len() - 1)].min(timeout - elapsed);
+        attempt += 1;
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }
+}
+
+const DEFAULT_POLL_INTERVALS: &[Duration] = &[
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+/// Calls `probe` until `matches` accepts its value or `timeout` passes, like Playwright's
+/// `expect.poll`.
+///
+/// Waits `intervals` between calls; the last one repeats, and an empty slice means Playwright's
+/// 100, 250, 500, 1000ms. Errors from `probe` are retried like a locator probe's, except fatal ones
+/// (a closed page or engine), which are returned at once. On timeout the error names `expected`
+/// and the last value (or error) received.
+pub async fn expect_poll<T, F, Fut, M>(
+    expected: &str,
+    timeout: Duration,
+    intervals: &[Duration],
+    mut probe: F,
+    matches: M,
+) -> Result<()>
+where
+    T: std::fmt::Debug,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+    M: Fn(&T) -> bool,
+{
+    let intervals = if intervals.is_empty() {
+        DEFAULT_POLL_INTERVALS
+    } else {
+        intervals
+    };
+    let matches = &matches;
+    poll_until_intervals(
+        "expect_poll(probe)",
+        "to_satisfy",
+        expected,
+        false,
+        timeout,
+        intervals,
+        |_| {
+            let value = probe();
+            async move {
+                Ok(match value.await {
+                    Ok(value) => Probe::Value {
+                        matched: matches(&value),
+                        actual: format!("{value:?}"),
+                    },
+                    Err(e) if is_fatal_error(&e) => return Err(e),
+                    Err(e) => Probe::Transient(e.to_string()),
+                })
+            }
+        },
+    )
+    .await
 }
 
 impl<'a> LocatorExpect<'a> {
@@ -1297,5 +1373,76 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(neg_err.to_string().contains("expected not visible"), "{neg_err}");
+    }
+
+    #[tokio::test]
+    async fn expect_poll_retries_until_the_value_matches() {
+        let mut calls = 0u32;
+        expect_poll(
+            "3",
+            Duration::from_secs(5),
+            &[Duration::from_millis(5)],
+            || {
+                calls += 1;
+                std::future::ready(Ok::<u32, Error>(calls))
+            },
+            |n: &u32| *n == 3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn expect_poll_times_out_with_the_last_value() {
+        let err = expect_poll(
+            "2",
+            Duration::from_millis(60),
+            &[Duration::from_millis(10)],
+            || std::future::ready(Ok::<u32, Error>(1)),
+            |n: &u32| *n == 2,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_timeout(), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expect_poll(probe).to_satisfy: expected 2, actual 1"),
+            "{msg}"
+        );
+        assert!(msg.contains("60ms"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn expect_poll_retries_errors_but_returns_fatal_ones() {
+        let mut calls = 0u32;
+        expect_poll(
+            "\"up\"",
+            Duration::from_secs(5),
+            &[Duration::from_millis(5)],
+            || {
+                calls += 1;
+                std::future::ready(if calls < 3 {
+                    Err(Error::Other("not up yet".into()))
+                } else {
+                    Ok("up")
+                })
+            },
+            |s: &&str| *s == "up",
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 3);
+
+        let err = expect_poll(
+            "1",
+            Duration::from_secs(5),
+            &[],
+            || std::future::ready(Err::<u32, Error>(Error::ShuttingDown)),
+            |_: &u32| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::ShuttingDown), "{err}");
     }
 }

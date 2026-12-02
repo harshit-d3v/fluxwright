@@ -2,24 +2,30 @@ import type {
   Browser,
   BrowserContext,
   ExpectOptions,
+  ExpectPoll,
   LaunchOptions,
   Locator,
   LocatorAssertions,
   NewPageOptions,
   Page,
   PageAssertions,
+  PollAssertions,
+  PollOptions,
 } from './addon'
 
 export type {
   Browser,
   BrowserContext,
   ExpectOptions,
+  ExpectPoll,
   LaunchOptions,
   Locator,
   LocatorAssertions,
   NewPageOptions,
   Page,
   PageAssertions,
+  PollAssertions,
+  PollOptions,
 }
 
 export type ScreenshotMode = 'off' | 'on' | 'only-on-failure'
@@ -123,9 +129,13 @@ export interface Expect {
   (page: Page): PageAssertions
   (locator: Locator): LocatorAssertions
   <T>(actual: T): ValueAssertions<T>
-  soft(page: Page): PageAssertions
-  soft(locator: Locator): LocatorAssertions
-  soft<T>(actual: T): ValueAssertions<T>
+  readonly soft: {
+    (page: Page): PageAssertions
+    (locator: Locator): LocatorAssertions
+    <T>(actual: T): ValueAssertions<T>
+    poll: ExpectPoll
+  }
+  poll: ExpectPoll
   configure(options: ExpectOptions): Expect
 }
 

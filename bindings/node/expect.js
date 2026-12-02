@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises')
 const { dirname } = require('node:path')
+const { isDeepStrictEqual } = require('node:util')
 const {
   decodePng,
   compareImages,
@@ -128,10 +129,10 @@ async function raceTimeout(promise, limitMs, label) {
   }
 }
 
-async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutMs, probe }) {
+async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutMs, probe, intervals = [POLL_INTERVAL_MS] }) {
   const unlimited = timeoutMs === 0
   const start = Date.now()
-  while (true) {
+  for (let attempt = 0; ; attempt++) {
     const elapsed = Date.now() - start
     const remaining = unlimited ? Infinity : Math.max(0, timeoutMs - elapsed)
     let outcome
@@ -164,9 +165,8 @@ async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutM
       )
     }
 
-    const waitMs = unlimited
-      ? POLL_INTERVAL_MS
-      : Math.min(POLL_INTERVAL_MS, Math.max(0, timeoutMs - totalElapsed))
+    const interval = intervals[Math.min(attempt, intervals.length - 1)]
+    const waitMs = unlimited ? interval : Math.min(interval, Math.max(0, timeoutMs - totalElapsed))
     if (waitMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, waitMs))
     }
@@ -915,6 +915,107 @@ async function runToHaveScreenshot({
   }
 }
 
+const DEFAULT_POLL_INTERVALS_MS = [100, 250, 500, 1000]
+
+function formatValue(v) {
+  try {
+    if (v instanceof RegExp) return String(v)
+    if (typeof v === 'undefined') return 'undefined'
+    if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`
+    return JSON.stringify(v)
+  } catch {
+    return String(v)
+  }
+}
+
+// expect.poll matchers, the value matchers of fluxwright/test's expect() less toHaveProperty and
+// toThrow: (...args) => [expected description, test of the received value].
+const POLL_MATCHERS = {
+  toBe: (e) => [formatValue(e), (v) => Object.is(v, e)],
+  toEqual: (e) => [formatValue(e), (v) => isDeepStrictEqual(v, e)],
+  toStrictEqual: (e) => [formatValue(e), (v) => isDeepStrictEqual(v, e)],
+  toContain: (e) => [
+    formatValue(e),
+    (v) =>
+      typeof v === 'string'
+        ? v.includes(String(e))
+        : v != null && typeof v[Symbol.iterator] === 'function' && [...v].includes(e),
+  ],
+  toMatch: (p) => [
+    formatValue(p),
+    (v) => (p instanceof RegExp ? compileRegExp(p).test(String(v)) : String(v).includes(String(p))),
+  ],
+  toBeTruthy: () => ['truthy', (v) => Boolean(v)],
+  toBeFalsy: () => ['falsy', (v) => !v],
+  toBeNull: () => ['null', (v) => v === null],
+  toBeUndefined: () => ['undefined', (v) => v === undefined],
+  toBeDefined: () => ['defined', (v) => v !== undefined],
+  toBeGreaterThan: (n) => [`> ${n}`, (v) => typeof v === 'number' && v > n],
+  toBeGreaterThanOrEqual: (n) => [`>= ${n}`, (v) => typeof v === 'number' && v >= n],
+  toBeLessThan: (n) => [`< ${n}`, (v) => typeof v === 'number' && v < n],
+  toBeLessThanOrEqual: (n) => [`<= ${n}`, (v) => typeof v === 'number' && v <= n],
+  toBeCloseTo: (n, digits = 2) => [
+    `${n} (precision ${digits})`,
+    (v) => typeof v === 'number' && Math.abs(v - n) < 10 ** -digits / 2,
+  ],
+  toHaveLength: (len) => [`length ${len}`, (v) => v != null && (v.length ?? v.size) === len],
+}
+
+// expect.poll(fn, options): calls fn (sync or async) until the chained matcher passes. Errors from
+// fn are retried like a locator probe's; fatal ones (closed page or browser) fail at once.
+function createPoll(defaultTimeout, onSoftError) {
+  return (fn, options) => {
+    if (typeof fn !== 'function') throw new TypeError('expect.poll: argument must be a function')
+    const opts = validateOptions('expect.poll', options, { intervals: true, message: true })
+    const intervals = opts.intervals ?? DEFAULT_POLL_INTERVALS_MS
+    if (
+      !Array.isArray(intervals) ||
+      !intervals.length ||
+      intervals.some((ms) => typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+    ) {
+      throw new TypeError('expect.poll: intervals must be a non-empty array of non-negative numbers')
+    }
+    if (opts.message != null && typeof opts.message !== 'string') {
+      throw new TypeError('expect.poll: message must be a string')
+    }
+    const targetLabel = opts.message ? `${opts.message}\nexpect.poll(fn)` : 'expect.poll(fn)'
+    const chain = (negated) => {
+      const assertions = {
+        get not() {
+          return chain(!negated)
+        },
+      }
+      for (const [matcher, build] of Object.entries(POLL_MATCHERS)) {
+        assertions[matcher] = async (...args) => {
+          const [expectedDesc, test] = build(...args)
+          try {
+            await pollUntil({
+              targetLabel,
+              matcher,
+              expectedDesc,
+              negated,
+              timeoutMs: opts.timeout ?? defaultTimeout,
+              intervals,
+              probe: async () => {
+                const value = await fn()
+                return { kind: 'value', matched: test(value), actual: formatValue(value) }
+              },
+            })
+          } catch (err) {
+            if (onSoftError && !(err instanceof TypeError)) {
+              onSoftError(err)
+              return
+            }
+            throw err
+          }
+        }
+      }
+      return assertions
+    }
+    return chain(false)
+  }
+}
+
 let activeSoftErrorCollector = null
 
 function setSoftErrorCollector(fn) {
@@ -949,6 +1050,9 @@ function createExpect(PageClass, LocatorClass, defaultTimeout = DEFAULT_TIMEOUT_
     }
     throw new TypeError('expect.soft: argument must be a Page or Locator')
   }
+
+  expect.poll = createPoll(defaultTimeout, null)
+  expect.soft.poll = createPoll(defaultTimeout, recordSoftError)
 
   expect.configure = (options) => {
     const opts = validateOptions('expect.configure', options)

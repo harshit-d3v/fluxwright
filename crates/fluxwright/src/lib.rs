@@ -5,7 +5,7 @@
 
 pub use fluxwright_core::netguard;
 pub use fluxwright_core::{
-    compare_images, decode_png, encode_mjpeg_avi, encode_png, expect_locator, expect_page,
+    compare_images, decode_png, encode_mjpeg_avi, encode_png, expect_locator, expect_page, expect_poll,
     parse_proxy_url, validate_profile_name, with_timeout, AdaptiveConfig, Animations,
     ApiRequestContext, BrowserInfo, BrowserSource, Clock, ContextLease, Downloads,
     Engine as BrowserEngine, EngineBuilder, EngineConfig, Error, Frame, FrameLocator, JobOptions,
