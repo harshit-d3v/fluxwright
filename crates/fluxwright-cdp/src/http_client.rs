@@ -240,8 +240,18 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
+/// Whether `target` starts with `scheme://`. Containing `://` is not enough: a relative URL
+/// such as `/login?next=https://app/` carries one in its query.
+fn has_scheme(target: &str) -> bool {
+    target.split_once("://").is_some_and(|(scheme, _)| {
+        let mut chars = scheme.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 pub(crate) fn resolve_url(base_url: Option<&str>, target: &str) -> Result<String> {
-    if target.contains("://") {
+    if has_scheme(target) {
         return Ok(ParsedUrl::parse(target)?.canonical());
     }
     let base_raw = base_url.ok_or_else(|| {
@@ -745,8 +755,13 @@ async fn read_http_response(
     });
     if is_chunked {
         loop {
-            if let Some(decoded) = try_decode_chunked_complete(&leftover) {
-                return Ok((status, status_text, headers, decoded?));
+            // Decode only when the buffer can end with the terminator (`0\r\n\r\n`, or trailers
+            // and a blank line): decoding from the start after every 8 KiB read made a large
+            // body quadratic.
+            if leftover.ends_with(b"\r\n\r\n") {
+                if let Some(decoded) = try_decode_chunked_complete(&leftover) {
+                    return Ok((status, status_text, headers, decoded?));
+                }
             }
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
@@ -1591,6 +1606,15 @@ mod tests {
             resolve_url(Some("https://example.com/v1"), "https://other.test:443/x").unwrap(),
             "https://other.test/x"
         );
+        // A `://` inside the query or path of a relative URL does not make it absolute.
+        assert_eq!(
+            resolve_url(Some("https://app.test/a"), "/login?next=https://app.test/").unwrap(),
+            "https://app.test/login?next=https://app.test/"
+        );
+        assert_eq!(
+            resolve_url(Some("https://app.test/a"), "//cdn.test/x?u=http://y").unwrap(),
+            "https://cdn.test/x?u=http://y"
+        );
         assert_eq!(
             append_query_params(
                 "http://example.com/search?q=1",
@@ -1633,6 +1657,37 @@ mod tests {
         assert_eq!(decode_chunked_body(raw).unwrap(), b"hello world");
         assert!(decode_chunked_body(b"5\r\nhel").is_err());
         assert!(validate_token_clean("header", "ok\r\nInjected: 1").is_err());
+    }
+
+    /// A chunked body written one small chunk at a time, so it arrives over many reads.
+    #[tokio::test]
+    async fn chunked_body_over_many_reads_is_read_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let chunk = vec![b'x'; 1000];
+            for _ in 0..500 {
+                sock.write_all(b"3e8\r\n").await.unwrap();
+                sock.write_all(&chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let target = ParsedUrl::parse(&format!("http://{addr}/big")).unwrap();
+        let (status, _, _, body) = send_single_hop(&target, "GET", Vec::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 500_000);
+        assert!(body.iter().all(|b| *b == b'x'));
+        srv.await.unwrap();
     }
 
     #[tokio::test]
