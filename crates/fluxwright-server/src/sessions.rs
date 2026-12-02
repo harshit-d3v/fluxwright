@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::cdp_gateway::{
-    compute_enforce_server_proxy, create_initial_page, detach_client_sessions,
+    blocker_guards, compute_enforce_server_proxy, create_initial_page, detach_client_sessions,
     ensure_preset_blocker, ensure_session_observer, guard_new_targets, host_base, percent_decode_str,
     run_gateway_loop, spawn_answer_paused_request, teardown_gateway_state, GatewayPolicy,
     GatewayState,
@@ -2154,7 +2154,7 @@ fn spawn_session_reaper(
                             "Target.targetCreated" => {
                                 let info = &ev.params["targetInfo"];
                                 let ty = info["type"].as_str().unwrap_or("");
-                                if ty == "page" || (ty == "iframe" && has_blocker) {
+                                if ty == "page" || (has_blocker && blocker_guards(ty)) {
                                     if let (Some(tid), Some(ctx_id)) = (
                                         info["targetId"].as_str(),
                                         info["browserContextId"].as_str(),
