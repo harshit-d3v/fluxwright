@@ -231,6 +231,8 @@ def test_sync_expect(base):
             sync_expect(page.locator("#edt")).not_to_be_editable()
             sync_expect(page.locator("#late")).not_to_be_attached()
             page_assert.not_to_have_url("/done")
+            # The poll callback runs on this thread, so it may call the sync API.
+            sync_expect.poll(lambda: page.title()).to_equal("Start Title")
 
             page.evaluate(SCHEDULE_MUTATIONS_JS)
 
