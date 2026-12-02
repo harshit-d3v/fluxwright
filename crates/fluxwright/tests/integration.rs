@@ -2490,7 +2490,7 @@ async fn multi_tab_popups_and_frames() {
             get(|| async {
                 Html(
                     r#"<!doctype html><title>CrossTitle</title>
-                    <button id="cb" onclick="this.textContent='clicked-cross'">CrossBtn</button>"#,
+                    <button id="cb" onclick="this.dataset.n = (+this.dataset.n || 0) + 1; this.textContent='clicked-cross'">CrossBtn</button>"#,
                 )
             }),
         );
@@ -2616,6 +2616,8 @@ async fn multi_tab_popups_and_frames() {
 
     cross.locator("#cb").click().await.unwrap();
     assert_eq!(cross.locator("#cb").inner_text().await.unwrap(), "clicked-cross");
+    // The cross-site click is re-sent only when no press reached the frame: never twice.
+    assert_eq!(cross.locator("#cb").get_attribute("data-n").await.unwrap().as_deref(), Some("1"));
     assert_eq!(cross.title().await.unwrap(), "CrossTitle");
 
     same.goto(&format!("{base}/same-next")).await.unwrap();
