@@ -165,73 +165,15 @@ impl ContextGuard {
         }
     }
 
-    async fn dispose(&self, completed: bool) {
+    /// Starts the context's cleanup, once: the quick parts here, and the slow ones (recorders,
+    /// the browser context, the pool slot) in a task on the engine's runtime. A `close()` that
+    /// is cancelled halfway therefore still gives the slot back. `None` if cleanup already began.
+    fn start_dispose(&self, completed: bool) -> Option<tokio::task::JoinHandle<()>> {
         if self.disposed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.tracing.shutdown();
-        self.release_proxy(completed);
-        let _ = self.warm_page.lock().unwrap().take();
-        for handle in self.har_route_tasks.lock().unwrap().drain(..) {
-            handle.abort();
-        }
-        for handle in self.route_tasks.lock().unwrap().drain(..) {
-            handle.abort();
-        }
-        let recorders = std::mem::take(&mut *self.har_recorders.lock().unwrap());
-        for rec in recorders {
-            let _ = rec.finish().await;
-        }
-        let video_recorders = std::mem::take(&mut *self.video_recorders.lock().unwrap());
-        for rec in video_recorders {
-            let _ = rec.finish().await;
-        }
-        let _ = self.browser.dispose_context(&self.context).await;
-        if matches!(self.download_dir.try_exists(), Ok(true)) {
-            let dir = self.download_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
-        }
-        self.engine.release_slot(&self.browser, completed).await;
-    }
-
-    fn dispose_in_background(self: &Arc<Self>, completed: bool) {
-        if self.disposed.swap(true, Ordering::SeqCst) {
-            return;
+            return None;
         }
         self.tracing.shutdown();
         remove_dir_if_exists(&self.download_dir);
-        self.release_proxy(completed);
-        let _ = self.warm_page.lock().unwrap().take();
-        for handle in self.har_route_tasks.lock().unwrap().drain(..) {
-            handle.abort();
-        }
-        for handle in self.route_tasks.lock().unwrap().drain(..) {
-            handle.abort();
-        }
-        let recorders = std::mem::take(&mut *self.har_recorders.lock().unwrap());
-        let video_recorders = std::mem::take(&mut *self.video_recorders.lock().unwrap());
-        let guard = Arc::clone(self);
-        self.runtime.spawn(async move {
-            for rec in recorders {
-                let _ = rec.finish().await;
-            }
-            for rec in video_recorders {
-                let _ = rec.finish().await;
-            }
-            let _ = guard.browser.dispose_context(&guard.context).await;
-            guard.engine.release_slot(&guard.browser, completed).await;
-        });
-    }
-}
-
-impl Drop for ContextGuard {
-    fn drop(&mut self) {
-        if self.disposed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.tracing.shutdown();
-        remove_dir_if_exists(&self.download_dir);
-        let completed = !self.failed.load(Ordering::SeqCst);
         self.release_proxy(completed);
         let _ = self.warm_page.lock().unwrap().take();
         for handle in self.har_route_tasks.lock().unwrap().drain(..) {
@@ -245,7 +187,7 @@ impl Drop for ContextGuard {
         let browser = self.browser.clone();
         let ctx = self.context.clone();
         let engine = self.engine.clone();
-        self.runtime.spawn(async move {
+        Some(self.runtime.spawn(async move {
             for rec in recorders {
                 let _ = rec.finish().await;
             }
@@ -254,7 +196,24 @@ impl Drop for ContextGuard {
             }
             let _ = browser.dispose_context(&ctx).await;
             engine.release_slot(&browser, completed).await;
-        });
+        }))
+    }
+
+    async fn dispose(&self, completed: bool) {
+        if let Some(cleanup) = self.start_dispose(completed) {
+            let _ = cleanup.await;
+        }
+    }
+
+    fn dispose_in_background(&self, completed: bool) {
+        let _ = self.start_dispose(completed);
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        let completed = !self.failed.load(Ordering::SeqCst);
+        let _ = self.start_dispose(completed);
     }
 }
 
@@ -5806,6 +5765,82 @@ mod tests {
                 .expect("waiter timed out under QueueFullMode::Wait")
                 .unwrap();
         }
+        eng.shutdown(Duration::from_secs(2)).await.unwrap();
+        srv.abort();
+    }
+
+    /// A `close()` cancelled while the browser is still disposing the context (a Python
+    /// `asyncio.wait_for` timeout aborts it this way) must still give the pool slot back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_close_still_frees_the_slot() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct MockWsSource(std::net::SocketAddr);
+        impl BrowserSource for MockWsSource {
+            fn launch(
+                &self,
+                _opts: &LaunchOptions,
+            ) -> Pin<Box<dyn Future<Output = CdpResult<Arc<CdpBrowser>>> + Send + '_>> {
+                let addr = self.0;
+                Box::pin(async move { CdpBrowser::connect(&format!("ws://{addr}")).await })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let seq = AtomicUsize::new(1);
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        break;
+                    };
+                    let result = match msg["method"].as_str() {
+                        Some("Target.createBrowserContext") => {
+                            let n = seq.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({ "browserContextId": format!("ctx-{n}") })
+                        }
+                        Some("Target.disposeBrowserContext") => {
+                            // Slow enough that the caller's 10 ms timeout cancels close() here.
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            serde_json::json!({})
+                        }
+                        _ => serde_json::json!({}),
+                    };
+                    let reply =
+                        serde_json::json!({ "id": msg["id"], "result": result }).to_string();
+                    if ws.send(Message::Text(reply.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let eng = Engine::builder()
+            .min_browsers(0)
+            .max_browsers(1)
+            .max_contexts_per_browser(1)
+            .memory_ceiling_mb(0)
+            .acquire_timeout(Duration::from_secs(3))
+            .source(Arc::new(MockWsSource(addr)))
+            .build()
+            .await
+            .unwrap();
+
+        let first = eng.acquire_context().await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), first.close()).await;
+        assert!(cancelled.is_err(), "close() finished before the timeout; the test proves nothing");
+        drop(first);
+
+        let second = tokio::time::timeout(Duration::from_secs(5), eng.acquire_context())
+            .await
+            .expect("acquire hung: the cancelled close() never freed its slot")
+            .expect("the cancelled close() never freed its slot");
+        drop(second);
         eng.shutdown(Duration::from_secs(2)).await.unwrap();
         srv.abort();
     }
