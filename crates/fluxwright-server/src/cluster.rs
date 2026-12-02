@@ -767,18 +767,24 @@ pub(crate) async fn result(
     Ok(Json(job))
 }
 
-pub(crate) async fn list_workers(State(inner): State<Arc<Inner>>) -> Json<Value> {
+pub(crate) async fn list_workers(
+    State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
+    tenant.require_admin()?;
     let lease_ms = inner.lease_ms();
-    inner.with_registry(|registry, now| {
+    Ok(inner.with_registry(|registry, now| {
         let (workers, summary) = workers_snapshot(registry, now, lease_ms);
         Json(json!({ "workers": workers, "summary": summary }))
-    })
+    }))
 }
 
 pub(crate) async fn drain_worker(
     State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
     Path(worker): Path<String>,
 ) -> Result<Json<WorkerInfo>, ApiError> {
+    tenant.require_admin()?;
     validate_worker(&worker)?;
     let lease_ms = inner.lease_ms();
     inner.with_registry(|registry, now| {
@@ -805,8 +811,10 @@ pub(crate) async fn drain_worker(
 
 pub(crate) async fn remove_worker(
     State(inner): State<Arc<Inner>>,
+    tenant: TenantIdentity,
     Path(worker): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    tenant.require_admin()?;
     validate_worker(&worker)?;
     inner.with_registry(|registry, _| {
         if !registry.workers.contains_key(&worker) {

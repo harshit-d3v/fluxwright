@@ -2086,7 +2086,11 @@ async fn delete_profile(
     Ok(Json(json!({ "deleted": true, "name": name })))
 }
 
-async fn list_proxies(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, ApiError> {
+async fn list_proxies(
+    State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
+    tenant.require_admin()?;
     let Some(pool) = inner.engine.as_ref().and_then(|e| e.proxy_pool()) else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
