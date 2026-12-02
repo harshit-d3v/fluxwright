@@ -2304,11 +2304,19 @@ impl CdpBrowser {
         };
         let sessions = self.context_session_details(&ctx.0).await;
         if !sessions.is_empty() {
-            let ps = self.page_setups.lock().await;
-            for (sid, page_id, _) in sessions {
-                if let Some(params) = fetch_params_combined(Some(&ctx_setup), ps.get(&page_id)) {
-                    let _ = self.call("Fetch.enable", params, Some(&sid), timeout).await;
-                }
+            // Read the page setups, then let the lock go: the event loop takes it too, so it
+            // must not be held across the Fetch.enable calls below.
+            let calls: Vec<_> = {
+                let ps = self.page_setups.lock().await;
+                sessions
+                    .into_iter()
+                    .filter_map(|(sid, page_id, _)| {
+                        fetch_params_combined(Some(&ctx_setup), ps.get(&page_id)).map(|p| (sid, p))
+                    })
+                    .collect()
+            };
+            for (sid, params) in calls {
+                let _ = self.call("Fetch.enable", params, Some(&sid), timeout).await;
             }
         }
         Ok(())
