@@ -134,8 +134,9 @@ const FLUXWRIGHT_TEMP_DIR_PREFIXES: &[&str] = &[
 ];
 
 const MAX_SOAK_FD_DELTA: u64 = 64;
-// After a kill the retry often needs a new browser, and a start is slow enough for the next
-// kill (2 s later) to hit it: with the default of 1 retry, 1 or 2 jobs in 40,000 failed twice.
+// After a kill the retry waits for a new browser, so it can still be running when the next
+// kill comes 2 s later: with the default of 1 retry, 1 or 2 jobs in 40,000 failed twice. A
+// start that is itself killed twice ends as a launch error, which no job retry covers.
 const SOAK_CHAOS_JOB_RETRIES: u32 = 3;
 // On shorter runs a quarter holds too few samples to see the sawtooth's ceiling: replaying real
 // soaks, windows under about 90 samples failed a 50 MB/h gate by chance.
