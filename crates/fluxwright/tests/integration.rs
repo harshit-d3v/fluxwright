@@ -893,6 +893,7 @@ async fn kill_browser_mid_job_retries() {
         })
         .await;
     assert!(result.is_ok(), "{result:?}");
+    assert_eq!(eng.metrics().await.job_retry_count, 1);
     eng.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 

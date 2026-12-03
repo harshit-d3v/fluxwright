@@ -6,8 +6,8 @@
 pub use fluxwright_core::netguard;
 pub use fluxwright_core::{
     compare_images, decode_png, encode_mjpeg_avi, encode_png, expect_locator, expect_page,
-    parse_proxy_url, validate_profile_name, with_timeout, AdaptiveConfig, Animations,
-    ApiRequestContext, BrowserInfo, BrowserSource, Clock, ContextLease, Downloads,
+    launch_retry_count, parse_proxy_url, validate_profile_name, with_timeout, AdaptiveConfig,
+    Animations, ApiRequestContext, BrowserInfo, BrowserSource, Clock, ContextLease, Downloads,
     Engine as BrowserEngine, EngineBuilder, EngineConfig, Error, Frame, FrameLocator, JobOptions,
     LocalChromium, Locator, LocatorExpect, MetricsSnapshot, PageExpect, PageLease, Priority,
     ProfileInfo, ProfileStore, ProxyLease, ProxyPool, ProxyRotation, ProxyStatus, QueueFullMode,

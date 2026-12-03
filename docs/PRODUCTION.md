@@ -34,10 +34,10 @@ Fluxwright runs an automated weekly 2-hour soak workflow ([`.github/workflows/so
 - **Enforced health gates (`--assert-soak`)**: Exits non-zero if any gate fails after `engine.shutdown()`:
   - `leaked_processes == 0`: Zero Chromium processes left alive 2 seconds after shutdown.
   - `leaked_temp_dirs == 0`: Zero leftover `fluxwright-profile-*`, `fluxwright-dl-*`, `fluxwright-sess-dl-*`, or `fluxwright-cdp-dl-*` directories in the OS temp dir.
-  - `failure_rate == 0.0`: Zero failed jobs across the soak.
+  - `failure_rate == 0.0`: Zero failed jobs across the soak. With `--chaos`, each job may be retried 3 times (the default is 1): a retry that had to wait for a new browser can still be running when the next kill comes 2 seconds later. A Chrome start that is itself killed twice in a row ends as a launch error, which job retries do not cover, so it still fails this gate.
   - `rss_slope_mb_per_hour <= 50.0` (configurable via `--max-rss-slope-mb-per-hour`): Post-warmup RSS ceiling growth between the first and last quarter maxima stays bounded, judged only on runs with at least 90 post-warmup samples (91 minutes).
   - Bounded Linux FD delta (`/proc/self/fd` end minus start `<= 64`).
-- **Artifacts**: Always uploads `benchmarks/soak-results/latest.json` (including per-minute `memory_samples_mb`) for trend inspection and post-mortem debugging.
+- **Artifacts**: Always uploads `benchmarks/soak-results/latest.json` (including per-minute `memory_samples_mb`, plus `job_retries` and `launch_retries` so retry volume stays visible when no job fails) for trend inspection and post-mortem debugging.
 
 Run a shorter local soak verification before rolling out Chromium upgrades:
 

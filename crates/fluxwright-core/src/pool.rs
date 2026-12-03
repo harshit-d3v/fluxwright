@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,8 @@ struct Inner {
     hosts: HostLimits,
     /// Page leases alive now (a context can hold several), for `MetricsSnapshot::pages`.
     open_pages: AtomicUsize,
+    /// Job attempts run again after a browser died, for `MetricsSnapshot::job_retry_count`.
+    job_retries: AtomicU64,
 }
 
 struct State {
@@ -459,6 +461,7 @@ impl Engine {
             rss_refreshing: AtomicBool::new(false),
             grants: Arc::new(tokio::sync::Semaphore::new(hard_max.clamp(24, 128))),
             open_pages: AtomicUsize::new(0),
+            job_retries: AtomicU64::new(0),
         });
         // Weak: an engine dropped without shutdown() must free its browsers (see Inner's Drop),
         // and this loop holding it would keep it alive forever.
@@ -835,6 +838,7 @@ impl Engine {
                 // Only what is_retryable allows (a browser that died). A job that timed out is
                 // not run again: it may already have clicked or submitted something.
                 Err(e) if e.is_retryable() && attempt < retries => {
+                    self.inner.job_retries.fetch_add(1, Ordering::Relaxed);
                     warn!(error = %e, attempt, "retryable job failure");
                     attempt += 1;
                 }
@@ -890,6 +894,7 @@ impl Engine {
             browser_reuse_rate: reuse,
             crash_count: crash,
             recycle_count: recycle,
+            job_retry_count: self.inner.job_retries.load(Ordering::Relaxed),
             engine_rss_bytes: engine_rss,
             browser_tree_rss_bytes: tree,
             memory_per_job_bytes_estimate: if leases == 0 { 0 } else { tree / leases as u64 },
