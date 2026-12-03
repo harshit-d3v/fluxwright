@@ -35,7 +35,7 @@ Fluxwright runs an automated weekly 2-hour soak workflow ([`.github/workflows/so
   - `leaked_processes == 0`: Zero Chromium processes left alive 2 seconds after shutdown.
   - `leaked_temp_dirs == 0`: Zero leftover `fluxwright-profile-*`, `fluxwright-dl-*`, `fluxwright-sess-dl-*`, or `fluxwright-cdp-dl-*` directories in the OS temp dir.
   - `failure_rate == 0.0`: Zero failed jobs across the soak.
-  - `rss_slope_mb_per_hour <= 50.0` (configurable via `--max-rss-slope-mb-per-hour`): Post-warmup linear regression RSS slope stays flat.
+  - `rss_slope_mb_per_hour <= 50.0` (configurable via `--max-rss-slope-mb-per-hour`): Post-warmup RSS ceiling growth between the first and last quarter maxima stays bounded, judged only on runs with at least 90 post-warmup samples (91 minutes).
   - Bounded Linux FD delta (`/proc/self/fd` end minus start `<= 64`).
 - **Artifacts**: Always uploads `benchmarks/soak-results/latest.json` (including per-minute `memory_samples_mb`) for trend inspection and post-mortem debugging.
 
@@ -46,6 +46,8 @@ cargo run --release -p fluxwright-benchmarks -- \
   --tools fluxwright --scenario soak --soak-minutes 15 --chaos \
   --assert-soak --max-rss-slope-mb-per-hour 50 --out benchmarks/soak-results
 ```
+
+A 15-minute run checks every gate except memory growth.
 
 ## Multi-tenant API keys & quotas (`--tenants-file`)
 

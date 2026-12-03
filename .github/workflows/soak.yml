@@ -15,7 +15,7 @@ on:
         type: boolean
         default: true
       max_rss_slope_mb_per_hour:
-        description: "Maximum allowed post-warmup RSS growth slope (MB/hour)"
+        description: "Maximum allowed post-warmup RSS ceiling growth between first and last quarters (MB/hour; judged at >=90 post-warmup samples)"
         type: string
         default: "50"
 
