@@ -96,6 +96,12 @@ struct Record {
     /// absent on runs under 90 post-warmup samples.
     #[serde(default)]
     rss_slope_mb_per_hour: Option<f64>,
+    /// Soak only: job attempts run again after a browser died mid-job.
+    #[serde(default)]
+    job_retries: u64,
+    /// Soak only: Chrome starts that failed and were tried again.
+    #[serde(default)]
+    launch_retries: u64,
     /// Soak only: why jobs failed, as "<count>x <error>", most frequent first (at most 10).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     failure_reasons: Vec<String>,
@@ -128,6 +134,9 @@ const FLUXWRIGHT_TEMP_DIR_PREFIXES: &[&str] = &[
 ];
 
 const MAX_SOAK_FD_DELTA: u64 = 64;
+// After a kill the retry often needs a new browser, and a start is slow enough for the next
+// kill (2 s later) to hit it: with the default of 1 retry, 1 or 2 jobs in 40,000 failed twice.
+const SOAK_CHAOS_JOB_RETRIES: u32 = 3;
 // On shorter runs a quarter holds too few samples to see the sawtooth's ceiling: replaying real
 // soaks, windows under about 90 samples failed a 50 MB/h gate by chance.
 const MIN_SOAK_GROWTH_SAMPLES: usize = 90;
@@ -560,8 +569,8 @@ fn print_table(records: &[Record]) {
                 _ => "n/a".to_string(),
             };
             println!(
-                "soak diagnostics ({}): rss_slope={slope}, leaked_temp_dirs={}, open_fds={fds}",
-                r.scenario, r.leaked_temp_dirs
+                "soak diagnostics ({}): rss_slope={slope}, leaked_temp_dirs={}, open_fds={fds}, job_retries={}, launch_retries={}",
+                r.scenario, r.leaked_temp_dirs, r.job_retries, r.launch_retries
             );
             for reason in &r.failure_reasons {
                 println!("soak failure ({}): {reason}", r.scenario);
@@ -706,6 +715,8 @@ async fn run_fluxwright(
         open_fds_start: None,
         open_fds_end: None,
         rss_slope_mb_per_hour: None,
+        job_retries: 0,
+        launch_retries: 0,
         failure_reasons: Vec::new(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -722,6 +733,7 @@ async fn run_soak(
     chaos: bool,
     chrome: Option<&PathBuf>,
 ) -> Result<Record> {
+    let launch_retries_before = fluxwright::launch_retry_count();
     let temp_dir = std::env::temp_dir();
     let temp_dirs_before = count_fluxwright_temp_dirs(&temp_dir);
     let open_fds_start = count_open_fds();
@@ -740,13 +752,18 @@ async fn run_soak(
     // A failure rate alone could not say what failed (1 or 2 jobs in about 30,000 under chaos).
     let mut reasons: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut latencies = Vec::new();
+    let job_opts = if chaos {
+        JobOptions::default().retries(SOAK_CHAOS_JOB_RETRIES)
+    } else {
+        JobOptions::default()
+    };
     let start = Instant::now();
     while Instant::now() < deadline {
         let url = url.to_string();
         jobs += 1;
         let t0 = Instant::now();
         let outcome = engine
-            .run(JobOptions::default(), move |page| {
+            .run(job_opts.clone(), move |page| {
                 let url = url.clone();
                 async move {
                     page.goto(&url).await?;
@@ -772,7 +789,9 @@ async fn run_soak(
     let p50 = percentile(&latencies, 50);
     let p95 = percentile(&latencies, 95);
     let p99 = percentile(&latencies, 99);
+    let job_retries = engine.metrics().await.job_retry_count;
     engine.shutdown(Duration::from_secs(10)).await.ok();
+    let launch_retries = fluxwright::launch_retry_count().saturating_sub(launch_retries_before);
     let watched = tokio::task::spawn_blocking(move || watch.finish()).await?;
     let leaked_temp_dirs = count_fluxwright_temp_dirs(&temp_dir).saturating_sub(temp_dirs_before);
     let open_fds_end = count_open_fds();
@@ -797,6 +816,8 @@ async fn run_soak(
         open_fds_start,
         open_fds_end,
         rss_slope_mb_per_hour: None,
+        job_retries,
+        launch_retries,
         failure_reasons,
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -967,6 +988,8 @@ mod tests {
             open_fds_start: Some(24),
             open_fds_end: Some(28),
             rss_slope_mb_per_hour: Some(10.0),
+            job_retries: 0,
+            launch_retries: 0,
             failure_reasons: Vec::new(),
             os: "linux".into(),
             arch: "x86_64".into(),
@@ -1037,6 +1060,8 @@ mod tests {
         assert_eq!(parsed.open_fds_start, None);
         assert_eq!(parsed.open_fds_end, None);
         assert_eq!(parsed.rss_slope_mb_per_hour, None);
+        assert_eq!(parsed.job_retries, 0);
+        assert_eq!(parsed.launch_retries, 0);
     }
 
     #[test]

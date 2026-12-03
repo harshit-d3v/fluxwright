@@ -38,7 +38,7 @@ pub use pool::{
 };
 pub use profiles::{validate_profile_name, ProfileInfo, ProfileStore};
 pub use proxies::{parse_proxy_url, ProxyLease, ProxyPool, ProxyRotation, ProxyStatus};
-pub use source::{BrowserSource, LocalChromium, RemoteCdp};
+pub use source::{launch_retry_count, BrowserSource, LocalChromium, RemoteCdp};
 pub use tracing_rec::{Tracing, TracingChunkOptions, TracingStartOptions};
 pub use video::{encode_mjpeg_avi, RecordVideoOptions, Video, VideoRecorder};
 pub use visual::{
