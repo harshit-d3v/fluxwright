@@ -6,7 +6,7 @@
   "dependencies": {
     "crawlee": "^3.18.2",
     "playwright": "^1.65.1",
-    "puppeteer": "^25.19.0",
+    "puppeteer": "^26.0.0",
     "puppeteer-cluster": "^0.25.0",
     "selenium-webdriver": "^4.54.0"
   }
