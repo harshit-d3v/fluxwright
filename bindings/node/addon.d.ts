@@ -581,7 +581,7 @@ declare module './index' {
     readonly request: APIRequestContext
     /** Exceptions nothing caught so far, as `Error` objects. */
     pageErrors(): Promise<Error[]>
-    /** Also writes the image to `path`; without `type`, its extension picks PNG or JPEG. */
+    /** Also writes the image to `path`; without `type`, its extension picks PNG, JPEG or WebP. */
     screenshot(options?: Omit<ScreenshotOptions, 'mask'> & { path?: string; mask?: Array<string | Locator> }): Promise<Buffer>
     /** Changes CSS `media` and/or `prefers-color-scheme`; `null` resets either. */
     emulateMedia(options?: {
@@ -814,7 +814,7 @@ declare module './index' {
       arg?: Arg,
       options?: { timeout?: number },
     ): Promise<Awaited<R>>
-    /** Also writes the image to `path`; without `type`, its extension picks PNG or JPEG. */
+    /** Also writes the image to `path`; without `type`, its extension picks PNG, JPEG or WebP. */
     screenshot(options?: Omit<ScreenshotOptions, 'fullPage' | 'clip' | 'mask'> & { path?: string; mask?: Array<string | Locator> }): Promise<Buffer>
   }
 }

@@ -75,7 +75,7 @@ node tests/parity/playwright-parity.mjs
 | `page.route` / `context.route` / `unroute` / `routeFromHAR` | Supported | Supported | Supported | Supports `route.fulfill` (`status`, `headers`, `contentType`, `body`, `json`, `path`, `response`), `route.continue`, `route.abort`, `route.fallback`, `route.fetch`, `{ times }`. |
 | `page.clock` (`install`, `setFixedTime`, `setSystemTime`, `pauseAt`, `fastForward`, `runFor`, `resume`) | Supported | Supported | Supported | Deterministic mock `Date` and timers (`setTimeout`, `setInterval`). |
 | `page.evaluate` / `locator.evaluate` | Supported | Supported | Supported | JSON-serializable arguments and return values; promises awaited automatically. |
-| `page.screenshot` / `locator.screenshot` | Partial | Partial | Supported | PNG & JPEG everywhere (`fullPage`, `clip`, `omitBackground`, `mask`, `maskColor`, `animations`, `caret`, `annotate`). WebP supported in Rust/`fluxwright serve`; `scale` and `style` throw `TypeError` in Node. |
+| `page.screenshot` / `locator.screenshot` | Partial | Partial | Supported | PNG, JPEG & WebP everywhere (`fullPage`, `clip`, `omitBackground`, `mask`, `maskColor`, `animations`, `caret`, `annotate`); `scale` and `style` throw `TypeError` in Node. |
 | `page.pdf(options)` | Supported | Supported | Supported | Headless only (matching Playwright); throws on headed browsers. |
 | `page.ariaSnapshot` / `page.markdown` | Fluxwright extension | Fluxwright extension | Fluxwright extension | `@eN@rK` interactive element refs, diff snapshots (`{ diff: true }`), Set-of-Marks screenshots, clean Markdown. |
 
@@ -90,5 +90,5 @@ node tests/parity/playwright-parity.mjs
 | Visual regression `toHaveScreenshot` | Supported | Supported | Supported | Dual-background alpha pixel diffing, animation freezing, masks, `FLUXWRIGHT_UPDATE_SNAPSHOTS=1`. |
 | Context tracing `.zip` (`context.tracing.start/startChunk/stopChunk/stop`) | Supported | Supported | Supported | Opens directly in Playwright Trace Viewer (`npx playwright show-trace trace.zip`). |
 | Video recording (`recordVideo` + `page.video()`) | Supported | Supported | Supported | WebM (when `ffmpeg` is on `PATH`) or built-in MJPEG-in-AVI fallback. |
-| Test runner (`fluxwright-test` / `pytest`) | Supported | Supported (`pytest11`) | `cargo test` | Parallel `--workers`, `--shard`, `--retries`, `--grep`, HTML/JSON/list reporters, `createFluxwrightFixtures`. |
+| Test runner (`fluxwright-test` / `pytest`) | Supported | Supported (`pytest11`) | `cargo test` | Parallel `--workers`, `--shard`, `--retries`, `--grep`, HTML/JSON/JUnit/list reporters, `createFluxwrightFixtures`. |
 | Standalone trace viewer (`fluxwright show-trace`) | Supported | Supported (`trace.zip`) | Supported (`trace.zip`) | Offline single-file HTML export (`--out report.html`) or local HTTP viewer for any Fluxwright/Playwright `.zip` trace; no GUI recorder yet. |

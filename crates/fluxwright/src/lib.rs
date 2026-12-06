@@ -6,14 +6,15 @@
 pub use fluxwright_core::netguard;
 pub use fluxwright_core::{
     compare_images, decode_png, encode_mjpeg_avi, encode_png, expect_locator, expect_page,
-    expect_poll, launch_retry_count, parse_proxy_url, validate_profile_name, with_timeout,
-    AdaptiveConfig, Animations, ApiRequestContext, BrowserInfo, BrowserSource, Clock, ContextLease,
-    Downloads, Engine as BrowserEngine, EngineBuilder, EngineConfig, Error, Frame, FrameLocator,
-    JobOptions, LocalChromium, Locator, LocatorExpect, MetricsSnapshot, PageExpect, PageLease,
-    Priority, ProfileInfo, ProfileStore, ProxyLease, ProxyPool, ProxyRotation, ProxyStatus,
-    QueueFullMode, RecordVideoOptions, RemoteCdp, ResourcePreset, Result, RgbaImage, Route,
-    RouteRequest, ToHaveScreenshotOptions, Tracing, TracingChunkOptions, TracingStartOptions,
-    UrlPattern, Video, VideoRecorder, VisualDiff, COOKIE_BANNER_URL_PATTERNS,
+    expect_poll, launch_retry_count, parse_proxy_url, validate_profile_name,
+    validate_profile_namespace, with_timeout, AdaptiveConfig, Animations, ApiRequestContext,
+    BrowserInfo, BrowserSource, Clock, ContextLease, Downloads, Engine as BrowserEngine,
+    EngineBuilder, EngineConfig, Error, Frame, FrameLocator, JobOptions, LocalChromium, Locator,
+    LocatorExpect, MetricsSnapshot, PageExpect, PageLease, Priority, ProfileInfo, ProfileStore,
+    ProxyLease, ProxyPool, ProxyRotation, ProxyStatus, QueueFullMode, RecordVideoOptions,
+    RemoteCdp, ResourcePreset, Result, RgbaImage, Route, RouteRequest, ToHaveScreenshotOptions,
+    Tracing, TracingChunkOptions, TracingStartOptions, UrlPattern, Video, VideoRecorder,
+    VisualDiff, COOKIE_BANNER_URL_PATTERNS,
 };
 
 pub use fluxwright_cdp::{

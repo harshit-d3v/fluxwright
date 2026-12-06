@@ -254,9 +254,7 @@ fn format_expect_error(
 }
 
 async fn ensure_attached(locator: &Locator<'_>, limit: Duration) -> Result<Option<Probe>> {
-    if locator.lease().is_closed() {
-        return Err(Error::Other("page is closed".into()));
-    }
+    locator.lease().check_open()?;
     match with_timeout(Some(limit), locator.count()).await {
         Ok(0) => Ok(Some(Probe::NotAttached)),
         Ok(_) => Ok(None),
@@ -297,24 +295,36 @@ where
 {
     let start = Instant::now();
     let mut attempt = 0usize;
+    let mut last_known: Option<String> = None;
     loop {
         let remaining = timeout.saturating_sub(start.elapsed());
-        let actual = match probe(probe_timeout(remaining)).await? {
+        let mut fallback_err: Option<String> = None;
+        match probe(probe_timeout(remaining)).await? {
             Probe::Value { matched, actual } => {
                 let ok = if negated { !matched } else { matched };
                 if ok {
                     return Ok(());
                 }
-                actual
+                last_known = Some(actual);
             }
-            Probe::NotAttached => "element not found (count: 0)".to_string(),
-            Probe::Transient(msg) => format!("error: {msg}"),
-        };
+            Probe::NotAttached => {
+                last_known = Some("element not found (count: 0)".to_string());
+            }
+            Probe::Transient(msg) => {
+                if last_known.is_none() {
+                    fallback_err = Some(format!("error: {msg}"));
+                }
+            }
+        }
 
         let elapsed = start.elapsed();
         if elapsed >= timeout {
+            let actual = last_known
+                .as_deref()
+                .or(fallback_err.as_deref())
+                .unwrap_or("error: timed out");
             return Err(format_expect_error(
-                target, matcher, expected, &actual, negated, timeout,
+                target, matcher, expected, actual, negated, timeout,
             ));
         }
 
@@ -425,9 +435,7 @@ impl<'a> LocatorExpect<'a> {
             self.timeout,
             self.poll_interval,
             |limit| async move {
-                if locator.lease().is_closed() {
-                    return Err(Error::Other("page is closed".into()));
-                }
+                locator.lease().check_open()?;
                 if require_attached {
                     if let Some(early) = ensure_attached(locator, limit).await? {
                         return Ok(early);
@@ -495,9 +503,7 @@ impl<'a> LocatorExpect<'a> {
             self.timeout,
             self.poll_interval,
             |limit| async move {
-                if locator.lease().is_closed() {
-                    return Err(Error::Other("page is closed".into()));
-                }
+                locator.lease().check_open()?;
                 match with_timeout(Some(limit), locator.count()).await {
                     Ok(0) => Ok(Probe::Value {
                         matched: false,
@@ -768,9 +774,7 @@ impl<'a> LocatorExpect<'a> {
             self.timeout,
             self.poll_interval,
             |limit| async move {
-                if locator.lease().is_closed() {
-                    return Err(Error::Other("page is closed".into()));
-                }
+                locator.lease().check_open()?;
                 match with_timeout(Some(limit), locator.count()).await {
                     Ok(actual) => Ok(Probe::Value {
                         matched: actual == expected,
@@ -845,9 +849,7 @@ impl<'a> PageExpect<'a> {
             |limit| {
                 let expected_norm = expected_norm.clone();
                 async move {
-                    if page.is_closed() {
-                        return Err(Error::Other("page is closed".into()));
-                    }
+                    page.check_open()?;
                     match with_timeout(Some(limit), page.title()).await {
                         Ok(title) => {
                             let actual_norm = normalize_whitespace(&title);
@@ -881,9 +883,7 @@ impl<'a> PageExpect<'a> {
             |_| {
                 let resolved = resolved.clone();
                 async move {
-                    if page.is_closed() {
-                        return Err(Error::Other("page is closed".into()));
-                    }
+                    page.check_open()?;
                     let actual = page.url();
                     Ok(Probe::Value {
                         matched: actual == resolved,
@@ -970,9 +970,7 @@ async fn capture_png_shot(
     options: &ToHaveScreenshotOptions,
     limit: Duration,
 ) -> Result<Vec<u8>> {
-    if page.is_closed() {
-        return Err(Error::Other("page is closed".into()));
-    }
+    page.check_open()?;
     let caret = if options.animations == Animations::Allow
         && options.caret == Some(fluxwright_cdp::ScreenshotCaret::Hide)
     {
@@ -1070,9 +1068,7 @@ async fn run_to_have_screenshot_inner(
     hide_caret: bool,
 ) -> Result<()> {
     let (baseline_path, actual_path, diff_path) = artifact_paths(path)?;
-    if page.is_closed() {
-        return Err(Error::Other("page is closed".into()));
-    }
+    page.check_open()?;
     let shot_limit = |remaining: Duration| -> Duration {
         remaining.clamp(Duration::from_millis(100), Duration::from_secs(2))
     };
@@ -1444,5 +1440,101 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::ShuttingDown), "{err}");
+    }
+
+    #[tokio::test]
+    async fn poll_until_preserves_not_attached_over_final_transient_error() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = poll_until(
+            "expect(locator(#missing))",
+            "to_have_text",
+            "\"anything\"",
+            true,
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+            |_| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(Probe::NotAttached)
+                    } else {
+                        Ok(Probe::Transient(
+                            "timed out waiting for Runtime.evaluate after 50ms".into(),
+                        ))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(err.is_timeout());
+        let msg = err.to_string();
+        assert!(msg.contains("element not found (count: 0)"), "{msg}");
+        assert!(!msg.contains("Runtime.evaluate"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn poll_until_preserves_last_value_over_final_transient_error() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = poll_until(
+            "expect(locator(#txt))",
+            "to_have_text",
+            "\"New\"",
+            false,
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+            |_| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(Probe::Value {
+                            matched: false,
+                            actual: "\"Old\"".into(),
+                        })
+                    } else {
+                        Ok(Probe::Transient("probe timeout".into()))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(err.is_timeout());
+        let msg = err.to_string();
+        assert!(msg.contains("actual \"Old\""), "{msg}");
+        assert!(!msg.contains("probe timeout"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn poll_until_reports_transient_error_when_no_prior_observation() {
+        let err = poll_until(
+            "expect(locator(#txt))",
+            "to_have_text",
+            "\"New\"",
+            false,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            |_| async move { Ok(Probe::Transient("probe timeout".into())) },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.is_timeout());
+        let msg = err.to_string();
+        assert!(msg.contains("actual error: probe timeout"), "{msg}");
     }
 }

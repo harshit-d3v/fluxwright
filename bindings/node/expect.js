@@ -132,6 +132,7 @@ async function raceTimeout(promise, limitMs, label) {
 async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutMs, probe, intervals = [POLL_INTERVAL_MS] }) {
   const unlimited = timeoutMs === 0
   const start = Date.now()
+  let lastKnownDesc = null
   for (let attempt = 0; ; attempt++) {
     const elapsed = Date.now() - start
     const remaining = unlimited ? Infinity : Math.max(0, timeoutMs - elapsed)
@@ -146,6 +147,9 @@ async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutM
     if (outcome.kind === 'value') {
       const ok = negated ? !outcome.matched : outcome.matched
       if (ok) return
+      lastKnownDesc = outcome.actual
+    } else if (outcome.kind === 'not-attached') {
+      lastKnownDesc = 'element not found (count: 0)'
     }
 
     const actualDesc =
@@ -153,7 +157,7 @@ async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutM
         ? outcome.actual
         : outcome.kind === 'not-attached'
           ? 'element not found (count: 0)'
-          : `error: ${outcome.message}`
+          : (lastKnownDesc ?? `error: ${outcome.message}`)
 
     const totalElapsed = Date.now() - start
     if (!unlimited && totalElapsed >= timeoutMs) {

@@ -256,9 +256,6 @@ pub(crate) async fn map_handler(
 
     let Json(req) =
         payload.map_err(|e| ApiError::new(e.status(), "invalid_request", e.body_text()))?;
-    if req.profile.is_some() {
-        crate::require_profile_admin(&tenant)?;
-    }
 
     if !(1..=MAX_MAP_LIMIT).contains(&req.limit) {
         return Err(ApiError::new(
@@ -455,6 +452,7 @@ pub(crate) async fn map_handler(
                 0,
                 progress,
                 Duration::ZERO,
+                tenant.profile_namespace().map(str::to_string),
             )
             .await
             .map_err(|err| map_sync_job_error(err, "map_failed"))?;

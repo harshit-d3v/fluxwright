@@ -48,6 +48,8 @@ export async function typed(): Promise<void> {
   const wrong: string = await page.evaluate(() => 1)
   const png: Buffer = await page.screenshot({ fullPage: true })
   const jpeg: Buffer = await page.screenshot({ type: 'jpeg', quality: 80, clip: { x: 0, y: 0, width: 10, height: 10 } })
+  const webp: Buffer = await page.screenshot({ type: 'webp', quality: 80 })
+  const webpEl: Buffer = await page.locator('p').screenshot({ type: 'webp', quality: 80 })
   const pdf: Buffer = await page.pdf({ format: 'A4', margin: { top: '1cm', left: 20 }, printBackground: true, path: 'p.pdf' })
   const snap = await page.ariaSnapshot()
   const snapInteractive = await page.ariaSnapshot({ interactiveOnly: true, compact: true, maxDepth: 4, maxNodes: 500, diff: true })
@@ -79,10 +81,10 @@ export async function typed(): Promise<void> {
   await page.screenshot({ mask: [123] })
   const md1: string = await page.markdown()
   const md2: string = await page.markdown({ selector: 'main', mainContentOnly: true, includeLinks: false, includeImages: true })
-  // @ts-expect-error webp is not a screenshot type
-  await page.screenshot({ type: 'webp' })
+  // @ts-expect-error gif is not a screenshot type
+  await page.screenshot({ type: 'gif' })
   await fluxwright.chromium.launch()
-  void [title, sum, upper, expression, wrong, png, jpeg, somShot, locMaskedShot, pdf, snapCheck, md1, md2]
+  void [title, sum, upper, expression, wrong, png, jpeg, webp, webpEl, somShot, locMaskedShot, pdf, snapCheck, md1, md2]
 
   const state: StorageState = await page.storageState({ path: 'state.json' })
   await browser.newPage({ storageState: state, locale: 'de-DE', colorScheme: 'dark', permissions: ['geolocation'] })
@@ -405,6 +407,8 @@ export function typedRunner(): void {
     use: { baseURL: 'https://example.com', screenshot: 'only-on-failure' },
   })
   void cfg
+  const junitCfg = defineConfig({ reporter: ['list', ['junit', { outputFile: 'results/junit.xml' }]] })
+  void junitCfg
 
   test.use({
     baseURL: 'https://example.com',

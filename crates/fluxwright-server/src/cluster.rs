@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use fluxwright::BrowserEngine;
@@ -32,6 +32,17 @@ const MAX_STICKY_SESSIONS: usize = 1024;
 const DEFAULT_STICKY_TTL_SECS: u64 = 300;
 const MIN_STICKY_TTL_SECS: u64 = 10;
 const MAX_STICKY_TTL_SECS: u64 = 3600;
+pub(crate) const CAPABILITIES_HEADER: &str = "x-fluxwright-capabilities";
+pub(crate) const CAP_TENANT_PROFILES: &str = "tenant-profiles";
+
+fn worker_supports_tenant_profiles(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CAPABILITIES_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|cap| cap.trim().eq_ignore_ascii_case(CAP_TENANT_PROFILES))
+}
 
 /// Extracts the normalized lowercase target host from the job's first `Step::Goto { url, .. }`.
 /// Returns `None` when the job has no `goto` step or targets a non-network URL such as `about:blank`.
@@ -108,6 +119,7 @@ pub(crate) struct WorkerRecord {
     pub(crate) failed_jobs: u64,
     pub(crate) expired_leases: u64,
     pub(crate) advertise_url: Option<String>,
+    pub(crate) supports_tenant_profiles: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +210,8 @@ pub(crate) struct LeasedJob {
     pub(crate) request: JobRequest,
     pub(crate) attempts: u32,
     pub(crate) trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tenant: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -324,6 +338,7 @@ fn touch_worker<'a>(
             failed_jobs: 0,
             expired_leases: 0,
             advertise_url: advertise_url.map(str::to_string),
+            supports_tenant_profiles: false,
         });
     rec.last_seen_at = now;
     if let Some(cap) = capacity {
@@ -445,9 +460,11 @@ pub(crate) fn expire_leases(registry: &mut crate::Registry, now: u64) -> Vec<Ter
 pub(crate) async fn lease(
     State(inner): State<Arc<Inner>>,
     Path(worker): Path<String>,
+    headers: HeaderMap,
     payload: Result<Json<LeaseRequest>, JsonRejection>,
 ) -> Result<Json<LeaseResponse>, ApiError> {
     validate_worker(&worker)?;
+    let supports_tenant_profiles = worker_supports_tenant_profiles(&headers);
     let Json(req) =
         payload.map_err(|e| ApiError::new(e.status(), "invalid_request", e.body_text()))?;
     let advertise_url = req
@@ -473,16 +490,16 @@ pub(crate) async fn lease(
         let limit = req.max_jobs.min(MAX_LEASE_BATCH);
         let reported_capacity = req.capacity.map(|c| c.clamp(1, MAX_LEASE_BATCH));
         let fallback_max = (limit > 0).then_some(limit);
-        let draining = touch_worker(
+        let worker_rec = touch_worker(
             registry,
             &worker,
             now,
             reported_capacity,
             fallback_max,
             advertise_url.as_deref(),
-        )
-        .draining;
-        if draining {
+        );
+        worker_rec.supports_tenant_profiles = supports_tenant_profiles;
+        if worker_rec.draining {
             return Ok(Vec::new());
         }
 
@@ -512,11 +529,25 @@ pub(crate) async fn lease(
                         continue;
                     }
 
-                    // Sticky job affinity: hold jobs pinned to another healthy online worker,
-                    // while allowing automatic failover if that worker is missing, draining, or stale.
+                    let profile_ns = crate::tenants::profile_namespace_for_tenant(&record.tenant);
+                    let needs_tenant_profiles =
+                        profile_ns.is_some() && record.request.profile.is_some();
+                    if needs_tenant_profiles && !supports_tenant_profiles {
+                        continue;
+                    }
+
+                    // Sticky job affinity: hold jobs pinned to another healthy online worker that
+                    // can execute them, while allowing automatic failover if that worker is
+                    // missing, draining, stale, or lacks the capabilities required by this job.
                     if let Some(ref key) = record.request.affinity_key {
                         if let Some(preferred) = registry.affinity_map.get(key) {
+                            let preferred_capable = !needs_tenant_profiles
+                                || registry
+                                    .workers
+                                    .get(preferred)
+                                    .is_some_and(|rec| rec.supports_tenant_profiles);
                             if preferred != &worker
+                                && preferred_capable
                                 && worker_is_online(registry, preferred, now, stale_after)
                             {
                                 continue;
@@ -551,6 +582,7 @@ pub(crate) async fn lease(
                         request: record.request.without_webhook(),
                         attempts: record.job.attempts + 1,
                         trace_id: record.job.trace_id.clone(),
+                        tenant: profile_ns.map(str::to_string),
                     };
                     let entry_bytes =
                         json_len(&candidate) + usize::from(!candidates.is_empty());
@@ -1630,6 +1662,11 @@ fn spawn_leased_job(
     let initial_attempts = leased.attempts;
     let trace_id = leased.trace_id;
     let request = leased.request;
+    let profile_namespace = leased
+        .tenant
+        .as_deref()
+        .and_then(crate::tenants::profile_namespace_for_tenant)
+        .map(str::to_string);
 
     let task = tokio::spawn(async move {
         let mut trace_ctx = JobTraceContext::new();
@@ -1645,6 +1682,7 @@ fn spawn_leased_job(
             initial_attempts,
             progress_for_task.clone(),
             crate::EVIDENCE_GRACE,
+            profile_namespace,
         )
         .await;
         let prog = progress_for_task.lock().unwrap().clone();
@@ -1692,11 +1730,12 @@ async fn post_lease(
     if let Some(url) = advertise_url {
         payload["advertise_url"] = serde_json::json!(url);
     }
-    let (status, body) = post_json_raw(
+    let (status, body) = post_json_raw_with_headers(
         ep,
         token,
         &format!("/v1/workers/{worker}/lease"),
         &payload,
+        &[(CAPABILITIES_HEADER, CAP_TENANT_PROFILES)],
     )
     .await?;
     if status != 200 {
@@ -1779,13 +1818,23 @@ async fn post_json_raw(
     path: &str,
     payload: &impl Serialize,
 ) -> Result<(u16, Vec<u8>), String> {
+    post_json_raw_with_headers(ep, token, path, payload, &[]).await
+}
+
+async fn post_json_raw_with_headers(
+    ep: &CoordinatorEndpoint,
+    token: &str,
+    path: &str,
+    payload: &impl Serialize,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
     let json_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
     let full_path = format!("{}{}", ep.base_path, path);
     let auth = format!("Bearer {token}");
-    let headers = [
-        ("Authorization", auth.as_str()),
-        ("Content-Type", "application/json"),
-    ];
+    let mut headers = Vec::with_capacity(2 + extra_headers.len());
+    headers.push(("Authorization", auth.as_str()));
+    headers.push(("Content-Type", "application/json"));
+    headers.extend_from_slice(extra_headers);
     post_bytes(
         &ep.inner,
         Some(&full_path),
@@ -1892,5 +1941,34 @@ mod tests {
         ] {
             assert!(CoordinatorEndpoint::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn worker_supports_tenant_profiles_parses_capability_header() {
+        let mut headers = HeaderMap::new();
+        assert!(!worker_supports_tenant_profiles(&headers));
+
+        headers.insert(
+            CAPABILITIES_HEADER,
+            axum::http::HeaderValue::from_static("other-cap"),
+        );
+        assert!(!worker_supports_tenant_profiles(&headers));
+
+        headers.insert(
+            CAPABILITIES_HEADER,
+            axum::http::HeaderValue::from_static("alpha, Tenant-Profiles , beta"),
+        );
+        assert!(worker_supports_tenant_profiles(&headers));
+
+        let mut multi = HeaderMap::new();
+        multi.append(
+            CAPABILITIES_HEADER,
+            axum::http::HeaderValue::from_static("foo"),
+        );
+        multi.append(
+            CAPABILITIES_HEADER,
+            axum::http::HeaderValue::from_static(CAP_TENANT_PROFILES),
+        );
+        assert!(worker_supports_tenant_profiles(&multi));
     }
 }

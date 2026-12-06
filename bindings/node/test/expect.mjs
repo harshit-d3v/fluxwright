@@ -138,6 +138,51 @@ for (const msg of [
   assert.equal(runnerExpect.soft.poll, expect.soft.poll)
 }
 
+// Regression (VIR-55): transient timeout on a later probe does not clobber last observed state.
+{
+  let missingCalls = 0
+  class FlakyMissingLocator {
+    _frames() { return [] }
+    _query() { return '#missing' }
+    count() {
+      missingCalls++
+      return missingCalls === 1 ? Promise.resolve(0) : new Promise(() => {})
+    }
+  }
+  let titleCalls = 0
+  class FlakyTitlePage {
+    isClosed() { return false }
+    url() { return 'http://127.0.0.1/' }
+    title() {
+      titleCalls++
+      return titleCalls === 1 ? Promise.resolve('Old Title') : new Promise(() => {})
+    }
+  }
+  class AlwaysHangingPage {
+    isClosed() { return false }
+    url() { return 'http://127.0.0.1/' }
+    title() { return new Promise(() => {}) }
+  }
+  const flakyExpect = createExpect(FlakyTitlePage, FlakyMissingLocator, 5000)
+  await assert.rejects(
+    () => flakyExpect(new FlakyMissingLocator()).not.toHaveText('anything', { timeout: 150 }),
+    /Received: element not found \(count: 0\)/,
+  )
+  assert.ok(missingCalls >= 2, `expected at least 2 probes, got ${missingCalls}`)
+
+  await assert.rejects(
+    () => flakyExpect(new FlakyTitlePage()).toHaveTitle('New Title', { timeout: 150 }),
+    /Received: "Old Title"/,
+  )
+  assert.ok(titleCalls >= 2, `expected at least 2 probes, got ${titleCalls}`)
+
+  const hangingExpect = createExpect(AlwaysHangingPage, FlakyMissingLocator, 5000)
+  await assert.rejects(
+    () => hangingExpect(new AlwaysHangingPage()).toHaveTitle('New Title', { timeout: 150 }),
+    /Received: error: page\.title: timed out/,
+  )
+}
+
 const browser = await chromium.launch({ maxBrowsers: 1 })
 try {
   const page = await browser.newPage({ baseURL: base })

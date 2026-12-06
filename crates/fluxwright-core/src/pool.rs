@@ -23,7 +23,7 @@ use crate::expect::resolve_url;
 use crate::hosts::{HostLimits, HostSlot};
 use crate::metrics::{Counters, MetricsSnapshot};
 use crate::process::{current_process_rss_bytes, process_tree_memory_map};
-use crate::profiles::{validate_profile_name, ProfileStore};
+use crate::profiles::{validate_profile_name, validate_profile_namespace, ProfileStore};
 use crate::proxies::{ProxyLease, ProxyPool};
 use crate::source::BrowserSource;
 use crate::tracing_rec::{ContextTracing, Tracing};
@@ -144,7 +144,7 @@ struct ContextGuard {
     record_video: std::sync::Mutex<Option<RecordVideoOptions>>,
     video_recorders: std::sync::Mutex<Vec<VideoRecorder>>,
     proxy_lease: std::sync::Mutex<Option<ProxyLease>>,
-    profile_target: std::sync::Mutex<Option<(Arc<ProfileStore>, String)>>,
+    profile_target: std::sync::Mutex<Option<(Arc<ProfileStore>, Option<String>, String)>>,
     tracing: Arc<ContextTracing>,
     runtime: tokio::runtime::Handle,
     failed: AtomicBool,
@@ -556,13 +556,17 @@ impl Engine {
     async fn acquire_context_inner(&self, opts: &JobOptions, eager_page: bool) -> Result<ContextLease> {
         let loaded_profile_state = if let Some(ref profile_name) = opts.profile {
             validate_profile_name(profile_name)?;
+            if let Some(ref ns) = opts.profile_namespace {
+                validate_profile_namespace(ns)?;
+            }
             let Some(store) = self.inner.profiles.as_ref() else {
                 return Err(Error::Other("profiles_dir is not configured".into()));
             };
             if opts.storage_state.is_none() {
                 let store = Arc::clone(store);
+                let namespace = opts.profile_namespace.clone();
                 let name = profile_name.clone();
-                tokio::task::spawn_blocking(move || store.load(&name))
+                tokio::task::spawn_blocking(move || store.load_in(namespace.as_deref(), &name))
                     .await
                     .map_err(|e| Error::Other(e.to_string()))??
             } else {
@@ -604,8 +608,11 @@ impl Engine {
         }
         if let (Some(profile_name), Some(store)) = (&opts.profile, &self.inner.profiles) {
             if opts.persist_profile {
-                *guard.profile_target.lock().unwrap() =
-                    Some((Arc::clone(store), profile_name.clone()));
+                *guard.profile_target.lock().unwrap() = Some((
+                    Arc::clone(store),
+                    opts.profile_namespace.clone(),
+                    profile_name.clone(),
+                ));
             }
         }
         let effective_storage_state = opts
@@ -1924,6 +1931,18 @@ impl ContextLease {
         self.guard.is_disposed() || self.guard.browser.connection_dead()
     }
 
+    fn check_open(&self) -> Result<()> {
+        if self.guard.is_disposed() {
+            return Err(Error::Other("browser context is closed".into()));
+        }
+        if self.guard.browser.connection_dead() {
+            return Err(Error::Cdp(fluxwright_cdp::Error::BrowserDead {
+                pid: self.guard.browser.pid,
+            }));
+        }
+        Ok(())
+    }
+
     pub fn cdp_connection(&self) -> Arc<fluxwright_cdp::Connection> {
         self.guard.browser.connection()
     }
@@ -1970,9 +1989,7 @@ impl ContextLease {
 
     /// Opens a new tab in this context sharing cookies, routes, emulation, and storage.
     pub async fn new_page(&self) -> Result<PageLease> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         let warm = self
             .guard
             .warm_page
@@ -2006,9 +2023,7 @@ impl ContextLease {
     }
 
     pub async fn cookies(&self) -> Result<Vec<fluxwright_cdp::Cookie>> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2017,9 +2032,7 @@ impl ContextLease {
     }
 
     pub async fn cookies_for_urls(&self, urls: &[String]) -> Result<Vec<fluxwright_cdp::Cookie>> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2028,9 +2041,7 @@ impl ContextLease {
     }
 
     pub async fn add_cookies(&self, cookies: &[fluxwright_cdp::Cookie]) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2039,9 +2050,7 @@ impl ContextLease {
     }
 
     pub async fn clear_cookies(&self) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2050,9 +2059,7 @@ impl ContextLease {
     }
 
     pub async fn clear_cookies_filtered(&self, filter: &CookieFilter) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2061,9 +2068,7 @@ impl ContextLease {
     }
 
     pub async fn replace_cookies(&self, cookies: &[fluxwright_cdp::Cookie]) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2079,9 +2084,7 @@ impl ContextLease {
     }
 
     pub async fn add_init_script(&self, source: &str) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         self.guard.invalidate_warm_page().await;
         Ok(self
             .guard
@@ -2099,9 +2102,7 @@ impl ContextLease {
     }
 
     pub async fn expose_binding(&self, name: &str) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         self.context_bindings_installed
             .get_or_init(|| async {
                 route_newest(
@@ -2151,9 +2152,7 @@ impl ContextLease {
     pub async fn intercept(
         &self,
     ) -> Result<tokio::sync::mpsc::UnboundedReceiver<InterceptedRequest>> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .guard
             .browser
@@ -2181,9 +2180,7 @@ impl ContextLease {
         F: Fn(Route) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         {
             let mut started = self.guard.route_start.lock().await;
             if !*started {
@@ -2207,9 +2204,7 @@ impl ContextLease {
     }
 
     pub async fn new_cdp_session(&self, page: &PageLease) -> Result<CdpSession> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         if page.page.context_id.0 != self.guard.context.0 {
             return Err(Error::Other("page does not belong to this context".into()));
         }
@@ -2217,9 +2212,7 @@ impl ContextLease {
     }
 
     pub async fn start_har_recording(&self, opts: RecordHarOptions) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         let rec = self
             .guard
             .browser
@@ -2234,9 +2227,7 @@ impl ContextLease {
         path: impl AsRef<std::path::Path>,
         opts: &HarRouteOptions,
     ) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("browser context is closed".into()));
-        }
+        self.check_open()?;
         if opts.update {
             return self
                 .start_har_recording(RecordHarOptions {
@@ -2358,6 +2349,21 @@ impl PageLease {
         self.released || self.context.is_disposed() || self.page.is_closed()
     }
 
+    pub(crate) fn check_open(&self) -> Result<()> {
+        if self.released || self.context.is_disposed() {
+            return Err(Error::Other("page is closed".into()));
+        }
+        if self.context.browser.connection_dead() {
+            return Err(Error::Cdp(fluxwright_cdp::Error::BrowserDead {
+                pid: self.context.browser.pid,
+            }));
+        }
+        if self.page.is_closed() {
+            return Err(Error::Other("page is closed".into()));
+        }
+        Ok(())
+    }
+
     pub fn target_id(&self) -> &str {
         self.page.target_id()
     }
@@ -2375,16 +2381,12 @@ impl PageLease {
     }
 
     pub async fn new_cdp_session(&self) -> Result<CdpSession> {
-        if self.is_closed() {
-            return Err(Error::Other("page is closed".into()));
-        }
+        self.check_open()?;
         Ok(self.page.new_cdp_session(self.action_timeout()).await?)
     }
 
     pub async fn new_frame_cdp_session(&self, frame_id: &str) -> Result<CdpSession> {
-        if self.is_closed() {
-            return Err(Error::Other("page is closed".into()));
-        }
+        self.check_open()?;
         Ok(self
             .page
             .new_frame_cdp_session(frame_id, self.action_timeout())
@@ -3590,9 +3592,7 @@ impl PageLease {
         F: Fn(Route) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
-        if self.is_closed() {
-            return Err(Error::Other("page is closed".into()));
-        }
+        self.check_open()?;
         {
             let mut started = self.route_start.lock().await;
             if !*started {
@@ -3657,9 +3657,7 @@ impl PageLease {
 
     /// Starts recording HTTP traffic on this page (and its frames) to `opts.path`, flushed on close.
     pub async fn start_har_recording(&self, opts: RecordHarOptions) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("page is closed".into()));
-        }
+        self.check_open()?;
         let rec = self
             .context
             .browser
@@ -3679,9 +3677,7 @@ impl PageLease {
         path: impl AsRef<std::path::Path>,
         opts: &HarRouteOptions,
     ) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Other("page is closed".into()));
-        }
+        self.check_open()?;
         if opts.update {
             return self
                 .start_har_recording(RecordHarOptions {
@@ -3888,14 +3884,15 @@ impl PageLease {
 
     /// Persists current `storageState` to the job's named profile once, if configured.
     pub async fn save_profile(&self) -> Result<()> {
-        let Some((store, name)) = self.context.profile_target.lock().unwrap().take() else {
+        let Some((store, namespace, name)) = self.context.profile_target.lock().unwrap().take()
+        else {
             return Ok(());
         };
         if self.is_closed() {
             return Ok(());
         }
         let state = self.storage_state().await?;
-        tokio::task::spawn_blocking(move || store.save(&name, &state))
+        tokio::task::spawn_blocking(move || store.save_in(namespace.as_deref(), &name, &state))
             .await
             .map_err(|e| Error::Other(e.to_string()))??;
         Ok(())
@@ -5984,6 +5981,188 @@ mod tests {
         );
 
         drop(ctx);
+        eng.shutdown(Duration::from_secs(2)).await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_browser_returns_retryable_error_not_closed_context() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct MockPageWsSource(std::net::SocketAddr);
+        impl BrowserSource for MockPageWsSource {
+            fn launch(
+                &self,
+                _opts: &LaunchOptions,
+            ) -> Pin<Box<dyn Future<Output = CdpResult<Arc<CdpBrowser>>> + Send + '_>> {
+                let addr = self.0;
+                Box::pin(async move { CdpBrowser::connect(&format!("ws://{addr}")).await })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drop_ws = Arc::new(Notify::new());
+        let srv = tokio::spawn({
+            let drop_ws = drop_ws.clone();
+            async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut target_seq = 0usize;
+                loop {
+                    tokio::select! {
+                        _ = drop_ws.notified() => {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        frame = ws.next() => {
+                            let Some(Ok(Message::Text(text))) = frame else {
+                                break;
+                            };
+                            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                break;
+                            };
+                            if msg["method"].as_str() == Some("Target.createTarget") {
+                                target_seq += 1;
+                                let tid = format!("t-{target_seq}");
+                                let sid = format!("s-{target_seq}");
+                                let ctx_id = msg["params"]["browserContextId"].clone();
+                                let reply = serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": { "targetId": tid }
+                                })
+                                .to_string();
+                                if ws.send(Message::Text(reply.into())).await.is_err() {
+                                    break;
+                                }
+                                let attached = serde_json::json!({
+                                    "method": "Target.attachedToTarget",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "waitingForDebugger": false,
+                                        "targetInfo": {
+                                            "targetId": tid,
+                                            "type": "page",
+                                            "url": "about:blank",
+                                            "browserContextId": ctx_id
+                                        }
+                                    }
+                                })
+                                .to_string();
+                                if ws.send(Message::Text(attached.into())).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let result = match msg["method"].as_str() {
+                                Some("Target.createBrowserContext") => {
+                                    serde_json::json!({ "browserContextId": "ctx-dead-retry" })
+                                }
+                                _ => serde_json::json!({}),
+                            };
+                            let reply =
+                                serde_json::json!({ "id": msg["id"], "result": result })
+                                    .to_string();
+                            if ws.send(Message::Text(reply.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let eng = Engine::builder()
+            .min_browsers(0)
+            .max_browsers(1)
+            .max_contexts_per_browser(2)
+            .memory_ceiling_mb(0)
+            .acquire_timeout(Duration::from_secs(5))
+            .source(Arc::new(MockPageWsSource(addr)))
+            .build()
+            .await
+            .unwrap();
+
+        let ctx = eng.acquire_context().await.unwrap();
+        let page = ctx.new_page().await.unwrap();
+        assert!(!ctx.is_closed());
+        assert!(!page.is_closed());
+
+        drop_ws.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctx.is_closed() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ctx.is_closed());
+        assert!(page.is_closed());
+
+        let Err(err) = ctx.new_page().await else {
+            panic!("new_page must fail once browser connection dies");
+        };
+        assert!(
+            matches!(err, Error::Cdp(CdpError::BrowserDead { .. })),
+            "expected BrowserDead from new_page, got {err}"
+        );
+        assert!(err.is_retryable());
+        assert!(err.is_infrastructure());
+
+        let Err(err) = ctx.cookies().await else {
+            panic!("cookies must fail once browser connection dies");
+        };
+        assert!(
+            matches!(err, Error::Cdp(CdpError::BrowserDead { .. })),
+            "expected BrowserDead from cookies, got {err}"
+        );
+        assert!(err.is_retryable());
+
+        let Err(err) = page.new_cdp_session().await else {
+            panic!("new_cdp_session must fail once browser connection dies");
+        };
+        assert!(
+            matches!(err, Error::Cdp(CdpError::BrowserDead { .. })),
+            "expected BrowserDead from new_cdp_session, got {err}"
+        );
+        assert!(err.is_retryable());
+
+        let Err(err) = crate::expect_page(&page)
+            .timeout(Duration::from_secs(2))
+            .to_have_url("https://example.com")
+            .await
+        else {
+            panic!("expect_page must fail once browser connection dies");
+        };
+        assert!(
+            matches!(err, Error::Cdp(CdpError::BrowserDead { .. })),
+            "expected BrowserDead from expect_page, got {err}"
+        );
+        assert!(err.is_retryable());
+
+        ctx.close().await.unwrap();
+
+        let Err(err) = ctx.new_page().await else {
+            panic!("new_page must fail after context close");
+        };
+        assert!(
+            err.to_string().contains("browser context is closed"),
+            "expected closed-context error, got {err}"
+        );
+        assert!(!err.is_retryable());
+
+        let Err(err) = page.new_cdp_session().await else {
+            panic!("new_cdp_session must fail after context close");
+        };
+        assert!(
+            err.to_string().contains("page is closed"),
+            "expected closed-page error, got {err}"
+        );
+        assert!(!err.is_retryable());
+
+        drop(page);
         eng.shutdown(Duration::from_secs(2)).await.unwrap();
         srv.abort();
     }

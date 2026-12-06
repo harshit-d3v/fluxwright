@@ -309,8 +309,8 @@ or live contexts are shared between jobs. All steps in one job run on the same p
 | GET (WS) | `/v1/live/{id}/ws` | Bearer token, `?ticket=`, or `?embed=` | Live JPEG screencast stream + HITL mouse/keyboard/navigate/pause forwarding (`?embed=` enforces token mode) (standalone only) |
 | POST | `/v1/jobs/{id}/pause` | Bearer token | Pause a running live job before its next step (standalone only) |
 | POST | `/v1/jobs/{id}/resume` | Bearer token | Resume a paused live job (standalone only) |
-| GET | `/v1/profiles` | Admin bearer token | List saved named profiles (metadata only; requires `--profiles-dir`) |
-| DELETE | `/v1/profiles/{name}` | Admin bearer token | Delete a saved named profile (requires `--profiles-dir`) |
+| GET | `/v1/profiles` | Bearer token | List saved named profiles scoped to the caller's tenant (metadata only; requires `--profiles-dir`) |
+| DELETE | `/v1/profiles/{name}` | Bearer token | Delete a saved named profile in the caller's tenant scope (requires `--profiles-dir`) |
 | GET | `/v1/proxies` | Admin bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
 | GET | `/json/version` | Bearer (or `?token=` with `--allow-query-token`) | Standard DevTools discovery JSON pointing at `ws(s)://<host>/cdp` (standalone only) |
 | GET (WS) | `/cdp` | Bearer (or `?token=` with `--allow-query-token`) | Pooled, context-isolated Chrome DevTools Protocol WebSocket gateway (standalone only) |
@@ -382,7 +382,7 @@ Pass `--tenants-file <path>` (or set `FLUXWRIGHT_TENANTS_FILE`) with a JSON arra
 
 - Tenant tokens authenticate alongside the primary admin `FLUXWRIGHT_SERVER_TOKEN` using constant-time comparison.
 - Non-admin tenants can only access their own jobs (`/v1/jobs/{id}`, including `/pause` and `/resume`), crawls (`/v1/crawl/{id}`), sessions (`/v1/sessions*`), and live views of those jobs and sessions (`/v1/live`, `/v1/live/{id}/ticket`, `/v1/live/{id}/embed`); other tenants' resources return `404`. `/cdp` gateway live views and the `/v1/events` stream are admin-only.
-- Named profiles (`profile` on jobs, sessions, scrape, map and crawl, and `/v1/profiles*`) live in one shared directory, so they are admin-only: a tenant token gets `403` (`profiles_admin_only`).
+- Named profiles (`profile` on jobs, sessions, scrape, map and crawl, and `/v1/profiles*`) are isolated per tenant under `<profiles-dir>/tenants/<tenant-id>/` (the admin token uses `<profiles-dir>/`), so one tenant cannot read, overwrite, or delete another tenant's saved sessions. Tenant IDs must be unique ignoring case and exclude reserved Windows device names, and cluster workers advertise `X-Fluxwright-Capabilities: tenant-profiles` on lease requests (upgrade workers before the coordinator during rolling cluster upgrades).
 - Exceeding `rate_limit_per_min` returns `429` (`rate_limit_exceeded`) with `Retry-After`; exceeding `max_concurrent_jobs` returns `429` (`tenant_quota_exceeded`).
 - When tenants are configured, `/metrics` emits `fluxwright_tenant_requests_total`, `fluxwright_tenant_rate_limited_total`, and `fluxwright_tenant_active_jobs` labeled by `tenant`.
 
