@@ -17,7 +17,7 @@ const MAX_PROFILE_NAME_LEN: usize = 64;
 const MAX_PROFILE_NAMESPACE_LEN: usize = 64;
 
 /// Validates a profile identifier (`1..=64` ASCII `[A-Za-z0-9_-]`), rejecting path separators,
-/// traversal segments, whitespace, and non-ASCII characters.
+/// traversal segments, whitespace, non-ASCII characters, and reserved Windows device names.
 pub fn validate_profile_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_PROFILE_NAME_LEN {
         return Err(Error::Other(format!(
@@ -32,12 +32,17 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
             "profile name may only contain ASCII letters, digits, '_' and '-'".into(),
         ));
     }
+    if is_windows_reserved_name(name) {
+        return Err(Error::Other(
+            "profile name must not be a reserved Windows device name".into(),
+        ));
+    }
     Ok(())
 }
 
 const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 fn is_windows_reserved_name(name: &str) -> bool {
@@ -321,7 +326,20 @@ mod tests {
         for ok in ["user-1", "acct_prod", "A", &"x".repeat(64)] {
             assert!(validate_profile_name(ok).is_ok(), "{ok}");
         }
-        for bad in ["", ".", "..", "../secret", "a/b", "a\\b", "has space", "é", &"x".repeat(65)] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "has space",
+            "é",
+            "nul",
+            "COM0",
+            "lpt0",
+            &"x".repeat(65),
+        ] {
             assert!(validate_profile_name(bad).is_err(), "{bad:?}");
         }
     }
@@ -406,7 +424,9 @@ mod tests {
             "nul",
             "NUL",
             "con.txt",
+            "COM0",
             "COM1",
+            "lpt0",
             "lpt9",
             &"x".repeat(65),
         ] {

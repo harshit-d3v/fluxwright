@@ -5316,6 +5316,11 @@ async fn per_tenant_named_profiles_are_isolated_and_allowed() {
             StatusCode::FORBIDDEN,
             "tenant profile must not be forbidden on {path}"
         );
+        assert_ne!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "tenant profile payload must be valid on {path}"
+        );
     }
 
     srv.shutdown(Duration::ZERO).await.unwrap();
@@ -5426,6 +5431,89 @@ async fn coordinator_lease_carries_tenant_for_profile_isolation() {
     assert_eq!(cap_jobs.len(), 1, "{cap_jobs:?}");
     assert_eq!(cap_jobs[0]["id"], acme_prof_id);
     assert_eq!(cap_jobs[0]["tenant"], "acme");
+
+    // Sticky affinity pinned to a legacy worker must not stall a subsequent tenant profile job:
+    // capable workers fail over past the incapable pin, and once re-pinned to a capable online
+    // worker, other capable workers continue to honour the sticky pin.
+    let lease_capable = |worker_id: &str| {
+        let router = coord.router();
+        let uri = format!("/v1/workers/{worker_id}/lease");
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(cluster::CAPABILITIES_HEADER, cluster::CAP_TENANT_PROFILES)
+                        .body(Body::from(r#"{"max_jobs":3}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body(resp).await["jobs"].as_array().unwrap().clone()
+        }
+    };
+
+    let aff_plain = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_plain.status(), StatusCode::ACCEPTED);
+    let aff_plain_id = body(aff_plain).await["id"].as_str().unwrap().to_string();
+
+    let pin_old = call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(pin_old.status(), StatusCode::OK);
+    let pin_old_jobs = body(pin_old).await["jobs"].as_array().unwrap().clone();
+    assert_eq!(pin_old_jobs.len(), 1, "{pin_old_jobs:?}");
+    assert_eq!(pin_old_jobs[0]["id"], aff_plain_id);
+
+    let aff_prof = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop","affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_prof.status(), StatusCode::ACCEPTED);
+    let aff_prof_id = body(aff_prof).await["id"].as_str().unwrap().to_string();
+
+    let old_cannot = call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_cannot.status(), StatusCode::OK);
+    assert!(body(old_cannot).await["jobs"].as_array().unwrap().is_empty());
+
+    let failover_jobs = lease_capable("w_new").await;
+    assert_eq!(failover_jobs.len(), 1, "{failover_jobs:?}");
+    assert_eq!(failover_jobs[0]["id"], aff_prof_id);
+    assert_eq!(failover_jobs[0]["tenant"], "acme");
+
+    let aff_prof_next = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop","affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_prof_next.status(), StatusCode::ACCEPTED);
+    let aff_prof_next_id = body(aff_prof_next).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // w_new2 respects the pin now that online w_new supports tenant profiles.
+    assert!(lease_capable("w_new2").await.is_empty());
+    let pinned_jobs = lease_capable("w_new").await;
+    assert_eq!(pinned_jobs.len(), 1, "{pinned_jobs:?}");
+    assert_eq!(pinned_jobs[0]["id"], aff_prof_next_id);
+    assert_eq!(pinned_jobs[0]["tenant"], "acme");
 
     coord.shutdown(Duration::ZERO).await.unwrap();
 }

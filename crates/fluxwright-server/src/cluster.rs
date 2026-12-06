@@ -119,6 +119,7 @@ pub(crate) struct WorkerRecord {
     pub(crate) failed_jobs: u64,
     pub(crate) expired_leases: u64,
     pub(crate) advertise_url: Option<String>,
+    pub(crate) supports_tenant_profiles: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +338,7 @@ fn touch_worker<'a>(
             failed_jobs: 0,
             expired_leases: 0,
             advertise_url: advertise_url.map(str::to_string),
+            supports_tenant_profiles: false,
         });
     rec.last_seen_at = now;
     if let Some(cap) = capacity {
@@ -488,16 +490,16 @@ pub(crate) async fn lease(
         let limit = req.max_jobs.min(MAX_LEASE_BATCH);
         let reported_capacity = req.capacity.map(|c| c.clamp(1, MAX_LEASE_BATCH));
         let fallback_max = (limit > 0).then_some(limit);
-        let draining = touch_worker(
+        let worker_rec = touch_worker(
             registry,
             &worker,
             now,
             reported_capacity,
             fallback_max,
             advertise_url.as_deref(),
-        )
-        .draining;
-        if draining {
+        );
+        worker_rec.supports_tenant_profiles = supports_tenant_profiles;
+        if worker_rec.draining {
             return Ok(Vec::new());
         }
 
@@ -527,11 +529,25 @@ pub(crate) async fn lease(
                         continue;
                     }
 
-                    // Sticky job affinity: hold jobs pinned to another healthy online worker,
-                    // while allowing automatic failover if that worker is missing, draining, or stale.
+                    let profile_ns = crate::tenants::profile_namespace_for_tenant(&record.tenant);
+                    let needs_tenant_profiles =
+                        profile_ns.is_some() && record.request.profile.is_some();
+                    if needs_tenant_profiles && !supports_tenant_profiles {
+                        continue;
+                    }
+
+                    // Sticky job affinity: hold jobs pinned to another healthy online worker that
+                    // can execute them, while allowing automatic failover if that worker is
+                    // missing, draining, stale, or lacks the capabilities required by this job.
                     if let Some(ref key) = record.request.affinity_key {
                         if let Some(preferred) = registry.affinity_map.get(key) {
+                            let preferred_capable = !needs_tenant_profiles
+                                || registry
+                                    .workers
+                                    .get(preferred)
+                                    .is_some_and(|rec| rec.supports_tenant_profiles);
                             if preferred != &worker
+                                && preferred_capable
                                 && worker_is_online(registry, preferred, now, stale_after)
                             {
                                 continue;
@@ -559,14 +575,6 @@ pub(crate) async fn lease(
                                 }
                             }
                         }
-                    }
-
-                    let profile_ns = crate::tenants::profile_namespace_for_tenant(&record.tenant);
-                    if !supports_tenant_profiles
-                        && profile_ns.is_some()
-                        && record.request.profile.is_some()
-                    {
-                        continue;
                     }
 
                     let candidate = LeasedJob {
