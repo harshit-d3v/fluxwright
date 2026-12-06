@@ -207,6 +207,13 @@ const QUERY_JS: &str = include_str!("query.js");
 /// Compact DOM-to-Markdown serializer.
 const MARKDOWN_JS: &str = include_str!("markdown.js");
 
+/// Run in a cross-site iframe's isolated world before a click: notes whether a press arrives.
+const OOPIF_ARM_JS: &str =
+    "globalThis.__fwDown = false; addEventListener('pointerdown', () => { globalThis.__fwDown = true; }, { capture: true, once: true }); true";
+/// After two animation frames (at most 500 ms, since a hidden frame gets none): did it arrive?
+const OOPIF_CHECK_JS: &str = "new Promise((r) => { const done = () => r(globalThis.__fwDown === true); \
+    requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 500); })";
+
 /// What an element call acts on: `query`, inside zero or more iframes (`frames`: one CSS
 /// selector per iframe to enter, outermost first).
 ///
@@ -3646,7 +3653,23 @@ impl CdpPage {
         }
         let x = pt["x"].as_f64().unwrap_or(0.0);
         let y = pt["y"].as_f64().unwrap_or(0.0);
-        self.dispatch_mouse_click(x, y, opts, timeout).await?;
+        // Chrome routes input to a cross-site iframe by its compositor hit-test data, which can lag
+        // a just-loaded frame: the press then lands on the <iframe> element and is dropped, though
+        // the DOM checks passed. So such a frame is clicked again if no pointerdown reached it.
+        let oopif = scope.session != self.sid() && !opts.force;
+        for attempt in 0..3 {
+            let armed = oopif && self.eval_in(&scope, OOPIF_ARM_JS, true, timeout).await.is_ok();
+            self.dispatch_mouse_click(x, y, opts, timeout).await?;
+            // Input is handled before animation frames, so after two of them a delivered press has run.
+            if !armed || attempt == 2 {
+                break;
+            }
+            match self.eval_in(&scope, OOPIF_CHECK_JS, true, timeout).await {
+                Ok(v) if v["value"] == false => tracing::debug!(attempt, "press did not reach the cross-site iframe; clicking again"),
+                // Arrived, or the click navigated the frame away.
+                _ => break,
+            }
+        }
         Ok(scope)
     }
 
