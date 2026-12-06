@@ -5143,10 +5143,192 @@ async fn call_with_token(
         .unwrap()
 }
 
-/// Named profiles share one directory with no tenant in their names, so tenant tokens may not
-/// use, list or delete them; the admin token passes the check.
+/// Named profiles are isolated per tenant under `<profiles-dir>/tenants/<tenant-id>/`
+/// (and `<profiles-dir>/` for the admin token), so each tenant can read, run, and delete only its own profiles.
 #[tokio::test]
-async fn named_profiles_are_admin_only_with_tenants() {
+async fn per_tenant_named_profiles_are_isolated_and_allowed() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([
+            { "id": "acme", "token": ACME_TOKEN },
+            { "id": "beta", "token": BETA_TOKEN }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let cfg_unconfigured = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let unconfigured = HttpServer::new(idle_engine().await, cfg_unconfigured).unwrap();
+    let unconf_resp =
+        call_with_token(&unconfigured, ACME_TOKEN, "GET", "/v1/profiles", Body::empty()).await;
+    assert_eq!(unconf_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body(unconf_resp).await["error"]["code"],
+        "profiles_not_configured"
+    );
+    unconfigured.shutdown(Duration::ZERO).await.unwrap();
+
+    let profiles_dir =
+        std::env::temp_dir().join(format!("fluxwright-tenant-prof-{}", Uuid::new_v4()));
+    let make_cookies = |n: usize| -> fluxwright::StorageState {
+        let cookies = (0..n)
+            .map(|i| fluxwright::Cookie {
+                name: format!("c{i}"),
+                value: format!("v{i}"),
+                domain: "example.com".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: false,
+                secure: false,
+                same_site: "Lax".into(),
+                partition_key: None,
+                cross_site_ancestor: None,
+            })
+            .collect();
+        fluxwright::StorageState {
+            cookies,
+            origins: Vec::new(),
+        }
+    };
+    let store = fluxwright::ProfileStore::new(&profiles_dir);
+    store.save_in(None, "shop", &make_cookies(1)).unwrap();
+    store
+        .save_in(Some("acme"), "shop", &make_cookies(2))
+        .unwrap();
+    store
+        .save_in(Some("acme"), "acme_only", &make_cookies(1))
+        .unwrap();
+    store
+        .save_in(Some("beta"), "shop", &make_cookies(3))
+        .unwrap();
+    store
+        .save_in(Some("beta"), "beta_only", &make_cookies(1))
+        .unwrap();
+
+    let engine = BrowserEngine::builder()
+        .source(Arc::new(NeverStarts))
+        .acquire_timeout(Duration::from_millis(25))
+        .profiles_dir(&profiles_dir)
+        .build()
+        .await
+        .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(engine, cfg).unwrap();
+
+    let list_for = |tok: &'static str| {
+        let srv = &srv;
+        async move {
+            let resp = call_with_token(srv, tok, "GET", "/v1/profiles", Body::empty()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body(resp).await["profiles"].as_array().unwrap().clone()
+        }
+    };
+
+    let acme_list = list_for(ACME_TOKEN).await;
+    assert_eq!(acme_list.len(), 2, "{acme_list:?}");
+    let acme_shop = acme_list.iter().find(|p| p["name"] == "shop").unwrap();
+    assert_eq!(acme_shop["cookies"], 2);
+    assert!(acme_list.iter().any(|p| p["name"] == "acme_only"));
+
+    let beta_list = list_for(BETA_TOKEN).await;
+    assert_eq!(beta_list.len(), 2, "{beta_list:?}");
+    let beta_shop = beta_list.iter().find(|p| p["name"] == "shop").unwrap();
+    assert_eq!(beta_shop["cookies"], 3);
+    assert!(beta_list.iter().any(|p| p["name"] == "beta_only"));
+
+    let admin_list = list_for(TOKEN).await;
+    assert_eq!(admin_list.len(), 1, "{admin_list:?}");
+    assert_eq!(admin_list[0]["name"], "shop");
+    assert_eq!(admin_list[0]["cookies"], 1);
+
+    // Tenant cannot delete another tenant's profile.
+    let cross_del =
+        call_with_token(&srv, ACME_TOKEN, "DELETE", "/v1/profiles/beta_only", Body::empty()).await;
+    assert_eq!(cross_del.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(cross_del).await["error"]["code"], "profile_not_found");
+
+    // Deleting acme's "shop" leaves beta's and admin's "shop" intact.
+    let acme_del =
+        call_with_token(&srv, ACME_TOKEN, "DELETE", "/v1/profiles/shop", Body::empty()).await;
+    assert_eq!(acme_del.status(), StatusCode::OK);
+    assert_eq!(body(acme_del).await["deleted"], true);
+
+    let acme_after = list_for(ACME_TOKEN).await;
+    assert_eq!(acme_after.len(), 1);
+    assert_eq!(acme_after[0]["name"], "acme_only");
+    assert_eq!(
+        list_for(BETA_TOKEN)
+            .await
+            .iter()
+            .find(|p| p["name"] == "shop")
+            .unwrap()["cookies"],
+        3
+    );
+    assert_eq!(list_for(TOKEN).await[0]["cookies"], 1);
+
+    // Tenant requests with a named profile are accepted/routed (no longer 403 profiles_admin_only)
+    // across jobs, sessions, scrape, map, and crawl.
+    let with_profile = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(with_profile.status(), StatusCode::ACCEPTED);
+
+    let crawl_with_profile = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/crawl",
+        r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25}"#,
+    )
+    .await;
+    assert_eq!(crawl_with_profile.status(), StatusCode::ACCEPTED);
+
+    for (path, payload) in [
+        ("/v1/sessions", r#"{"profile":"shop"}"#),
+        (
+            "/v1/scrape",
+            r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25}"#,
+        ),
+        (
+            "/v1/map",
+            r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25,"include_sitemap":false}"#,
+        ),
+    ] {
+        let resp = call_with_token(&srv, ACME_TOKEN, "POST", path, payload).await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "tenant profile must not be forbidden on {path}"
+        );
+        assert_ne!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "tenant profile payload must be valid on {path}"
+        );
+    }
+
+    srv.shutdown(Duration::ZERO).await.unwrap();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+}
+
+#[tokio::test]
+async fn coordinator_lease_carries_tenant_for_profile_isolation() {
     const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let tenants_path =
         std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
@@ -5160,39 +5342,180 @@ async fn named_profiles_are_admin_only_with_tenants() {
         .with_tenants_file(&tenants_path)
         .unwrap();
     let _ = std::fs::remove_file(&tenants_path);
-    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+    let coord = HttpServer::coordinator(cfg).unwrap();
 
-    for (method, path, payload) in [
-        ("POST", "/v1/jobs", r#"{"steps":[{"action":"title"}],"profile":"shop"}"#),
-        ("POST", "/v1/sessions", r#"{"profile":"shop"}"#),
-        ("POST", "/v1/scrape", r#"{"url":"https://example.com/","profile":"shop"}"#),
-        ("POST", "/v1/map", r#"{"url":"https://example.com/","profile":"shop"}"#),
-        ("POST", "/v1/crawl", r#"{"url":"https://example.com/","profile":"shop"}"#),
-        ("GET", "/v1/profiles", ""),
-        ("DELETE", "/v1/profiles/shop", ""),
-    ] {
-        let response = call_with_token(&srv, ACME_TOKEN, method, path, payload).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
-        assert_eq!(body(response).await["error"]["code"], "profiles_admin_only");
-    }
+    let acme_prof_sub = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(acme_prof_sub.status(), StatusCode::ACCEPTED);
+    let acme_prof_id = body(acme_prof_sub).await["id"].as_str().unwrap().to_string();
 
-    // A job without a profile still runs for the tenant.
-    let plain = call_with_token(
-        &srv,
+    let acme_plain_sub = call_with_token(
+        &coord,
         ACME_TOKEN,
         "POST",
         "/v1/jobs",
         r#"{"steps":[{"action":"title"}]}"#,
     )
     .await;
-    assert_eq!(plain.status(), StatusCode::ACCEPTED);
+    assert_eq!(acme_plain_sub.status(), StatusCode::ACCEPTED);
+    let acme_plain_id = body(acme_plain_sub).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    // The admin passes the check and reaches the store, which is not configured here.
-    let admin = call(&srv, "GET", "/v1/profiles", Body::empty()).await;
-    assert_eq!(admin.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body(admin).await["error"]["code"], "profiles_not_configured");
+    let admin_prof_sub = call(
+        &coord,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(admin_prof_sub.status(), StatusCode::ACCEPTED);
+    let admin_prof_id = body(admin_prof_sub).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    srv.shutdown(Duration::ZERO).await.unwrap();
+    // Legacy worker without X-Fluxwright-Capabilities: tenant-profiles cannot lease a
+    // non-default tenant's profile job (preventing fallback to the admin namespace), but
+    // still leases plain tenant jobs and admin profile jobs.
+    let old_lease_resp =
+        call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_lease_resp.status(), StatusCode::OK);
+    let old_jobs = body(old_lease_resp).await["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(old_jobs.len(), 2, "{old_jobs:?}");
+    let acme_plain_leased = old_jobs.iter().find(|j| j["id"] == acme_plain_id).unwrap();
+    assert_eq!(acme_plain_leased["tenant"], "acme");
+    let admin_prof_leased = old_jobs.iter().find(|j| j["id"] == admin_prof_id).unwrap();
+    assert!(
+        admin_prof_leased.get("tenant").is_none(),
+        "{admin_prof_leased}"
+    );
+
+    let old_retry = call(&coord, "POST", "/v1/workers/w_old2/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_retry.status(), StatusCode::OK);
+    assert!(body(old_retry).await["jobs"].as_array().unwrap().is_empty());
+
+    // Capable worker with X-Fluxwright-Capabilities: tenant-profiles leases the tenant profile job.
+    let cap_lease_resp = coord
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workers/w_new/lease")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    cluster::CAPABILITIES_HEADER,
+                    cluster::CAP_TENANT_PROFILES,
+                )
+                .body(Body::from(r#"{"max_jobs":3}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap_lease_resp.status(), StatusCode::OK);
+    let cap_jobs = body(cap_lease_resp).await["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(cap_jobs.len(), 1, "{cap_jobs:?}");
+    assert_eq!(cap_jobs[0]["id"], acme_prof_id);
+    assert_eq!(cap_jobs[0]["tenant"], "acme");
+
+    // Sticky affinity pinned to a legacy worker must not stall a subsequent tenant profile job:
+    // capable workers fail over past the incapable pin, and once re-pinned to a capable online
+    // worker, other capable workers continue to honour the sticky pin.
+    let lease_capable = |worker_id: &str| {
+        let router = coord.router();
+        let uri = format!("/v1/workers/{worker_id}/lease");
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(cluster::CAPABILITIES_HEADER, cluster::CAP_TENANT_PROFILES)
+                        .body(Body::from(r#"{"max_jobs":3}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body(resp).await["jobs"].as_array().unwrap().clone()
+        }
+    };
+
+    let aff_plain = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_plain.status(), StatusCode::ACCEPTED);
+    let aff_plain_id = body(aff_plain).await["id"].as_str().unwrap().to_string();
+
+    let pin_old = call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(pin_old.status(), StatusCode::OK);
+    let pin_old_jobs = body(pin_old).await["jobs"].as_array().unwrap().clone();
+    assert_eq!(pin_old_jobs.len(), 1, "{pin_old_jobs:?}");
+    assert_eq!(pin_old_jobs[0]["id"], aff_plain_id);
+
+    let aff_prof = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop","affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_prof.status(), StatusCode::ACCEPTED);
+    let aff_prof_id = body(aff_prof).await["id"].as_str().unwrap().to_string();
+
+    let old_cannot = call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_cannot.status(), StatusCode::OK);
+    assert!(body(old_cannot).await["jobs"].as_array().unwrap().is_empty());
+
+    let failover_jobs = lease_capable("w_new").await;
+    assert_eq!(failover_jobs.len(), 1, "{failover_jobs:?}");
+    assert_eq!(failover_jobs[0]["id"], aff_prof_id);
+    assert_eq!(failover_jobs[0]["tenant"], "acme");
+
+    let aff_prof_next = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop","affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_prof_next.status(), StatusCode::ACCEPTED);
+    let aff_prof_next_id = body(aff_prof_next).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // w_new2 respects the pin now that online w_new supports tenant profiles.
+    assert!(lease_capable("w_new2").await.is_empty());
+    let pinned_jobs = lease_capable("w_new").await;
+    assert_eq!(pinned_jobs.len(), 1, "{pinned_jobs:?}");
+    assert_eq!(pinned_jobs[0]["id"], aff_prof_next_id);
+    assert_eq!(pinned_jobs[0]["tenant"], "acme");
+
+    coord.shutdown(Duration::ZERO).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -219,6 +219,8 @@ pub struct JobOptions {
     pub record_video: Option<RecordVideoOptions>,
     /// Named persistent profile (loads `storageState` on acquire, saves on clean completion).
     pub profile: Option<String>,
+    /// Optional namespace isolating named profiles on disk (for example a tenant ID).
+    pub profile_namespace: Option<String>,
     /// Persist updated `storageState` back to `profile` on clean completion (default `true`).
     pub persist_profile: bool,
     /// Sticky session affinity key for `EngineConfig::proxy_pool`.
@@ -247,6 +249,7 @@ impl Default for JobOptions {
             record_har: None,
             record_video: None,
             profile: None,
+            profile_namespace: None,
             persist_profile: true,
             proxy_session: None,
         }
@@ -399,6 +402,11 @@ impl JobOptions {
 
     pub fn profile(mut self, name: impl Into<String>) -> Self {
         self.profile = Some(name.into());
+        self
+    }
+
+    pub fn profile_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.profile_namespace = Some(namespace.into());
         self
     }
 

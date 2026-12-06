@@ -1133,9 +1133,6 @@ async fn submit(
     request
         .validate_with(inner.allow_any_url())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?;
-    if request.profile.is_some() {
-        require_profile_admin(&tenant)?;
-    }
     if inner.engine.is_none()
         && request
             .steps
@@ -1274,6 +1271,8 @@ fn enqueue_job(
         let worker_state = weak.clone();
         let req_clone = request.clone();
         let task_trace_ctx = trace_ctx.clone();
+        let profile_namespace =
+            tenants::profile_namespace_for_tenant(&tenant).map(str::to_string);
         let task = tokio::spawn(async move {
             let progress = Arc::new(Mutex::new(ExecutionProgress::default()));
             execute_job(
@@ -1285,6 +1284,7 @@ fn enqueue_job(
                 0,
                 progress,
                 EVIDENCE_GRACE,
+                profile_namespace,
             )
             .await
         });
@@ -1392,6 +1392,7 @@ pub(crate) async fn execute_job(
     progress: Arc<Mutex<ExecutionProgress>>,
     // EVIDENCE_GRACE where the failure evidence is kept (submitted jobs), else zero.
     evidence_grace: Duration,
+    profile_namespace: Option<String>,
 ) -> fluxwright::Result<Vec<Value>> {
     let timeout = Duration::from_millis(request.timeout_ms);
     let priority_label = match request.priority {
@@ -1405,6 +1406,9 @@ pub(crate) async fn execute_job(
         .options()
         .timeout(timeout.saturating_add(evidence_grace));
     options.retries = remaining_retries(request.retries, initial_attempts);
+    if let Some(ns) = profile_namespace {
+        options = options.profile_namespace(ns);
+    }
     let steps = Arc::new(request.steps);
     let attempt_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
@@ -2023,25 +2027,10 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Json<Value> {
     Json(val)
 }
 
-/// Named profiles share one directory and carry no tenant in their names, so a tenant could open
-/// or delete another tenant's saved login. Until profiles are kept per tenant, only the admin uses
-/// them.
-pub(crate) fn require_profile_admin(tenant: &tenants::TenantIdentity) -> Result<(), ApiError> {
-    if tenant.is_admin {
-        return Ok(());
-    }
-    Err(ApiError::new(
-        StatusCode::FORBIDDEN,
-        "profiles_admin_only",
-        "named profiles are shared by all tenants, so only the admin token may use them",
-    ))
-}
-
 async fn list_profiles(
     State(inner): State<Arc<Inner>>,
     tenant: tenants::TenantIdentity,
 ) -> Result<Json<Value>, ApiError> {
-    require_profile_admin(&tenant)?;
     let engine = inner
         .engine
         .as_ref()
@@ -2054,11 +2043,12 @@ async fn list_profiles(
                 "named profiles directory is not configured",
             )
         })?;
+    let namespace = tenant.profile_namespace().map(str::to_string);
     let profiles = tokio::task::spawn_blocking(move || {
         engine
             .profiles()
             .expect("profiles store checked")
-            .list()
+            .list_in(namespace.as_deref())
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "profile_error", e.to_string()))?
@@ -2071,7 +2061,6 @@ async fn delete_profile(
     tenant: tenants::TenantIdentity,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    require_profile_admin(&tenant)?;
     validate_profile_name(&name).map_err(|e| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -2091,12 +2080,13 @@ async fn delete_profile(
                 "named profiles directory is not configured",
             )
         })?;
+    let namespace = tenant.profile_namespace().map(str::to_string);
     let target = name.clone();
     let removed = tokio::task::spawn_blocking(move || {
         engine
             .profiles()
             .expect("profiles store checked")
-            .delete(&target)
+            .delete_in(namespace.as_deref(), &target)
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "profile_error", e.to_string()))?
