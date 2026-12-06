@@ -15,7 +15,7 @@ import zipfile
 
 import pytest
 
-from fluxwright import async_api, sync_api
+from fluxwright import _tracing, async_api, sync_api
 from fluxwright._errors import Error
 from fluxwright._tracing import AsyncTracing as RawAsyncTracing
 from fluxwright.async_api import Locator as AsyncLocator
@@ -207,10 +207,18 @@ def _assert_valid_trace_zip(
                 assert s["viewport"]["width"] > 0 and s["viewport"]["height"] > 0
                 assert isinstance(s["timestamp"], (int, float))
                 assert isinstance(s["collectionTime"], (int, float)) and s["collectionTime"] >= 0
+            befores_by_id = {b["callId"]: b for b in befores}
             for b in befores:
-                assert b["beforeSnapshot"] in snaps_by_name
+                snap_name = b.get("beforeSnapshot")
+                assert snap_name in snaps_by_name, (
+                    f"missing beforeSnapshot for {b.get('apiName')} ({b.get('callId')}): {b}"
+                )
             for a in afters:
-                assert a["afterSnapshot"] in snaps_by_name
+                snap_name = a.get("afterSnapshot")
+                call = befores_by_id.get(a.get("callId"), {})
+                assert snap_name in snaps_by_name, (
+                    f"missing afterSnapshot for {call.get('apiName')} ({a.get('callId')}): {a}"
+                )
         elif expect_snapshots is False:
             assert snap_events == []
             assert all("beforeSnapshot" not in b for b in befores)
@@ -748,8 +756,13 @@ def test_tracing_unit_cross_chunk_isolation_leak_and_multipage_fallback(tmp_path
     asyncio.run(_run())
 
 
-def test_tracing_unit_snapshots_cdp_lifecycle_timeout_and_isolation(tmp_path: Path) -> None:
-    """Unit tests for snapshots-only CDP lifecycle, 500ms timeout swallowing, and cross-chunk snapshot isolation."""
+def test_tracing_unit_snapshots_cdp_lifecycle_timeout_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unit tests for snapshots-only CDP lifecycle, timeout swallowing, transient retry, and cross-chunk isolation."""
+    assert _tracing._SNAPSHOT_TIMEOUT >= 2.0
+    monkeypatch.setattr(_tracing, "_SNAPSHOT_TIMEOUT", 0.15)
+    monkeypatch.setattr(_tracing, "_SNAPSHOT_RETRY_DELAY", 0.01)
 
     class _MockPage:
         def __init__(self, tid: str) -> None:
@@ -826,7 +839,7 @@ def test_tracing_unit_snapshots_cdp_lifecycle_timeout_and_isolation(tmp_path: Pa
         calls1: list[tuple[str, object]] = []
 
         async def _stall() -> dict:
-            await asyncio.sleep(2.0)
+            await asyncio.Event().wait()
             return {}
 
         ctx1 = _MockCtx([p1], lambda _p: _MockCdp(_stall, calls1))
@@ -843,11 +856,59 @@ def test_tracing_unit_snapshots_cdp_lifecycle_timeout_and_isolation(tmp_path: Pa
         assert "Page.enable" not in methods
         assert "Page.startScreencast" not in methods
         assert "Page.stopScreencast" not in methods
-        assert "Runtime.evaluate" in methods
+        # Timeout must not retry: 1 Runtime.evaluate for before + 1 for after.
+        assert methods.count("Runtime.evaluate") == 2
         assert "detach" in methods
         ev1, _ = _assert_valid_trace_zip(z1, expected_title="Timeout", expect_screenshots=False, expect_snapshots=False)
         assert len([e for e in ev1 if e.get("type") == "before"]) == 1
         assert len([e for e in ev1 if e.get("type") == "after"]) == 1
+
+        # 2b. Transient CDP error or momentary null DOM retries once within the snapshot budget.
+        p_retry = _MockPage("t-retry")
+        calls_retry: list[tuple[str, object]] = []
+        eval_attempt = 0
+
+        async def _flaky_eval() -> dict:
+            nonlocal eval_attempt
+            eval_attempt += 1
+            if eval_attempt == 1:
+                raise RuntimeError("Execution context was destroyed")
+            if eval_attempt == 3:
+                return {"result": {"value": None}}
+            return {
+                "result": {
+                    "value": {
+                        "frameUrl": "https://example.test/",
+                        "doctype": "html",
+                        "html": ["HTML", {}, ["BODY", {}]],
+                        "viewport": {"width": 1280, "height": 720},
+                        "collectionTime": 0.5,
+                    }
+                }
+            }
+
+        ctx_retry = _MockCtx([p_retry], lambda _p: _MockCdp(_flaky_eval, calls_retry))
+        tr_retry = RawAsyncTracing(ctx_retry)
+        z_retry = tmp_path / "py-unit-retry.zip"
+        await tr_retry.start(title="Retry", screenshots=False, snapshots=True)
+        res_retry = await tr_retry._run_action(
+            p_retry,
+            "Page",
+            "goto",
+            "page.goto",
+            {"url": "https://example.test/"},
+            lambda: asyncio.sleep(0, result="ok"),
+        )
+        assert res_retry == "ok"
+        await tr_retry.stop(path=z_retry)
+        assert eval_attempt == 4
+        _assert_valid_trace_zip(
+            z_retry,
+            expected_title="Retry",
+            expected_apis=("page.goto",),
+            expect_screenshots=False,
+            expect_snapshots=True,
+        )
 
         # 3. Cross-chunk isolation with snapshots=True must NOT leak after or frame-snapshot into chunk 2.
         p2 = _MockPage("t2")
