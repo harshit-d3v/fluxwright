@@ -83,11 +83,48 @@ export interface PageAssertions {
   toHaveScreenshot(nameOrPath: string | Array<string>, options?: PageToHaveScreenshotOptions): Promise<void>
 }
 
+export interface PollOptions extends ExpectOptions {
+  /** Waits between calls in ms; the last one repeats. Default `[100, 250, 500, 1000]`. */
+  intervals?: number[]
+  /** Printed above the failure message. */
+  message?: string
+}
+
+/** Matchers of `expect.poll(fn)`: each calls `fn` again until it passes or the timeout ends. */
+export interface PollAssertions<T> {
+  readonly not: PollAssertions<T>
+  toBe(expected: T): Promise<void>
+  toEqual(expected: unknown): Promise<void>
+  toStrictEqual(expected: unknown): Promise<void>
+  toContain(expected: unknown): Promise<void>
+  toMatch(expected: string | RegExp): Promise<void>
+  toBeTruthy(): Promise<void>
+  toBeFalsy(): Promise<void>
+  toBeNull(): Promise<void>
+  toBeUndefined(): Promise<void>
+  toBeDefined(): Promise<void>
+  toBeGreaterThan(expected: number): Promise<void>
+  toBeGreaterThanOrEqual(expected: number): Promise<void>
+  toBeLessThan(expected: number): Promise<void>
+  toBeLessThanOrEqual(expected: number): Promise<void>
+  toBeCloseTo(expected: number, numDigits?: number): Promise<void>
+  toHaveLength(expected: number): Promise<void>
+}
+
+/** Calls `fn` (sync or async) until the chained matcher passes; errors it throws are retried. */
+export type ExpectPoll = <T>(fn: () => T | Promise<T>, options?: PollOptions) => PollAssertions<Awaited<T>>
+
+export interface SoftExpect {
+  (page: Page): PageAssertions
+  (locator: Locator): LocatorAssertions
+  poll: ExpectPoll
+}
+
 export interface Expect {
   (page: Page): PageAssertions
   (locator: Locator): LocatorAssertions
-  soft(page: Page): PageAssertions
-  soft(locator: Locator): LocatorAssertions
+  readonly soft: SoftExpect
+  poll: ExpectPoll
   configure(options: ExpectOptions): Expect
 }
 

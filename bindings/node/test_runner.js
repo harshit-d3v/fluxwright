@@ -267,6 +267,8 @@ function wrapExpect(baseExpect) {
     return new ValueAssertions(target, false, recordSoftValueError)
   }
 
+  expect.poll = baseExpect.poll
+  expect.soft.poll = baseExpect.soft.poll
   expect.configure = (options) => wrapExpect(baseExpect.configure(options))
   return expect
 }

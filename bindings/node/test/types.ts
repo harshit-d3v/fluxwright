@@ -10,6 +10,7 @@ import fluxwright, {
   type ManagedSession,
   type MapResponse,
   type PageAssertions,
+  type PollAssertions,
   type RecordVideoOptions,
   type ScrapeResponse,
   type StorageState,
@@ -332,6 +333,15 @@ export async function typed(): Promise<void> {
   await expect.soft(page).toHaveTitle('Home')
   await expect.soft(item).toBeVisible()
   await softExpect.soft(page).toHaveURL(/example\.com/)
+  const polled: PollAssertions<number> = expect.poll(async () => 200, { timeout: 1_000, intervals: [50, 100], message: 'status' })
+  await polled.toBe(200)
+  await polled.not.toBeGreaterThan(500)
+  await expect.soft.poll(() => 'ok').toEqual('ok')
+  await softExpect.poll(() => [1, 2]).toContain(2)
+  // @ts-expect-error toBe takes the polled value's type
+  await expect.poll(() => 200).toBe('200')
+  // @ts-expect-error intervals are numbers of ms
+  expect.poll(() => 1, { intervals: ['100'] })
   // @ts-expect-error toBeVisible is only on LocatorAssertions, not PageAssertions
   await expect(page).toBeVisible()
   // @ts-expect-error toHaveURL is only on PageAssertions, not LocatorAssertions
@@ -434,6 +444,9 @@ export function typedRunner(): void {
       runnerExpect.soft(1 + 1).toBe(2)
       runnerExpect(1 + 1).toBe(2)
       runnerExpect(['a', 'b']).toContain('a')
+      await runnerExpect.poll(async () => page.url()).toMatch(/example/)
+      await runnerExpect.soft.poll(() => ['a']).toHaveLength(1)
+      await runnerExpect.configure({ timeout: 500 }).poll(() => 1).not.toBe(2)
       await runnerExpect.configure({ timeout: 500 })(page).toHaveURL(/example/)
       // @ts-expect-error toBeVisible is only on LocatorAssertions, not PageAssertions
       await runnerExpect(page).toBeVisible()
