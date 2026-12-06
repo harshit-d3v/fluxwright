@@ -70,7 +70,7 @@ impl TenantIdentity {
         if self.is_admin {
             None
         } else {
-            Some(self.id.as_str())
+            profile_namespace_for_tenant(&self.id)
         }
     }
 
@@ -132,14 +132,18 @@ pub(crate) struct TenantRegistry {
     state: Mutex<HashMap<String, TenantRuntime>>,
 }
 
+/// Maps a stored tenant label (`DEFAULT_TENANT` or a validated tenant ID) to its
+/// profile namespace (`None` for admin/default root, `Some(id)` for a tenant subdirectory).
+pub(crate) fn profile_namespace_for_tenant(tenant_id: &str) -> Option<&str> {
+    if tenant_id == DEFAULT_TENANT {
+        None
+    } else {
+        Some(tenant_id)
+    }
+}
+
 fn is_valid_tenant_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id != DEFAULT_TENANT
-        && !id.starts_with('.')
-        && !id.ends_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    fluxwright::validate_profile_namespace(id).is_ok() && !id.eq_ignore_ascii_case(DEFAULT_TENANT)
 }
 
 pub(crate) fn validate_tenants(
@@ -151,18 +155,18 @@ pub(crate) fn validate_tenants(
             "at most {MAX_TENANTS} tenants are supported"
         )));
     }
-    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(tenants.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(tenants.len());
     let mut seen_tokens: Vec<&[u8]> = Vec::with_capacity(tenants.len());
     for cfg in tenants {
         if !is_valid_tenant_id(&cfg.id) {
             return Err(ConfigError::InvalidTenants(format!(
-                "invalid tenant id '{}': must be 1-64 ASCII [A-Za-z0-9._-] without leading or trailing '.' and not '{DEFAULT_TENANT}'",
+                "invalid tenant id '{}': must be 1-64 ASCII [A-Za-z0-9._-] without leading or trailing '.', not a reserved device name, and not '{DEFAULT_TENANT}'",
                 cfg.id
             )));
         }
-        if !seen_ids.insert(cfg.id.as_str()) {
+        if !seen_ids.insert(cfg.id.to_ascii_lowercase()) {
             return Err(ConfigError::InvalidTenants(format!(
-                "duplicate tenant id '{}'",
+                "duplicate tenant id '{}' (tenant ids are matched case-insensitively)",
                 cfg.id
             )));
         }
@@ -415,12 +419,18 @@ mod tests {
         for bad_id in [
             "",
             "default",
+            "DEFAULT",
+            "Default",
             ".",
             "..",
             ".acme",
             "acme.",
             "bad id",
             "bad/id",
+            "nul",
+            "NUL",
+            "con.1",
+            "COM1",
             &"a".repeat(65),
         ] {
             let cfg = vec![TenantConfig {
@@ -430,6 +440,30 @@ mod tests {
                 rate_limit_per_min: None,
             }];
             assert!(validate_tenants(&cfg, ADMIN.as_bytes()).is_err(), "{bad_id}");
+        }
+
+        // Case-insensitive duplicate tenant IDs rejected (isolates case-insensitive filesystems).
+        match validate_tenants(
+            &[
+                TenantConfig {
+                    id: "Acme".into(),
+                    token: TENANT_A.into(),
+                    max_concurrent_jobs: None,
+                    rate_limit_per_min: None,
+                },
+                TenantConfig {
+                    id: "acme".into(),
+                    token: TENANT_B.into(),
+                    max_concurrent_jobs: None,
+                    rate_limit_per_min: None,
+                },
+            ],
+            ADMIN.as_bytes(),
+        ) {
+            Err(ConfigError::InvalidTenants(msg)) => {
+                assert!(msg.contains("case-insensitively"), "{msg}");
+            }
+            other => panic!("expected case-insensitive duplicate error, got {other:?}"),
         }
 
         // Duplicate admin token rejected

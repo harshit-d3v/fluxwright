@@ -35,9 +35,21 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
 /// Validates a profile namespace / tenant identifier (`1..=64` ASCII `[A-Za-z0-9._-]`,
 /// without leading or trailing `.`), rejecting path separators, traversal segments,
-/// whitespace, and Windows trailing-dot aliasing.
+/// whitespace, Windows trailing-dot aliasing, and Windows reserved device names.
 pub fn validate_profile_namespace(namespace: &str) -> Result<()> {
     if namespace.is_empty() || namespace.len() > MAX_PROFILE_NAMESPACE_LEN {
         return Err(Error::Other(format!(
@@ -55,6 +67,11 @@ pub fn validate_profile_namespace(namespace: &str) -> Result<()> {
     {
         return Err(Error::Other(
             "profile namespace may only contain ASCII letters, digits, '.', '_' and '-'".into(),
+        ));
+    }
+    if is_windows_reserved_name(namespace) {
+        return Err(Error::Other(
+            "profile namespace must not be a reserved Windows device name".into(),
         ));
     }
     Ok(())
@@ -365,7 +382,14 @@ mod tests {
 
     #[test]
     fn validates_profile_namespaces_strictly() {
-        for ok in ["acme", "acme-1.prod_a", "A", &"x".repeat(64)] {
+        for ok in [
+            "acme",
+            "acme-1.prod_a",
+            "A",
+            "console",
+            "null",
+            &"x".repeat(64),
+        ] {
             assert!(validate_profile_namespace(ok).is_ok(), "{ok}");
         }
         for bad in [
@@ -379,6 +403,11 @@ mod tests {
             "a\\b",
             "has space",
             "é",
+            "nul",
+            "NUL",
+            "con.txt",
+            "COM1",
+            "lpt9",
             &"x".repeat(65),
         ] {
             assert!(validate_profile_namespace(bad).is_err(), "{bad:?}");

@@ -1271,7 +1271,8 @@ fn enqueue_job(
         let worker_state = weak.clone();
         let req_clone = request.clone();
         let task_trace_ctx = trace_ctx.clone();
-        let profile_namespace = profile_namespace_for_tenant(&tenant).map(str::to_string);
+        let profile_namespace =
+            tenants::profile_namespace_for_tenant(&tenant).map(str::to_string);
         let task = tokio::spawn(async move {
             let progress = Arc::new(Mutex::new(ExecutionProgress::default()));
             execute_job(
@@ -2024,14 +2025,6 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Json<Value> {
         );
     }
     Json(val)
-}
-
-pub(crate) fn profile_namespace_for_tenant(tenant: &str) -> Option<&str> {
-    if tenant == tenants::DEFAULT_TENANT {
-        None
-    } else {
-        Some(tenant)
-    }
 }
 
 async fn list_profiles(

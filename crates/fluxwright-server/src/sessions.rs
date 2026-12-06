@@ -2221,7 +2221,8 @@ fn spawn_session_reaper(
         if session.persist_profile {
             if let Some(profile_name) = session.profile.clone() {
                 let profile_namespace =
-                    crate::profile_namespace_for_tenant(&session.tenant).map(str::to_string);
+                    crate::tenants::profile_namespace_for_tenant(&session.tenant)
+                        .map(str::to_string);
                 persist_session_profile(&engine, &session.lease, profile_namespace, profile_name)
                     .await;
             }

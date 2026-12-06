@@ -5214,6 +5214,7 @@ async fn per_tenant_named_profiles_are_isolated_and_allowed() {
 
     let engine = BrowserEngine::builder()
         .source(Arc::new(NeverStarts))
+        .acquire_timeout(Duration::from_millis(25))
         .profiles_dir(&profiles_dir)
         .build()
         .await
@@ -5276,7 +5277,8 @@ async fn per_tenant_named_profiles_are_isolated_and_allowed() {
     );
     assert_eq!(list_for(TOKEN).await[0]["cookies"], 1);
 
-    // Tenant job submission with a profile is accepted (no longer 403 profiles_admin_only).
+    // Tenant requests with a named profile are accepted/routed (no longer 403 profiles_admin_only)
+    // across jobs, sessions, scrape, map, and crawl.
     let with_profile = call_with_token(
         &srv,
         ACME_TOKEN,
@@ -5286,6 +5288,35 @@ async fn per_tenant_named_profiles_are_isolated_and_allowed() {
     )
     .await;
     assert_eq!(with_profile.status(), StatusCode::ACCEPTED);
+
+    let crawl_with_profile = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/crawl",
+        r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25}"#,
+    )
+    .await;
+    assert_eq!(crawl_with_profile.status(), StatusCode::ACCEPTED);
+
+    for (path, payload) in [
+        ("/v1/sessions", r#"{"profile":"shop"}"#),
+        (
+            "/v1/scrape",
+            r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25}"#,
+        ),
+        (
+            "/v1/map",
+            r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25,"include_sitemap":false}"#,
+        ),
+    ] {
+        let resp = call_with_token(&srv, ACME_TOKEN, "POST", path, payload).await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "tenant profile must not be forbidden on {path}"
+        );
+    }
 
     srv.shutdown(Duration::ZERO).await.unwrap();
     let _ = std::fs::remove_dir_all(&profiles_dir);
@@ -5308,7 +5339,7 @@ async fn coordinator_lease_carries_tenant_for_profile_isolation() {
     let _ = std::fs::remove_file(&tenants_path);
     let coord = HttpServer::coordinator(cfg).unwrap();
 
-    let acme_sub = call_with_token(
+    let acme_prof_sub = call_with_token(
         &coord,
         ACME_TOKEN,
         "POST",
@@ -5316,29 +5347,85 @@ async fn coordinator_lease_carries_tenant_for_profile_isolation() {
         r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
     )
     .await;
-    assert_eq!(acme_sub.status(), StatusCode::ACCEPTED);
-    let acme_id = body(acme_sub).await["id"].as_str().unwrap().to_string();
+    assert_eq!(acme_prof_sub.status(), StatusCode::ACCEPTED);
+    let acme_prof_id = body(acme_prof_sub).await["id"].as_str().unwrap().to_string();
 
-    let admin_sub = call(
+    let acme_plain_sub = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(acme_plain_sub.status(), StatusCode::ACCEPTED);
+    let acme_plain_id = body(acme_plain_sub).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let admin_prof_sub = call(
         &coord,
         "POST",
         "/v1/jobs",
         r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
     )
     .await;
-    assert_eq!(admin_sub.status(), StatusCode::ACCEPTED);
-    let admin_id = body(admin_sub).await["id"].as_str().unwrap().to_string();
+    assert_eq!(admin_prof_sub.status(), StatusCode::ACCEPTED);
+    let admin_prof_id = body(admin_prof_sub).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let lease_resp = call(&coord, "POST", "/v1/workers/w1/lease", r#"{"max_jobs":2}"#).await;
-    assert_eq!(lease_resp.status(), StatusCode::OK);
-    let leased = body(lease_resp).await;
-    let jobs = leased["jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 2);
+    // Legacy worker without X-Fluxwright-Capabilities: tenant-profiles cannot lease a
+    // non-default tenant's profile job (preventing fallback to the admin namespace), but
+    // still leases plain tenant jobs and admin profile jobs.
+    let old_lease_resp =
+        call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_lease_resp.status(), StatusCode::OK);
+    let old_jobs = body(old_lease_resp).await["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(old_jobs.len(), 2, "{old_jobs:?}");
+    let acme_plain_leased = old_jobs.iter().find(|j| j["id"] == acme_plain_id).unwrap();
+    assert_eq!(acme_plain_leased["tenant"], "acme");
+    let admin_prof_leased = old_jobs.iter().find(|j| j["id"] == admin_prof_id).unwrap();
+    assert!(
+        admin_prof_leased.get("tenant").is_none(),
+        "{admin_prof_leased}"
+    );
 
-    let acme_leased = jobs.iter().find(|j| j["id"] == acme_id).unwrap();
-    assert_eq!(acme_leased["tenant"], "acme");
-    let admin_leased = jobs.iter().find(|j| j["id"] == admin_id).unwrap();
-    assert!(admin_leased.get("tenant").is_none(), "{admin_leased}");
+    let old_retry = call(&coord, "POST", "/v1/workers/w_old2/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_retry.status(), StatusCode::OK);
+    assert!(body(old_retry).await["jobs"].as_array().unwrap().is_empty());
+
+    // Capable worker with X-Fluxwright-Capabilities: tenant-profiles leases the tenant profile job.
+    let cap_lease_resp = coord
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workers/w_new/lease")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    cluster::CAPABILITIES_HEADER,
+                    cluster::CAP_TENANT_PROFILES,
+                )
+                .body(Body::from(r#"{"max_jobs":3}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap_lease_resp.status(), StatusCode::OK);
+    let cap_jobs = body(cap_lease_resp).await["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(cap_jobs.len(), 1, "{cap_jobs:?}");
+    assert_eq!(cap_jobs[0]["id"], acme_prof_id);
+    assert_eq!(cap_jobs[0]["tenant"], "acme");
 
     coord.shutdown(Duration::ZERO).await.unwrap();
 }
