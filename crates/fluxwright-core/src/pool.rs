@@ -23,7 +23,7 @@ use crate::expect::resolve_url;
 use crate::hosts::{HostLimits, HostSlot};
 use crate::metrics::{Counters, MetricsSnapshot};
 use crate::process::{current_process_rss_bytes, process_tree_memory_map};
-use crate::profiles::{validate_profile_name, ProfileStore};
+use crate::profiles::{validate_profile_name, validate_profile_namespace, ProfileStore};
 use crate::proxies::{ProxyLease, ProxyPool};
 use crate::source::BrowserSource;
 use crate::tracing_rec::{ContextTracing, Tracing};
@@ -144,7 +144,7 @@ struct ContextGuard {
     record_video: std::sync::Mutex<Option<RecordVideoOptions>>,
     video_recorders: std::sync::Mutex<Vec<VideoRecorder>>,
     proxy_lease: std::sync::Mutex<Option<ProxyLease>>,
-    profile_target: std::sync::Mutex<Option<(Arc<ProfileStore>, String)>>,
+    profile_target: std::sync::Mutex<Option<(Arc<ProfileStore>, Option<String>, String)>>,
     tracing: Arc<ContextTracing>,
     runtime: tokio::runtime::Handle,
     failed: AtomicBool,
@@ -556,13 +556,17 @@ impl Engine {
     async fn acquire_context_inner(&self, opts: &JobOptions, eager_page: bool) -> Result<ContextLease> {
         let loaded_profile_state = if let Some(ref profile_name) = opts.profile {
             validate_profile_name(profile_name)?;
+            if let Some(ref ns) = opts.profile_namespace {
+                validate_profile_namespace(ns)?;
+            }
             let Some(store) = self.inner.profiles.as_ref() else {
                 return Err(Error::Other("profiles_dir is not configured".into()));
             };
             if opts.storage_state.is_none() {
                 let store = Arc::clone(store);
+                let namespace = opts.profile_namespace.clone();
                 let name = profile_name.clone();
-                tokio::task::spawn_blocking(move || store.load(&name))
+                tokio::task::spawn_blocking(move || store.load_in(namespace.as_deref(), &name))
                     .await
                     .map_err(|e| Error::Other(e.to_string()))??
             } else {
@@ -604,8 +608,11 @@ impl Engine {
         }
         if let (Some(profile_name), Some(store)) = (&opts.profile, &self.inner.profiles) {
             if opts.persist_profile {
-                *guard.profile_target.lock().unwrap() =
-                    Some((Arc::clone(store), profile_name.clone()));
+                *guard.profile_target.lock().unwrap() = Some((
+                    Arc::clone(store),
+                    opts.profile_namespace.clone(),
+                    profile_name.clone(),
+                ));
             }
         }
         let effective_storage_state = opts
@@ -3888,14 +3895,15 @@ impl PageLease {
 
     /// Persists current `storageState` to the job's named profile once, if configured.
     pub async fn save_profile(&self) -> Result<()> {
-        let Some((store, name)) = self.context.profile_target.lock().unwrap().take() else {
+        let Some((store, namespace, name)) = self.context.profile_target.lock().unwrap().take()
+        else {
             return Ok(());
         };
         if self.is_closed() {
             return Ok(());
         }
         let state = self.storage_state().await?;
-        tokio::task::spawn_blocking(move || store.save(&name, &state))
+        tokio::task::spawn_blocking(move || store.save_in(namespace.as_deref(), &name, &state))
             .await
             .map_err(|e| Error::Other(e.to_string()))??;
         Ok(())

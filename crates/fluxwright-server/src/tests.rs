@@ -5143,10 +5143,156 @@ async fn call_with_token(
         .unwrap()
 }
 
-/// Named profiles share one directory with no tenant in their names, so tenant tokens may not
-/// use, list or delete them; the admin token passes the check.
+/// Named profiles are isolated per tenant under `<profiles-dir>/tenants/<tenant-id>/`
+/// (and `<profiles-dir>/` for the admin token), so each tenant can read, run, and delete only its own profiles.
 #[tokio::test]
-async fn named_profiles_are_admin_only_with_tenants() {
+async fn per_tenant_named_profiles_are_isolated_and_allowed() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([
+            { "id": "acme", "token": ACME_TOKEN },
+            { "id": "beta", "token": BETA_TOKEN }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let cfg_unconfigured = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let unconfigured = HttpServer::new(idle_engine().await, cfg_unconfigured).unwrap();
+    let unconf_resp =
+        call_with_token(&unconfigured, ACME_TOKEN, "GET", "/v1/profiles", Body::empty()).await;
+    assert_eq!(unconf_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body(unconf_resp).await["error"]["code"],
+        "profiles_not_configured"
+    );
+    unconfigured.shutdown(Duration::ZERO).await.unwrap();
+
+    let profiles_dir =
+        std::env::temp_dir().join(format!("fluxwright-tenant-prof-{}", Uuid::new_v4()));
+    let make_cookies = |n: usize| -> fluxwright::StorageState {
+        let cookies = (0..n)
+            .map(|i| fluxwright::Cookie {
+                name: format!("c{i}"),
+                value: format!("v{i}"),
+                domain: "example.com".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: false,
+                secure: false,
+                same_site: "Lax".into(),
+                partition_key: None,
+                cross_site_ancestor: None,
+            })
+            .collect();
+        fluxwright::StorageState {
+            cookies,
+            origins: Vec::new(),
+        }
+    };
+    let store = fluxwright::ProfileStore::new(&profiles_dir);
+    store.save_in(None, "shop", &make_cookies(1)).unwrap();
+    store
+        .save_in(Some("acme"), "shop", &make_cookies(2))
+        .unwrap();
+    store
+        .save_in(Some("acme"), "acme_only", &make_cookies(1))
+        .unwrap();
+    store
+        .save_in(Some("beta"), "shop", &make_cookies(3))
+        .unwrap();
+    store
+        .save_in(Some("beta"), "beta_only", &make_cookies(1))
+        .unwrap();
+
+    let engine = BrowserEngine::builder()
+        .source(Arc::new(NeverStarts))
+        .profiles_dir(&profiles_dir)
+        .build()
+        .await
+        .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(engine, cfg).unwrap();
+
+    let list_for = |tok: &'static str| {
+        let srv = &srv;
+        async move {
+            let resp = call_with_token(srv, tok, "GET", "/v1/profiles", Body::empty()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body(resp).await["profiles"].as_array().unwrap().clone()
+        }
+    };
+
+    let acme_list = list_for(ACME_TOKEN).await;
+    assert_eq!(acme_list.len(), 2, "{acme_list:?}");
+    let acme_shop = acme_list.iter().find(|p| p["name"] == "shop").unwrap();
+    assert_eq!(acme_shop["cookies"], 2);
+    assert!(acme_list.iter().any(|p| p["name"] == "acme_only"));
+
+    let beta_list = list_for(BETA_TOKEN).await;
+    assert_eq!(beta_list.len(), 2, "{beta_list:?}");
+    let beta_shop = beta_list.iter().find(|p| p["name"] == "shop").unwrap();
+    assert_eq!(beta_shop["cookies"], 3);
+    assert!(beta_list.iter().any(|p| p["name"] == "beta_only"));
+
+    let admin_list = list_for(TOKEN).await;
+    assert_eq!(admin_list.len(), 1, "{admin_list:?}");
+    assert_eq!(admin_list[0]["name"], "shop");
+    assert_eq!(admin_list[0]["cookies"], 1);
+
+    // Tenant cannot delete another tenant's profile.
+    let cross_del =
+        call_with_token(&srv, ACME_TOKEN, "DELETE", "/v1/profiles/beta_only", Body::empty()).await;
+    assert_eq!(cross_del.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(cross_del).await["error"]["code"], "profile_not_found");
+
+    // Deleting acme's "shop" leaves beta's and admin's "shop" intact.
+    let acme_del =
+        call_with_token(&srv, ACME_TOKEN, "DELETE", "/v1/profiles/shop", Body::empty()).await;
+    assert_eq!(acme_del.status(), StatusCode::OK);
+    assert_eq!(body(acme_del).await["deleted"], true);
+
+    let acme_after = list_for(ACME_TOKEN).await;
+    assert_eq!(acme_after.len(), 1);
+    assert_eq!(acme_after[0]["name"], "acme_only");
+    assert_eq!(
+        list_for(BETA_TOKEN)
+            .await
+            .iter()
+            .find(|p| p["name"] == "shop")
+            .unwrap()["cookies"],
+        3
+    );
+    assert_eq!(list_for(TOKEN).await[0]["cookies"], 1);
+
+    // Tenant job submission with a profile is accepted (no longer 403 profiles_admin_only).
+    let with_profile = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(with_profile.status(), StatusCode::ACCEPTED);
+
+    srv.shutdown(Duration::ZERO).await.unwrap();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+}
+
+#[tokio::test]
+async fn coordinator_lease_carries_tenant_for_profile_isolation() {
     const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let tenants_path =
         std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
@@ -5160,39 +5306,41 @@ async fn named_profiles_are_admin_only_with_tenants() {
         .with_tenants_file(&tenants_path)
         .unwrap();
     let _ = std::fs::remove_file(&tenants_path);
-    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+    let coord = HttpServer::coordinator(cfg).unwrap();
 
-    for (method, path, payload) in [
-        ("POST", "/v1/jobs", r#"{"steps":[{"action":"title"}],"profile":"shop"}"#),
-        ("POST", "/v1/sessions", r#"{"profile":"shop"}"#),
-        ("POST", "/v1/scrape", r#"{"url":"https://example.com/","profile":"shop"}"#),
-        ("POST", "/v1/map", r#"{"url":"https://example.com/","profile":"shop"}"#),
-        ("POST", "/v1/crawl", r#"{"url":"https://example.com/","profile":"shop"}"#),
-        ("GET", "/v1/profiles", ""),
-        ("DELETE", "/v1/profiles/shop", ""),
-    ] {
-        let response = call_with_token(&srv, ACME_TOKEN, method, path, payload).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
-        assert_eq!(body(response).await["error"]["code"], "profiles_admin_only");
-    }
-
-    // A job without a profile still runs for the tenant.
-    let plain = call_with_token(
-        &srv,
+    let acme_sub = call_with_token(
+        &coord,
         ACME_TOKEN,
         "POST",
         "/v1/jobs",
-        r#"{"steps":[{"action":"title"}]}"#,
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
     )
     .await;
-    assert_eq!(plain.status(), StatusCode::ACCEPTED);
+    assert_eq!(acme_sub.status(), StatusCode::ACCEPTED);
+    let acme_id = body(acme_sub).await["id"].as_str().unwrap().to_string();
 
-    // The admin passes the check and reaches the store, which is not configured here.
-    let admin = call(&srv, "GET", "/v1/profiles", Body::empty()).await;
-    assert_eq!(admin.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body(admin).await["error"]["code"], "profiles_not_configured");
+    let admin_sub = call(
+        &coord,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(admin_sub.status(), StatusCode::ACCEPTED);
+    let admin_id = body(admin_sub).await["id"].as_str().unwrap().to_string();
 
-    srv.shutdown(Duration::ZERO).await.unwrap();
+    let lease_resp = call(&coord, "POST", "/v1/workers/w1/lease", r#"{"max_jobs":2}"#).await;
+    assert_eq!(lease_resp.status(), StatusCode::OK);
+    let leased = body(lease_resp).await;
+    let jobs = leased["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+
+    let acme_leased = jobs.iter().find(|j| j["id"] == acme_id).unwrap();
+    assert_eq!(acme_leased["tenant"], "acme");
+    let admin_leased = jobs.iter().find(|j| j["id"] == admin_id).unwrap();
+    assert!(admin_leased.get("tenant").is_none(), "{admin_leased}");
+
+    coord.shutdown(Duration::ZERO).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

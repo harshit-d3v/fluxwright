@@ -64,6 +64,16 @@ impl TenantIdentity {
         self.is_admin || self.id == owner
     }
 
+    /// Returns `None` for the admin token (root `<profiles-dir>/`) and `Some(tenant_id)`
+    /// for non-admin tenants (`<profiles-dir>/tenants/<tenant_id>/`).
+    pub(crate) fn profile_namespace(&self) -> Option<&str> {
+        if self.is_admin {
+            None
+        } else {
+            Some(self.id.as_str())
+        }
+    }
+
     /// For fleet-wide routes (workers, proxies): a tenant token gets the same 404 as an unknown
     /// route, so the route itself is not revealed.
     pub(crate) fn require_admin(&self) -> Result<(), crate::ApiError> {
@@ -125,6 +135,8 @@ pub(crate) struct TenantRegistry {
 fn is_valid_tenant_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id != DEFAULT_TENANT
+        && !id.starts_with('.')
+        && !id.ends_with('.')
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -144,7 +156,7 @@ pub(crate) fn validate_tenants(
     for cfg in tenants {
         if !is_valid_tenant_id(&cfg.id) {
             return Err(ConfigError::InvalidTenants(format!(
-                "invalid tenant id '{}': must be 1-64 ASCII [A-Za-z0-9._-] and not '{DEFAULT_TENANT}'",
+                "invalid tenant id '{}': must be 1-64 ASCII [A-Za-z0-9._-] without leading or trailing '.' and not '{DEFAULT_TENANT}'",
                 cfg.id
             )));
         }
@@ -400,7 +412,17 @@ mod tests {
         ];
         assert!(validate_tenants(&good, ADMIN.as_bytes()).is_ok());
 
-        for bad_id in ["", "default", "bad id", "bad/id", &"a".repeat(65)] {
+        for bad_id in [
+            "",
+            "default",
+            ".",
+            "..",
+            ".acme",
+            "acme.",
+            "bad id",
+            "bad/id",
+            &"a".repeat(65),
+        ] {
             let cfg = vec![TenantConfig {
                 id: bad_id.into(),
                 token: TENANT_A.into(),

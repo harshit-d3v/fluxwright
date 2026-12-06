@@ -1050,9 +1050,6 @@ pub(crate) async fn create_session(
     };
     req.validate()
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?;
-    if req.profile.is_some() {
-        crate::require_profile_admin(&tenant)?;
-    }
 
     let validated_cdp_endpoint = match req.cdp_endpoint.as_deref() {
         Some(raw) => {
@@ -1097,7 +1094,10 @@ pub(crate) async fn create_session(
         )
     })?;
 
-    let opts = req.job_options();
+    let mut opts = req.job_options();
+    if let Some(ns) = tenant.profile_namespace() {
+        opts = opts.profile_namespace(ns);
+    }
     let is_byob = validated_cdp_endpoint.is_some();
     let (byob_engine, active_engine) = if let Some(endpoint) = validated_cdp_endpoint {
         let mut builder = BrowserEngine::builder()
@@ -2220,7 +2220,10 @@ fn spawn_session_reaper(
         let _ = session.close_tx.send(true);
         if session.persist_profile {
             if let Some(profile_name) = session.profile.clone() {
-                persist_session_profile(&engine, &session.lease, profile_name).await;
+                let profile_namespace =
+                    crate::profile_namespace_for_tenant(&session.tenant).map(str::to_string);
+                persist_session_profile(&engine, &session.lease, profile_namespace, profile_name)
+                    .await;
             }
         }
         teardown_gateway_state(&conn, &session.state, &session.lease, &session.policy).await;
@@ -2240,6 +2243,7 @@ fn spawn_session_reaper(
 async fn persist_session_profile(
     engine: &BrowserEngine,
     lease: &ContextLease,
+    profile_namespace: Option<String>,
     profile_name: String,
 ) {
     if engine.profiles().is_none() || lease.is_closed() {
@@ -2254,13 +2258,13 @@ async fn persist_session_profile(
             return;
         };
         let origins = store
-            .load(&profile_name)
+            .load_in(profile_namespace.as_deref(), &profile_name)
             .ok()
             .flatten()
             .map(|s| s.origins)
             .unwrap_or_default();
         let state = StorageState { cookies, origins };
-        let _ = store.save(&profile_name, &state);
+        let _ = store.save_in(profile_namespace.as_deref(), &profile_name, &state);
     })
     .await;
 }

@@ -12,8 +12,9 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-async fn request(
+async fn request_with_token(
     server: &HttpServer,
+    token: &str,
     method: &str,
     path: &str,
     payload: Value,
@@ -24,7 +25,7 @@ async fn request(
             Request::builder()
                 .method(method)
                 .uri(path)
-                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(payload.to_string()))
                 .unwrap(),
@@ -38,17 +39,36 @@ async fn request(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-async fn submit(server: &HttpServer, payload: Value) -> Job {
-    let (status, body) = request(server, "POST", "/v1/jobs", payload).await;
+async fn request(
+    server: &HttpServer,
+    method: &str,
+    path: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
+    request_with_token(server, TOKEN, method, path, payload).await
+}
+
+async fn submit_with_token(server: &HttpServer, token: &str, payload: Value) -> Job {
+    let (status, body) = request_with_token(server, token, "POST", "/v1/jobs", payload).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     serde_json::from_value(body).unwrap()
 }
 
-async fn finish(server: &HttpServer, job: Job) -> Job {
+async fn submit(server: &HttpServer, payload: Value) -> Job {
+    submit_with_token(server, TOKEN, payload).await
+}
+
+async fn finish_with_token(server: &HttpServer, token: &str, job: Job) -> Job {
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            let (status, body) =
-                request(server, "GET", &format!("/v1/jobs/{}", job.id), Value::Null).await;
+            let (status, body) = request_with_token(
+                server,
+                token,
+                "GET",
+                &format!("/v1/jobs/{}", job.id),
+                Value::Null,
+            )
+            .await;
             assert_eq!(status, StatusCode::OK);
             let job: Job = serde_json::from_value(body).unwrap();
             if matches!(
@@ -62,6 +82,10 @@ async fn finish(server: &HttpServer, job: Job) -> Job {
     })
     .await
     .expect("job finished")
+}
+
+async fn finish(server: &HttpServer, job: Job) -> Job {
+    finish_with_token(server, TOKEN, job).await
 }
 
 /// A Chrome to connect to over CDP, as a remote browser is.
@@ -1675,6 +1699,113 @@ async fn persists_named_profile_across_http_jobs() {
     let (st_list2, list_body2) = request(&server, "GET", "/v1/profiles", Value::Null).await;
     assert_eq!(st_list2, StatusCode::OK);
     assert_eq!(list_body2["profiles"], json!([]));
+
+    server.shutdown(Duration::ZERO).await.unwrap();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn per_tenant_named_profiles_isolate_cookies_and_storage_across_jobs() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    let profiles_dir =
+        std::env::temp_dir().join(format!("fluxwright-http-tenant-prof-{}", uuid::Uuid::new_v4()));
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-http-tenants-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([
+            { "id": "acme", "token": ACME_TOKEN },
+            { "id": "beta", "token": BETA_TOKEN }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = BrowserEngine::builder()
+        .max_browsers(1)
+        .max_contexts_per_browser(1)
+        .memory_ceiling_mb(16_384)
+        .acquire_timeout(Duration::from_secs(60))
+        .profiles_dir(&profiles_dir)
+        .build()
+        .await
+        .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let server = HttpServer::new(engine, cfg).unwrap();
+
+    for (tok, who) in [(ACME_TOKEN, "acme"), (BETA_TOKEN, "beta"), (TOKEN, "admin")] {
+        let job = submit_with_token(
+            &server,
+            tok,
+            json!({
+                "profile": "shared_shop",
+                "steps": [
+                    { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                    { "action": "evaluate", "expression": format!("document.cookie = 'who={who}; Path=/'; localStorage.setItem('who', '{who}'); 'set'") }
+                ]
+            }),
+        )
+        .await;
+        let done = finish_with_token(&server, tok, job).await;
+        assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    }
+
+    assert!(profiles_dir.join("shared_shop.json").is_file());
+    assert!(profiles_dir
+        .join("tenants")
+        .join("acme")
+        .join("shared_shop.json")
+        .is_file());
+    assert!(profiles_dir
+        .join("tenants")
+        .join("beta")
+        .join("shared_shop.json")
+        .is_file());
+
+    for (tok, who) in [(ACME_TOKEN, "acme"), (BETA_TOKEN, "beta"), (TOKEN, "admin")] {
+        let job = submit_with_token(
+            &server,
+            tok,
+            json!({
+                "profile": "shared_shop",
+                "steps": [
+                    { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
+                    { "action": "evaluate", "expression": "({ cookie: document.cookie, ls: localStorage.getItem('who') })" }
+                ]
+            }),
+        )
+        .await;
+        let done = finish_with_token(&server, tok, job).await;
+        assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+        let eval = &done.results.as_ref().unwrap()[1];
+        assert_eq!(eval["cookie"], format!("who={who}"), "{eval}");
+        assert_eq!(eval["ls"], who, "{eval}");
+    }
+
+    let (st_del, _) =
+        request_with_token(&server, ACME_TOKEN, "DELETE", "/v1/profiles/shared_shop", Value::Null)
+            .await;
+    assert_eq!(st_del, StatusCode::OK);
+    let (st_acme, acme_list) =
+        request_with_token(&server, ACME_TOKEN, "GET", "/v1/profiles", Value::Null).await;
+    assert_eq!(st_acme, StatusCode::OK);
+    assert_eq!(acme_list["profiles"], json!([]));
+
+    let (st_beta, beta_list) =
+        request_with_token(&server, BETA_TOKEN, "GET", "/v1/profiles", Value::Null).await;
+    assert_eq!(st_beta, StatusCode::OK);
+    assert_eq!(beta_list["profiles"].as_array().unwrap().len(), 1);
+
+    let (st_admin, admin_list) = request(&server, "GET", "/v1/profiles", Value::Null).await;
+    assert_eq!(st_admin, StatusCode::OK);
+    assert_eq!(admin_list["profiles"].as_array().unwrap().len(), 1);
 
     server.shutdown(Duration::ZERO).await.unwrap();
     let _ = std::fs::remove_dir_all(&profiles_dir);

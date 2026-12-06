@@ -36,7 +36,7 @@ pub use pool::{
     with_timeout, ApiRequestContext, BrowserInfo, Clock, ContextLease, Downloads, Engine,
     EngineBuilder, Frame, FrameLocator, Locator, PageLease, Route, RouteRequest, UrlPattern,
 };
-pub use profiles::{validate_profile_name, ProfileInfo, ProfileStore};
+pub use profiles::{validate_profile_name, validate_profile_namespace, ProfileInfo, ProfileStore};
 pub use proxies::{parse_proxy_url, ProxyLease, ProxyPool, ProxyRotation, ProxyStatus};
 pub use source::{launch_retry_count, BrowserSource, LocalChromium, RemoteCdp};
 pub use tracing_rec::{Tracing, TracingChunkOptions, TracingStartOptions};

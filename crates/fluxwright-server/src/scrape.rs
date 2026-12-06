@@ -127,9 +127,6 @@ pub(crate) async fn scrape_handler(
 
     let Json(req) =
         payload.map_err(|e| ApiError::new(e.status(), "invalid_request", e.body_text()))?;
-    if req.profile.is_some() || req.persist_profile {
-        crate::require_profile_admin(&tenant)?;
-    }
 
     if !(1..=MAX_SCRAPE_TIMEOUT_MS).contains(&req.timeout_ms) {
         return Err(ApiError::new(
@@ -420,6 +417,7 @@ pub(crate) async fn scrape_handler(
         0,
         progress,
         Duration::ZERO,
+        tenant.profile_namespace().map(str::to_string),
     )
     .await
     .map_err(map_scrape_error)?;

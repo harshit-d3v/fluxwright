@@ -198,6 +198,8 @@ pub(crate) struct LeasedJob {
     pub(crate) request: JobRequest,
     pub(crate) attempts: u32,
     pub(crate) trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tenant: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -551,6 +553,8 @@ pub(crate) async fn lease(
                         request: record.request.without_webhook(),
                         attempts: record.job.attempts + 1,
                         trace_id: record.job.trace_id.clone(),
+                        tenant: crate::profile_namespace_for_tenant(&record.tenant)
+                            .map(str::to_string),
                     };
                     let entry_bytes =
                         json_len(&candidate) + usize::from(!candidates.is_empty());
@@ -1630,6 +1634,11 @@ fn spawn_leased_job(
     let initial_attempts = leased.attempts;
     let trace_id = leased.trace_id;
     let request = leased.request;
+    let profile_namespace = leased
+        .tenant
+        .as_deref()
+        .and_then(crate::profile_namespace_for_tenant)
+        .map(str::to_string);
 
     let task = tokio::spawn(async move {
         let mut trace_ctx = JobTraceContext::new();
@@ -1645,6 +1654,7 @@ fn spawn_leased_job(
             initial_attempts,
             progress_for_task.clone(),
             crate::EVIDENCE_GRACE,
+            profile_namespace,
         )
         .await;
         let prog = progress_for_task.lock().unwrap().clone();
