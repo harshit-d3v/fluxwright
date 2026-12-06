@@ -8,7 +8,7 @@ import path from 'node:path'
 import { chromium } from '../addon.js'
 
 const require = createRequire(import.meta.url)
-const { Tracing } = require('../tracing.js')
+const { Tracing, SNAPSHOT_TIMEOUT_MS, SNAPSHOT_RETRY_DELAY_MS } = require('../tracing.js')
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -460,24 +460,27 @@ async function run() {
 
     // Unit test: lightweight CDP session for snapshots: true, screenshots: false (no screencast calls) and timeout/error swallowing.
     {
+      assert.ok(SNAPSHOT_TIMEOUT_MS >= 2000)
+      assert.ok(SNAPSHOT_RETRY_DELAY_MS > 0)
+
       const cdpCalls = []
       let sessionCount = 0
       const mockPage = { isClosed: () => false, on() {}, off() {} }
-      const makeMockCtx = (evalImpl) => ({
+      const makeMockCtx = (evalImpl, calls = cdpCalls, page = mockPage) => ({
         _isClosed: () => false,
-        pages: () => [mockPage],
+        pages: () => [page],
         async newCDPSession() {
           sessionCount += 1
           return {
             on() {},
             off() {},
             async send(method, params) {
-              cdpCalls.push({ method, params })
+              calls.push({ method, params })
               if (method === 'Runtime.evaluate') return evalImpl()
               return {}
             },
             async detach() {
-              cdpCalls.push({ method: 'detach' })
+              calls.push({ method: 'detach' })
             },
           }
         },
@@ -491,8 +494,11 @@ async function run() {
       await trZero.stop({ path: zeroZip })
       assert.equal(sessionCount, 0, 'snapshots: false, screenshots: false must open 0 CDP sessions')
 
-      // snapshots: true, screenshots: false opens CDP session without Page.enable/startScreencast/stopScreencast, and swallows errors/timeouts
-      const trSnapOnly = new Tracing(makeMockCtx(async () => new Promise(() => {}))) // stalls past 500ms timeout
+      // snapshots: true, screenshots: false opens CDP session without Page.enable/startScreencast/stopScreencast, and swallows errors/timeouts without retrying timeouts
+      const trSnapOnly = new Tracing(
+        makeMockCtx(async () => new Promise(() => {})),
+        { snapshotTimeoutMs: 150, snapshotRetryDelayMs: 10 },
+      )
       const snapTimeoutZip = path.join(tmpDir, 'unit-snap-timeout.zip')
       await trSnapOnly.start({ screenshots: false, snapshots: true })
       const res = await trSnapOnly._runAction(mockPage, 'Page', 'click', 'page.click', { selector: '#a' }, async () => 'done')
@@ -500,7 +506,11 @@ async function run() {
       await trSnapOnly.stop({ path: snapTimeoutZip })
       assert.equal(sessionCount, 1)
       assert.ok(!cdpCalls.some((c) => c.method === 'Page.enable' || c.method === 'Page.startScreencast' || c.method === 'Page.stopScreencast'))
-      assert.ok(cdpCalls.some((c) => c.method === 'Runtime.evaluate' && c.params?.returnByValue === true))
+      assert.equal(
+        cdpCalls.filter((c) => c.method === 'Runtime.evaluate' && c.params?.returnByValue === true).length,
+        2,
+        'timeout must not retry: 1 Runtime.evaluate for before + 1 for after',
+      )
       assert.ok(cdpCalls.some((c) => c.method === 'detach'))
       const tEvents = parseNdjson(parseZipStore(await fs.readFile(snapTimeoutZip)).get('trace.trace'), 'unit-snap-timeout')
       assert.equal(tEvents.filter((e) => e.type === 'frame-snapshot').length, 0)
@@ -508,6 +518,202 @@ async function run() {
       const tAfter = tEvents.find((e) => e.type === 'after')
       assert.equal(tBefore.beforeSnapshot, undefined)
       assert.equal(tAfter.afterSnapshot, undefined)
+
+      // 2b. Transient CDP error or momentary null DOM retries once within the single snapshot budget.
+      let evalAttempts = 0
+      const retryCalls = []
+      const trRetry = new Tracing(
+        makeMockCtx(async () => {
+          evalAttempts += 1
+          if (evalAttempts === 1) throw new Error('Execution context was destroyed')
+          if (evalAttempts === 3) return { result: { value: null } }
+          return {
+            result: {
+              value: {
+                frameUrl: 'https://example.test/',
+                doctype: 'html',
+                html: ['HTML', {}, ['BODY', {}]],
+                viewport: { width: 1280, height: 720 },
+                collectionTime: 0.5,
+              },
+            },
+          }
+        }, retryCalls),
+        { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 },
+      )
+      const retrySnapZip = path.join(tmpDir, 'unit-snap-retry.zip')
+      await trRetry.start({ screenshots: false, snapshots: true })
+      const retryRes = await trRetry._runAction(
+        mockPage,
+        'Page',
+        'goto',
+        'page.goto',
+        { url: 'https://example.test/' },
+        async () => 'ok',
+      )
+      assert.equal(retryRes, 'ok')
+      await trRetry.stop({ path: retrySnapZip })
+      assert.equal(evalAttempts, 4)
+      const rEvents = parseNdjson(parseZipStore(await fs.readFile(retrySnapZip)).get('trace.trace'), 'unit-snap-retry')
+      const rSnaps = new Set(rEvents.filter((e) => e.type === 'frame-snapshot').map((e) => e.snapshot.snapshotName))
+      const rBefore = rEvents.find((e) => e.type === 'before')
+      const rAfter = rEvents.find((e) => e.type === 'after')
+      assert.ok(rBefore.beforeSnapshot && rSnaps.has(rBefore.beforeSnapshot))
+      assert.ok(rAfter.afterSnapshot && rSnaps.has(rAfter.afterSnapshot))
+
+      // 2c. Closed page must not retry after a failed snapshot evaluation.
+      let closedEvalAttempts = 0
+      let closedFlag = false
+      const closingPage = { isClosed: () => closedFlag, on() {}, off() {} }
+      const closedCalls = []
+      const trClosed = new Tracing(
+        makeMockCtx(
+          async () => {
+            closedEvalAttempts += 1
+            closedFlag = true
+            throw new Error('Target closed')
+          },
+          closedCalls,
+          closingPage,
+        ),
+        { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 },
+      )
+      const closedZip = path.join(tmpDir, 'unit-snap-closed.zip')
+      await trClosed.start({ screenshots: false, snapshots: true })
+      const closedRes = await trClosed._runAction(
+        closingPage,
+        'Page',
+        'click',
+        'page.click',
+        { selector: '#a' },
+        async () => 'closed-ok',
+      )
+      assert.equal(closedRes, 'closed-ok')
+      await trClosed.stop({ path: closedZip })
+      assert.equal(closedEvalAttempts, 1, 'closed page must not retry')
+
+      // 2d. Detached/crashed CDP session (Inspector.detached, Inspector.targetCrashed, _onDetach)
+      // must not retry after a failed snapshot evaluation and must unregister listeners on stop.
+      for (const trigger of ['Inspector.detached', 'Inspector.targetCrashed', '_onDetach']) {
+        let detachedEvalAttempts = 0
+        const detachListeners = new Set()
+        const eventListeners = new Map()
+        const detachedPage = { isClosed: () => false, on() {}, off() {} }
+        const detachedCtx = {
+          _isClosed: () => false,
+          pages: () => [detachedPage],
+          async newCDPSession() {
+            return {
+              on(ev, cb) {
+                if (!eventListeners.has(ev)) eventListeners.set(ev, new Set())
+                eventListeners.get(ev).add(cb)
+              },
+              off(ev, cb) {
+                eventListeners.get(ev)?.delete(cb)
+              },
+              _onDetach(cb) {
+                detachListeners.add(cb)
+                return () => detachListeners.delete(cb)
+              },
+              async send(method) {
+                if (method === 'Runtime.evaluate') {
+                  detachedEvalAttempts += 1
+                  if (trigger === '_onDetach') {
+                    for (const cb of [...detachListeners]) cb()
+                  } else {
+                    for (const cb of [...(eventListeners.get(trigger) ?? [])]) cb({})
+                  }
+                  throw new Error(`Session failed: ${trigger}`)
+                }
+                return {}
+              },
+              async detach() {
+                // Intentionally leave listener sets untouched so stop() cleanup leaks are caught.
+              },
+            }
+          },
+        }
+        const trDetached = new Tracing(detachedCtx, { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 })
+        const detachedZip = path.join(tmpDir, `unit-snap-detached-${trigger.replace(/[^a-z0-9]/gi, '_')}.zip`)
+        await trDetached.start({ screenshots: false, snapshots: true })
+        const detachedRes = await trDetached._runAction(
+          detachedPage,
+          'Page',
+          'click',
+          'page.click',
+          { selector: '#a' },
+          async () => 'detached-ok',
+        )
+        assert.equal(detachedRes, 'detached-ok')
+        await trDetached.stop({ path: detachedZip })
+        assert.equal(detachedEvalAttempts, 1, `${trigger} must not retry`)
+        assert.equal(detachListeners.size, 0, `${trigger} must unregister _onDetach listener`)
+        assert.equal(eventListeners.get('Inspector.detached')?.size ?? 0, 0, `${trigger} must unregister Inspector.detached`)
+        assert.equal(eventListeners.get('Inspector.targetCrashed')?.size ?? 0, 0, `${trigger} must unregister Inspector.targetCrashed`)
+      }
+
+      // 2e. Slow cdpReady and Runtime.evaluate share one snapshotTimeoutMs budget.
+      let slowReadyEvalCalls = 0
+      let eval1StartedAt = null
+      let actionStartedAt = null
+      const slowReadyPage = { isClosed: () => false, on() {}, off() {} }
+      const slowReadyCtx = {
+        _isClosed: () => false,
+        pages: () => [],
+        async newCDPSession() {
+          await new Promise((r) => setTimeout(r, 180))
+          return {
+            on() {},
+            off() {},
+            async send(method) {
+              if (method === 'Runtime.evaluate') {
+                slowReadyEvalCalls += 1
+                if (slowReadyEvalCalls === 1) {
+                  eval1StartedAt = performance.now()
+                  return new Promise(() => {})
+                }
+                return {
+                  result: {
+                    value: {
+                      frameUrl: 'https://example.test/',
+                      doctype: 'html',
+                      html: ['HTML', {}, ['BODY', {}]],
+                      viewport: { width: 1280, height: 720 },
+                      collectionTime: 0.5,
+                    },
+                  },
+                }
+              }
+              return {}
+            },
+            async detach() {},
+          }
+        },
+      }
+      const trSlowReady = new Tracing(slowReadyCtx, { snapshotTimeoutMs: 300, snapshotRetryDelayMs: 10 })
+      const slowReadyZip = path.join(tmpDir, 'unit-snap-slow-ready.zip')
+      await trSlowReady.start({ screenshots: false, snapshots: true })
+      trSlowReady._onPageCreated(slowReadyPage)
+      const slowReadyRes = await trSlowReady._runAction(
+        slowReadyPage,
+        'Page',
+        'click',
+        'page.click',
+        { selector: '#a' },
+        async () => {
+          actionStartedAt = performance.now()
+          return 'slow-ready-ok'
+        },
+      )
+      assert.equal(slowReadyRes, 'slow-ready-ok')
+      await trSlowReady.stop({ path: slowReadyZip })
+      if (eval1StartedAt !== null) {
+        const evalWaitMs = actionStartedAt - eval1StartedAt
+        assert.ok(
+          evalWaitMs < 260,
+          `cdpReady and evaluate must share one 300ms budget (evaluate waited ${evalWaitMs.toFixed(1)}ms)`,
+        )
+      }
     }
 
     await context.close()
