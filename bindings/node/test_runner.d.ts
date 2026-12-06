@@ -73,8 +73,26 @@ export interface TestInfo {
   ): Promise<void>
 }
 
-export type TestFn = (fixtures: TestFixtures, testInfo: TestInfo) => unknown
+export type TestFn<F = TestFixtures> = (fixtures: F, testInfo: TestInfo) => unknown
 export type SuiteHookFn = (fixtures: { browser: Browser | null }) => unknown
+
+type KeyValue = { [key: string]: any }
+
+/** Only test-scoped fixtures are supported; `scope: 'worker'` throws. */
+export interface FixtureOptions {
+  scope?: 'test'
+}
+
+/** `async ({ page, ...deps }, use, testInfo) => { setup; await use(value); teardown }` */
+export type TestFixture<R, Args> = (fixtures: Args, use: (value: R) => Promise<void>, testInfo: TestInfo) => unknown
+/** A fixture function, or a plain (non-function) value. */
+export type TestFixtureValue<R, Args> = Exclude<R, Function> | TestFixture<R, Args>
+
+export type Fixtures<T extends KeyValue = {}, PT extends KeyValue = {}> = {
+  [K in keyof PT]?: TestFixtureValue<PT[K], T & PT> | [TestFixtureValue<PT[K], T & PT>, FixtureOptions]
+} & {
+  [K in keyof T]?: TestFixtureValue<T[K], T & PT> | [TestFixtureValue<T[K], T & PT>, FixtureOptions]
+}
 
 export interface DescribeFn {
   (title: string, fn: () => void): void
@@ -82,19 +100,22 @@ export interface DescribeFn {
   skip(title: string, fn: () => void): void
 }
 
-export interface TestType {
-  (title: string, fn: TestFn): void
-  only(title: string, fn: TestFn): void
-  skip(title: string, fn?: TestFn): void
+export interface TestType<F extends KeyValue = TestFixtures> {
+  (title: string, fn: TestFn<F>): void
+  only(title: string, fn: TestFn<F>): void
+  skip(title: string, fn?: TestFn<F>): void
   skip(condition?: boolean, reason?: string): void
   describe: DescribeFn
-  beforeEach(fn: TestFn): void
-  afterEach(fn: TestFn): void
+  beforeEach(fn: TestFn<F>): void
+  afterEach(fn: TestFn<F>): void
   beforeAll(fn: SuiteHookFn): void
   afterAll(fn: SuiteHookFn): void
   use(options: TestUseOptions): void
   info(): TestInfo
   readonly expect: Expect
+  /** New test function with extra (or overridden) test-scoped fixtures. */
+  extend(fixtures: Fixtures<{}, F>): TestType<F>
+  extend<T extends KeyValue>(fixtures: Fixtures<T, F>): TestType<F & T>
 }
 
 export interface ValueAssertions<T> {
