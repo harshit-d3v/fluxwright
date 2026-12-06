@@ -591,6 +591,50 @@ async function run() {
       assert.equal(closedRes, 'closed-ok')
       await trClosed.stop({ path: closedZip })
       assert.equal(closedEvalAttempts, 1, 'closed page must not retry')
+
+      // 2d. Detached CDP session (_onDetach) must not retry after a failed snapshot evaluation.
+      let detachedEvalAttempts = 0
+      const detachListeners = new Set()
+      const detachedPage = { isClosed: () => false, on() {}, off() {} }
+      const detachedCtx = {
+        _isClosed: () => false,
+        pages: () => [detachedPage],
+        async newCDPSession() {
+          return {
+            on() {},
+            off() {},
+            _onDetach(cb) {
+              detachListeners.add(cb)
+              return () => detachListeners.delete(cb)
+            },
+            async send(method) {
+              if (method === 'Runtime.evaluate') {
+                detachedEvalAttempts += 1
+                for (const cb of [...detachListeners]) cb()
+                throw new Error('Session detached')
+              }
+              return {}
+            },
+            async detach() {
+              detachListeners.clear()
+            },
+          }
+        },
+      }
+      const trDetached = new Tracing(detachedCtx, { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 })
+      const detachedZip = path.join(tmpDir, 'unit-snap-detached.zip')
+      await trDetached.start({ screenshots: false, snapshots: true })
+      const detachedRes = await trDetached._runAction(
+        detachedPage,
+        'Page',
+        'click',
+        'page.click',
+        { selector: '#a' },
+        async () => 'detached-ok',
+      )
+      assert.equal(detachedRes, 'detached-ok')
+      await trDetached.stop({ path: detachedZip })
+      assert.equal(detachedEvalAttempts, 1, 'detached session must not retry')
     }
 
     await context.close()

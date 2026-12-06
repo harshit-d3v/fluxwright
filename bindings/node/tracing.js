@@ -620,6 +620,7 @@ class Tracing {
       pageId,
       cdp: null,
       cdpReady: null,
+      detached: false,
       screencastStarted: false,
       cleanup: () => {
         page.off('console', onConsole)
@@ -637,10 +638,13 @@ class Tracing {
       const attachCdp = (async () => {
         let cdp = null
         let onFrame = null
+        let unsubDetach = null
         let screencastStarted = false
         try {
           cdp = await ctx.newCDPSession(page)
+          unsubDetach = cdp._onDetach?.(() => { watcher.detached = true }) ?? null
           if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
+            unsubDetach?.()
             await cdp.detach().catch(() => {})
             return
           }
@@ -664,6 +668,7 @@ class Tracing {
             cdp.on('Page.screencastFrame', onFrame)
             await cdp.send('Page.enable').catch(() => {})
             if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
+              unsubDetach?.()
               cdp.off('Page.screencastFrame', onFrame)
               await cdp.detach().catch(() => {})
               return
@@ -677,18 +682,23 @@ class Tracing {
             })
             screencastStarted = true
             if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
+              unsubDetach?.()
               cdp.off('Page.screencastFrame', onFrame)
               await cdp.send('Page.stopScreencast').catch(() => {})
               await cdp.detach().catch(() => {})
               return
             }
-            watcher.cleanupCdp = () => cdp.off('Page.screencastFrame', onFrame)
+          }
+          watcher.cleanupCdp = () => {
+            unsubDetach?.()
+            if (onFrame) cdp.off('Page.screencastFrame', onFrame)
           }
           watcher.cdp = cdp
           watcher.screencastStarted = screencastStarted
         } catch {
           // Page or context closed concurrently while attaching CDP session.
           if (cdp) {
+            unsubDetach?.()
             if (onFrame) cdp.off('Page.screencastFrame', onFrame)
             if (screencastStarted) await cdp.send('Page.stopScreencast').catch(() => {})
             await cdp.detach().catch(() => {})
@@ -721,23 +731,26 @@ class Tracing {
     if (this.#chunkSeq !== chunkSeq || this.#sessionGen !== sessionGen) return null
     if (!page || page.isClosed?.()) return null
     let watcher = this.#watchers.get(page)
+    const deadline = performance.now() + this.#snapshotTimeoutMs
     if (!watcher?.cdp && watcher?.cdpReady) {
-      let readyTimer = null
-      try {
-        await Promise.race([
-          watcher.cdpReady.catch(() => {}),
-          new Promise((resolve) => {
-            readyTimer = setTimeout(resolve, this.#snapshotTimeoutMs)
-          }),
-        ])
-      } finally {
-        if (readyTimer !== null) clearTimeout(readyTimer)
+      const readyWaitMs = deadline - performance.now()
+      if (readyWaitMs > 0) {
+        let readyTimer = null
+        try {
+          await Promise.race([
+            watcher.cdpReady.catch(() => {}),
+            new Promise((resolve) => {
+              readyTimer = setTimeout(resolve, readyWaitMs)
+            }),
+          ])
+        } finally {
+          if (readyTimer !== null) clearTimeout(readyTimer)
+        }
       }
       watcher = this.#watchers.get(page)
     }
     const cdp = watcher?.cdp
     if (!cdp) return null
-    const deadline = performance.now() + this.#snapshotTimeoutMs
     let val = null
     for (let attempt = 0; attempt < 2; attempt++) {
       if (
@@ -747,6 +760,7 @@ class Tracing {
         this.#sessionGen !== sessionGen ||
         page.isClosed?.() ||
         this.#watchers.get(page) !== watcher ||
+        watcher.detached ||
         cdp._detached
       ) {
         return null
@@ -786,6 +800,7 @@ class Tracing {
         this.#sessionGen === sessionGen &&
         !page.isClosed?.() &&
         this.#watchers.get(page) === watcher &&
+        !watcher.detached &&
         !cdp._detached
       ) {
         const sleepMs = Math.min(this.#snapshotRetryDelayMs, deadline - performance.now())
