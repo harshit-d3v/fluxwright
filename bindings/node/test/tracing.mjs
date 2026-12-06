@@ -8,7 +8,7 @@ import path from 'node:path'
 import { chromium } from '../addon.js'
 
 const require = createRequire(import.meta.url)
-const { Tracing } = require('../tracing.js')
+const { Tracing, SNAPSHOT_TIMEOUT_MS, SNAPSHOT_RETRY_DELAY_MS } = require('../tracing.js')
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -460,24 +460,27 @@ async function run() {
 
     // Unit test: lightweight CDP session for snapshots: true, screenshots: false (no screencast calls) and timeout/error swallowing.
     {
+      assert.ok(SNAPSHOT_TIMEOUT_MS >= 2000)
+      assert.ok(SNAPSHOT_RETRY_DELAY_MS > 0)
+
       const cdpCalls = []
       let sessionCount = 0
       const mockPage = { isClosed: () => false, on() {}, off() {} }
-      const makeMockCtx = (evalImpl) => ({
+      const makeMockCtx = (evalImpl, calls = cdpCalls, page = mockPage) => ({
         _isClosed: () => false,
-        pages: () => [mockPage],
+        pages: () => [page],
         async newCDPSession() {
           sessionCount += 1
           return {
             on() {},
             off() {},
             async send(method, params) {
-              cdpCalls.push({ method, params })
+              calls.push({ method, params })
               if (method === 'Runtime.evaluate') return evalImpl()
               return {}
             },
             async detach() {
-              cdpCalls.push({ method: 'detach' })
+              calls.push({ method: 'detach' })
             },
           }
         },
@@ -491,8 +494,11 @@ async function run() {
       await trZero.stop({ path: zeroZip })
       assert.equal(sessionCount, 0, 'snapshots: false, screenshots: false must open 0 CDP sessions')
 
-      // snapshots: true, screenshots: false opens CDP session without Page.enable/startScreencast/stopScreencast, and swallows errors/timeouts
-      const trSnapOnly = new Tracing(makeMockCtx(async () => new Promise(() => {}))) // stalls past 500ms timeout
+      // snapshots: true, screenshots: false opens CDP session without Page.enable/startScreencast/stopScreencast, and swallows errors/timeouts without retrying timeouts
+      const trSnapOnly = new Tracing(
+        makeMockCtx(async () => new Promise(() => {})),
+        { snapshotTimeoutMs: 150, snapshotRetryDelayMs: 10 },
+      )
       const snapTimeoutZip = path.join(tmpDir, 'unit-snap-timeout.zip')
       await trSnapOnly.start({ screenshots: false, snapshots: true })
       const res = await trSnapOnly._runAction(mockPage, 'Page', 'click', 'page.click', { selector: '#a' }, async () => 'done')
@@ -500,7 +506,11 @@ async function run() {
       await trSnapOnly.stop({ path: snapTimeoutZip })
       assert.equal(sessionCount, 1)
       assert.ok(!cdpCalls.some((c) => c.method === 'Page.enable' || c.method === 'Page.startScreencast' || c.method === 'Page.stopScreencast'))
-      assert.ok(cdpCalls.some((c) => c.method === 'Runtime.evaluate' && c.params?.returnByValue === true))
+      assert.equal(
+        cdpCalls.filter((c) => c.method === 'Runtime.evaluate' && c.params?.returnByValue === true).length,
+        2,
+        'timeout must not retry: 1 Runtime.evaluate for before + 1 for after',
+      )
       assert.ok(cdpCalls.some((c) => c.method === 'detach'))
       const tEvents = parseNdjson(parseZipStore(await fs.readFile(snapTimeoutZip)).get('trace.trace'), 'unit-snap-timeout')
       assert.equal(tEvents.filter((e) => e.type === 'frame-snapshot').length, 0)
@@ -508,6 +518,79 @@ async function run() {
       const tAfter = tEvents.find((e) => e.type === 'after')
       assert.equal(tBefore.beforeSnapshot, undefined)
       assert.equal(tAfter.afterSnapshot, undefined)
+
+      // 2b. Transient CDP error or momentary null DOM retries once within the single snapshot budget.
+      let evalAttempts = 0
+      const retryCalls = []
+      const trRetry = new Tracing(
+        makeMockCtx(async () => {
+          evalAttempts += 1
+          if (evalAttempts === 1) throw new Error('Execution context was destroyed')
+          if (evalAttempts === 3) return { result: { value: null } }
+          return {
+            result: {
+              value: {
+                frameUrl: 'https://example.test/',
+                doctype: 'html',
+                html: ['HTML', {}, ['BODY', {}]],
+                viewport: { width: 1280, height: 720 },
+                collectionTime: 0.5,
+              },
+            },
+          }
+        }, retryCalls),
+        { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 },
+      )
+      const retrySnapZip = path.join(tmpDir, 'unit-snap-retry.zip')
+      await trRetry.start({ screenshots: false, snapshots: true })
+      const retryRes = await trRetry._runAction(
+        mockPage,
+        'Page',
+        'goto',
+        'page.goto',
+        { url: 'https://example.test/' },
+        async () => 'ok',
+      )
+      assert.equal(retryRes, 'ok')
+      await trRetry.stop({ path: retrySnapZip })
+      assert.equal(evalAttempts, 4)
+      const rEvents = parseNdjson(parseZipStore(await fs.readFile(retrySnapZip)).get('trace.trace'), 'unit-snap-retry')
+      const rSnaps = new Set(rEvents.filter((e) => e.type === 'frame-snapshot').map((e) => e.snapshot.snapshotName))
+      const rBefore = rEvents.find((e) => e.type === 'before')
+      const rAfter = rEvents.find((e) => e.type === 'after')
+      assert.ok(rBefore.beforeSnapshot && rSnaps.has(rBefore.beforeSnapshot))
+      assert.ok(rAfter.afterSnapshot && rSnaps.has(rAfter.afterSnapshot))
+
+      // 2c. Closed page must not retry after a failed snapshot evaluation.
+      let closedEvalAttempts = 0
+      let closedFlag = false
+      const closingPage = { isClosed: () => closedFlag, on() {}, off() {} }
+      const closedCalls = []
+      const trClosed = new Tracing(
+        makeMockCtx(
+          async () => {
+            closedEvalAttempts += 1
+            closedFlag = true
+            throw new Error('Target closed')
+          },
+          closedCalls,
+          closingPage,
+        ),
+        { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 },
+      )
+      const closedZip = path.join(tmpDir, 'unit-snap-closed.zip')
+      await trClosed.start({ screenshots: false, snapshots: true })
+      const closedRes = await trClosed._runAction(
+        closingPage,
+        'Page',
+        'click',
+        'page.click',
+        { selector: '#a' },
+        async () => 'closed-ok',
+      )
+      assert.equal(closedRes, 'closed-ok')
+      await trClosed.stop({ path: closedZip })
+      assert.equal(closedEvalAttempts, 1, 'closed page must not retry')
     }
 
     await context.close()
