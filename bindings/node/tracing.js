@@ -640,11 +640,25 @@ class Tracing {
         let onFrame = null
         let unsubDetach = null
         let screencastStarted = false
+        const onCdpDetach = () => {
+          watcher.detached = true
+        }
+        const detachCdpListeners = () => {
+          unsubDetach?.()
+          unsubDetach = null
+          if (cdp) {
+            cdp.off?.('Inspector.detached', onCdpDetach)
+            cdp.off?.('Inspector.targetCrashed', onCdpDetach)
+            if (onFrame) cdp.off?.('Page.screencastFrame', onFrame)
+          }
+        }
         try {
           cdp = await ctx.newCDPSession(page)
-          unsubDetach = cdp._onDetach?.(() => { watcher.detached = true }) ?? null
+          cdp.on?.('Inspector.detached', onCdpDetach)
+          cdp.on?.('Inspector.targetCrashed', onCdpDetach)
+          unsubDetach = cdp._onDetach?.(onCdpDetach) ?? null
           if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
-            unsubDetach?.()
+            detachCdpListeners()
             await cdp.detach().catch(() => {})
             return
           }
@@ -668,8 +682,7 @@ class Tracing {
             cdp.on('Page.screencastFrame', onFrame)
             await cdp.send('Page.enable').catch(() => {})
             if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
-              unsubDetach?.()
-              cdp.off('Page.screencastFrame', onFrame)
+              detachCdpListeners()
               await cdp.detach().catch(() => {})
               return
             }
@@ -682,24 +695,19 @@ class Tracing {
             })
             screencastStarted = true
             if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
-              unsubDetach?.()
-              cdp.off('Page.screencastFrame', onFrame)
+              detachCdpListeners()
               await cdp.send('Page.stopScreencast').catch(() => {})
               await cdp.detach().catch(() => {})
               return
             }
           }
-          watcher.cleanupCdp = () => {
-            unsubDetach?.()
-            if (onFrame) cdp.off('Page.screencastFrame', onFrame)
-          }
+          watcher.cleanupCdp = detachCdpListeners
           watcher.cdp = cdp
           watcher.screencastStarted = screencastStarted
         } catch {
           // Page or context closed concurrently while attaching CDP session.
           if (cdp) {
-            unsubDetach?.()
-            if (onFrame) cdp.off('Page.screencastFrame', onFrame)
+            detachCdpListeners()
             if (screencastStarted) await cdp.send('Page.stopScreencast').catch(() => {})
             await cdp.detach().catch(() => {})
           }
@@ -760,8 +768,7 @@ class Tracing {
         this.#sessionGen !== sessionGen ||
         page.isClosed?.() ||
         this.#watchers.get(page) !== watcher ||
-        watcher.detached ||
-        cdp._detached
+        watcher.detached
       ) {
         return null
       }
@@ -800,8 +807,7 @@ class Tracing {
         this.#sessionGen === sessionGen &&
         !page.isClosed?.() &&
         this.#watchers.get(page) === watcher &&
-        !watcher.detached &&
-        !cdp._detached
+        !watcher.detached
       ) {
         const sleepMs = Math.min(this.#snapshotRetryDelayMs, deadline - performance.now())
         if (sleepMs > 0) {

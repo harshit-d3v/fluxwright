@@ -592,49 +592,128 @@ async function run() {
       await trClosed.stop({ path: closedZip })
       assert.equal(closedEvalAttempts, 1, 'closed page must not retry')
 
-      // 2d. Detached CDP session (_onDetach) must not retry after a failed snapshot evaluation.
-      let detachedEvalAttempts = 0
-      const detachListeners = new Set()
-      const detachedPage = { isClosed: () => false, on() {}, off() {} }
-      const detachedCtx = {
+      // 2d. Detached/crashed CDP session (Inspector.detached, Inspector.targetCrashed, _onDetach)
+      // must not retry after a failed snapshot evaluation and must unregister listeners on stop.
+      for (const trigger of ['Inspector.detached', 'Inspector.targetCrashed', '_onDetach']) {
+        let detachedEvalAttempts = 0
+        const detachListeners = new Set()
+        const eventListeners = new Map()
+        const detachedPage = { isClosed: () => false, on() {}, off() {} }
+        const detachedCtx = {
+          _isClosed: () => false,
+          pages: () => [detachedPage],
+          async newCDPSession() {
+            return {
+              on(ev, cb) {
+                if (!eventListeners.has(ev)) eventListeners.set(ev, new Set())
+                eventListeners.get(ev).add(cb)
+              },
+              off(ev, cb) {
+                eventListeners.get(ev)?.delete(cb)
+              },
+              _onDetach(cb) {
+                detachListeners.add(cb)
+                return () => detachListeners.delete(cb)
+              },
+              async send(method) {
+                if (method === 'Runtime.evaluate') {
+                  detachedEvalAttempts += 1
+                  if (trigger === '_onDetach') {
+                    for (const cb of [...detachListeners]) cb()
+                  } else {
+                    for (const cb of [...(eventListeners.get(trigger) ?? [])]) cb({})
+                  }
+                  throw new Error(`Session failed: ${trigger}`)
+                }
+                return {}
+              },
+              async detach() {
+                // Intentionally leave listener sets untouched so stop() cleanup leaks are caught.
+              },
+            }
+          },
+        }
+        const trDetached = new Tracing(detachedCtx, { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 })
+        const detachedZip = path.join(tmpDir, `unit-snap-detached-${trigger.replace(/[^a-z0-9]/gi, '_')}.zip`)
+        await trDetached.start({ screenshots: false, snapshots: true })
+        const detachedRes = await trDetached._runAction(
+          detachedPage,
+          'Page',
+          'click',
+          'page.click',
+          { selector: '#a' },
+          async () => 'detached-ok',
+        )
+        assert.equal(detachedRes, 'detached-ok')
+        await trDetached.stop({ path: detachedZip })
+        assert.equal(detachedEvalAttempts, 1, `${trigger} must not retry`)
+        assert.equal(detachListeners.size, 0, `${trigger} must unregister _onDetach listener`)
+        assert.equal(eventListeners.get('Inspector.detached')?.size ?? 0, 0, `${trigger} must unregister Inspector.detached`)
+        assert.equal(eventListeners.get('Inspector.targetCrashed')?.size ?? 0, 0, `${trigger} must unregister Inspector.targetCrashed`)
+      }
+
+      // 2e. Slow cdpReady and Runtime.evaluate share one snapshotTimeoutMs budget.
+      let slowReadyEvalCalls = 0
+      let eval1StartedAt = null
+      let actionStartedAt = null
+      const slowReadyPage = { isClosed: () => false, on() {}, off() {} }
+      const slowReadyCtx = {
         _isClosed: () => false,
-        pages: () => [detachedPage],
+        pages: () => [],
         async newCDPSession() {
+          await new Promise((r) => setTimeout(r, 180))
           return {
             on() {},
             off() {},
-            _onDetach(cb) {
-              detachListeners.add(cb)
-              return () => detachListeners.delete(cb)
-            },
             async send(method) {
               if (method === 'Runtime.evaluate') {
-                detachedEvalAttempts += 1
-                for (const cb of [...detachListeners]) cb()
-                throw new Error('Session detached')
+                slowReadyEvalCalls += 1
+                if (slowReadyEvalCalls === 1) {
+                  eval1StartedAt = performance.now()
+                  return new Promise(() => {})
+                }
+                return {
+                  result: {
+                    value: {
+                      frameUrl: 'https://example.test/',
+                      doctype: 'html',
+                      html: ['HTML', {}, ['BODY', {}]],
+                      viewport: { width: 1280, height: 720 },
+                      collectionTime: 0.5,
+                    },
+                  },
+                }
               }
               return {}
             },
-            async detach() {
-              detachListeners.clear()
-            },
+            async detach() {},
           }
         },
       }
-      const trDetached = new Tracing(detachedCtx, { snapshotTimeoutMs: 500, snapshotRetryDelayMs: 10 })
-      const detachedZip = path.join(tmpDir, 'unit-snap-detached.zip')
-      await trDetached.start({ screenshots: false, snapshots: true })
-      const detachedRes = await trDetached._runAction(
-        detachedPage,
+      const trSlowReady = new Tracing(slowReadyCtx, { snapshotTimeoutMs: 300, snapshotRetryDelayMs: 10 })
+      const slowReadyZip = path.join(tmpDir, 'unit-snap-slow-ready.zip')
+      await trSlowReady.start({ screenshots: false, snapshots: true })
+      trSlowReady._onPageCreated(slowReadyPage)
+      const slowReadyRes = await trSlowReady._runAction(
+        slowReadyPage,
         'Page',
         'click',
         'page.click',
         { selector: '#a' },
-        async () => 'detached-ok',
+        async () => {
+          actionStartedAt = performance.now()
+          return 'slow-ready-ok'
+        },
       )
-      assert.equal(detachedRes, 'detached-ok')
-      await trDetached.stop({ path: detachedZip })
-      assert.equal(detachedEvalAttempts, 1, 'detached session must not retry')
+      assert.equal(slowReadyRes, 'slow-ready-ok')
+      await trSlowReady.stop({ path: slowReadyZip })
+      if (eval1StartedAt !== null) {
+        const evalWaitMs = actionStartedAt - eval1StartedAt
+        assert.ok(
+          evalWaitMs < 260,
+          `cdpReady and evaluate must share one 300ms budget (evaluate waited ${evalWaitMs.toFixed(1)}ms)`,
+        )
+      }
     }
 
     await context.close()
