@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use fluxwright_cdp::{CdpBrowser, Error as CdpError, LaunchOptions, Result as CdpResult};
@@ -11,6 +12,14 @@ pub trait BrowserSource: Send + Sync {
         &self,
         opts: &LaunchOptions,
     ) -> Pin<Box<dyn Future<Output = CdpResult<Arc<CdpBrowser>>> + Send + '_>>;
+}
+
+static LAUNCH_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Local Chromium starts that failed and were tried again, for the whole process (every
+/// engine in it): `LocalChromium` holds no state of its own.
+pub fn launch_retry_count() -> u64 {
+    LAUNCH_RETRIES.load(Ordering::Relaxed)
 }
 
 pub struct LocalChromium;
@@ -26,6 +35,7 @@ impl BrowserSource for LocalChromium {
                 // A busy machine sometimes loses a Chrome while it starts (its DevTools connection
                 // closes before the first reply). One more start beats failing the job.
                 Err(CdpError::Launch(msg)) => {
+                    LAUNCH_RETRIES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %msg, "chromium failed to start; retrying once");
                     CdpBrowser::launch(opts).await
                 }
@@ -54,5 +64,24 @@ impl BrowserSource for RemoteCdp {
         _opts: &LaunchOptions,
     ) -> Pin<Box<dyn Future<Output = CdpResult<Arc<CdpBrowser>>> + Send + '_>> {
         Box::pin(async move { CdpBrowser::connect(&self.endpoint_url).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn launch_retry_is_counted() {
+        let before = launch_retry_count();
+        let opts = LaunchOptions {
+            executable: Some(PathBuf::from("/nonexistent/fluxwright-no-chrome")),
+            ..LaunchOptions::default()
+        };
+        let res = LocalChromium.launch(&opts).await;
+        assert!(matches!(res, Err(CdpError::Launch(_))));
+        assert!(launch_retry_count() >= before + 1);
     }
 }

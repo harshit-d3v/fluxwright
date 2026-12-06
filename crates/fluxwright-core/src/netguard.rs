@@ -63,8 +63,11 @@ pub async fn guard_context(ctx: &ContextLease) -> Result<()> {
     Ok(())
 }
 
-/// Per-host DNS verdicts, kept for the life of the page.
-type Verdicts = Arc<Mutex<HashMap<String, bool>>>;
+/// How long a request waits on the guard's own DNS lookup before it is let through.
+const DNS_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Per-host DNS verdicts, kept for the life of the page (or gateway connection).
+pub type Verdicts = Arc<Mutex<HashMap<String, bool>>>;
 
 async fn serve_guarded(mut requests: UnboundedReceiver<InterceptedRequest>) {
     let verdicts = Verdicts::default();
@@ -97,7 +100,7 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
 /// `request_blocked`'s literal check misses; a DNS answer can still change between this check
 /// and Chrome's own connect (rebinding), so deployments should also block these ranges at the
 /// network level — see docs/SERVER.md.
-async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
+pub async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
     let Some(scheme) = url.split("://").next() else {
         return false;
     };
@@ -111,10 +114,12 @@ async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
         return blocked;
     }
     // Unresolvable here does not mean unreachable for Chrome; only a proven bad answer blocks.
-    // A failed lookup is not cached: the next request for the host asks again.
-    let blocked = match tokio::net::lookup_host((host.as_str(), 80)).await {
-        Ok(mut addrs) => addrs.any(|addr| addr_is_blocked(addr.ip())),
-        Err(_) => return false,
+    // A failed or slow lookup is not cached: the next request for the host asks again. The
+    // timeout keeps a dead resolver from holding every paused request for the OS's full wait.
+    let lookup = tokio::net::lookup_host((host.as_str(), 80));
+    let blocked = match tokio::time::timeout(DNS_CHECK_TIMEOUT, lookup).await {
+        Ok(Ok(mut addrs)) => addrs.any(|addr| addr_is_blocked(addr.ip())),
+        Ok(Err(_)) | Err(_) => return false,
     };
     verdicts.lock().unwrap().insert(host, blocked);
     blocked
