@@ -56,6 +56,7 @@
     "cli_test.js",
     "expect.js",
     "html_report.js",
+    "junit_report.js",
     "tracing.js",
     "video.js",
     "visual.js",

@@ -175,6 +175,13 @@ export interface FluxwrightFixtures {
   getLaunchCount(): number
 }
 
+export type ReporterName = 'list' | 'html' | 'json' | 'junit'
+
+export interface ReporterOptions {
+  /** JUnit XML destination for the `junit` reporter, relative to the config file. */
+  outputFile?: string
+}
+
 export interface FluxwrightTestConfig {
   testDir?: string
   workers?: number
@@ -182,7 +189,8 @@ export interface FluxwrightTestConfig {
   timeout?: number
   outputDir?: string
   reportDir?: string
-  reporter?: Array<'list' | 'html' | 'json'> | string
+  /** Reporter names, or Playwright-style `['junit', { outputFile }]` entries. */
+  reporter?: Array<ReporterName | [ReporterName, ReporterOptions?]> | string
   use?: TestUseOptions
 }
 

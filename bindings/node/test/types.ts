@@ -397,6 +397,8 @@ export function typedRunner(): void {
     use: { baseURL: 'https://example.com', screenshot: 'only-on-failure' },
   })
   void cfg
+  const junitCfg = defineConfig({ reporter: ['list', ['junit', { outputFile: 'results/junit.xml' }]] })
+  void junitCfg
 
   test.use({
     baseURL: 'https://example.com',
