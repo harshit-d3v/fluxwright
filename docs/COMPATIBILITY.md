@@ -75,7 +75,7 @@ node tests/parity/playwright-parity.mjs
 | `page.route` / `context.route` / `unroute` / `routeFromHAR` | Supported | Supported | Supported | Supports `route.fulfill` (`status`, `headers`, `contentType`, `body`, `json`, `path`, `response`), `route.continue`, `route.abort`, `route.fallback`, `route.fetch`, `{ times }`. |
 | `page.clock` (`install`, `setFixedTime`, `setSystemTime`, `pauseAt`, `fastForward`, `runFor`, `resume`) | Supported | Supported | Supported | Deterministic mock `Date` and timers (`setTimeout`, `setInterval`). |
 | `page.evaluate` / `locator.evaluate` | Supported | Supported | Supported | JSON-serializable arguments and return values; promises awaited automatically. |
-| `page.screenshot` / `locator.screenshot` | Partial | Partial | Supported | PNG & JPEG everywhere (`fullPage`, `clip`, `omitBackground`, `mask`, `maskColor`, `animations`, `caret`, `annotate`). WebP supported in Rust/`fluxwright serve`; `scale` and `style` throw `TypeError` in Node. |
+| `page.screenshot` / `locator.screenshot` | Partial | Partial | Supported | PNG, JPEG & WebP everywhere (`fullPage`, `clip`, `omitBackground`, `mask`, `maskColor`, `animations`, `caret`, `annotate`); `scale` and `style` throw `TypeError` in Node. |
 | `page.pdf(options)` | Supported | Supported | Supported | Headless only (matching Playwright); throws on headed browsers. |
 | `page.ariaSnapshot` / `page.markdown` | Fluxwright extension | Fluxwright extension | Fluxwright extension | `@eN@rK` interactive element refs, diff snapshots (`{ diff: true }`), Set-of-Marks screenshots, clean Markdown. |
 

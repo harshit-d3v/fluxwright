@@ -1187,7 +1187,7 @@ impl Locator {
         self.then(fluxwright::Selector::test_id(&test_id))
     }
 
-    /// PNG or JPEG of the element, once it is visible and still.
+    /// PNG, JPEG or WebP of the element, once it is visible and still.
     #[napi]
     pub async fn screenshot(&self, options: Option<ScreenshotOptions>) -> Result<Buffer> {
         let sel = self.selector.clone();
@@ -1735,9 +1735,9 @@ pub struct ScreenshotOptions {
     /// The whole scrollable page (page screenshots only).
     pub full_page: Option<bool>,
     /// Default "png".
-    #[napi(js_name = "type", ts_type = "'png' | 'jpeg'")]
+    #[napi(js_name = "type", ts_type = "'png' | 'jpeg' | 'webp'")]
     pub kind: Option<String>,
-    /// 0–100, JPEG only.
+    /// 0–100, JPEG and WebP only.
     pub quality: Option<u32>,
     /// Relative to the viewport, or to the page with `fullPage` (page screenshots only).
     pub clip: Option<BoundingBox>,
@@ -1797,10 +1797,11 @@ fn shot_options(options: Option<ScreenshotOptions>) -> Result<fluxwright::Screen
     let format = match o.kind.as_deref() {
         None | Some("png") => fluxwright::ImageFormat::Png,
         Some("jpeg") => fluxwright::ImageFormat::Jpeg,
-        Some(t) => return Err(Error::from_reason(format!("screenshot: type {t:?} is not png or jpeg"))),
+        Some("webp") => fluxwright::ImageFormat::Webp,
+        Some(t) => return Err(Error::from_reason(format!("screenshot: type {t:?} is not png, jpeg or webp"))),
     };
     if format == fluxwright::ImageFormat::Png && o.quality.is_some() {
-        return Err(Error::from_reason("screenshot: quality is for JPEG only"));
+        return Err(Error::from_reason("screenshot: quality is for JPEG and WebP only"));
     }
     let animations = match o.animations.as_deref() {
         None => None,

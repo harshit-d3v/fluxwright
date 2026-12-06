@@ -294,6 +294,17 @@ async def async_smoke(base: str, tmp: Path) -> None:
         jpg = await ui.get_by_test_id("total").screenshot(path=tmp / "el.jpg", quality=60)
         assert jpg[:3] == b"\xff\xd8\xff"
         assert (tmp / "el.jpg").read_bytes() == jpg
+        # WebP (RIFF....WEBP) from the type and from the path's extension, for a locator and a page.
+        webp = await ui.get_by_test_id("total").screenshot(type="webp", quality=80)
+        assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        webp = await ui.get_by_test_id("total").screenshot(path=tmp / "el.webp")
+        assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        assert (tmp / "el.webp").read_bytes() == webp
+        webp = await ui.screenshot(type="webp", quality=80)
+        assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        webp = await ui.screenshot(path=tmp / "page.webp")
+        assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        assert (tmp / "page.webp").read_bytes() == webp
         clip = await ui.screenshot(clip={"x": 10, "y": 50, "width": 40, "height": 20})
         assert clip[:4] == b"\x89PNG"
         assert (int.from_bytes(clip[16:20], "big"), int.from_bytes(clip[20:24], "big")) == (40, 20)
@@ -315,11 +326,11 @@ async def async_smoke(base: str, tmp: Path) -> None:
         )
         assert pdf_bytes[:5] == b"%PDF-"
         assert (tmp / "report.pdf").read_bytes() == pdf_bytes
-        with pytest.raises(ValueError, match="not png or jpeg"):
-            await ui.screenshot(type="webp")
-        with pytest.raises(ValueError, match="only .png, .jpg and .jpeg"):
-            await ui.screenshot(path=tmp / "out.webp")
-        with pytest.raises(ValueError, match="JPEG only"):
+        with pytest.raises(ValueError, match="not png, jpeg or webp"):
+            await ui.screenshot(type="gif")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="only .png, .jpg, .jpeg and .webp"):
+            await ui.screenshot(path=tmp / "out.bmp")
+        with pytest.raises(ValueError, match="JPEG and WebP only"):
             await ui.screenshot(type="png", quality=50)
         with pytest.raises(ValueError, match="animations"):
             await ui.screenshot(animations="bogus")  # type: ignore[arg-type]
@@ -1116,6 +1127,11 @@ def test_sync_api(base, tmp_path):
         page.goto("data:text/html,<div id=box style='width:30px;height:15px;background:blue'>hi</div>")
         assert page.screenshot(type="jpeg", quality=60)[:3] == b"\xff\xd8\xff"
         assert page.locator("#box").screenshot(type="jpeg")[:3] == b"\xff\xd8\xff"
+        webp = page.screenshot(type="webp", quality=60)
+        assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        webp = page.locator("#box").screenshot(path=tmp_path / "box.webp")
+        assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+        assert (tmp_path / "box.webp").read_bytes() == webp
         assert page.pdf(format="Letter", margin={"top": "10mm"})[:5] == b"%PDF-"
         page.close()
 
