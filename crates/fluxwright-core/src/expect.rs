@@ -254,9 +254,7 @@ fn format_expect_error(
 }
 
 async fn ensure_attached(locator: &Locator<'_>, limit: Duration) -> Result<Option<Probe>> {
-    if locator.lease().is_closed() {
-        return Err(Error::Other("page is closed".into()));
-    }
+    locator.lease().check_open()?;
     match with_timeout(Some(limit), locator.count()).await {
         Ok(0) => Ok(Some(Probe::NotAttached)),
         Ok(_) => Ok(None),
@@ -349,9 +347,7 @@ impl<'a> LocatorExpect<'a> {
             self.timeout,
             self.poll_interval,
             |limit| async move {
-                if locator.lease().is_closed() {
-                    return Err(Error::Other("page is closed".into()));
-                }
+                locator.lease().check_open()?;
                 if require_attached {
                     if let Some(early) = ensure_attached(locator, limit).await? {
                         return Ok(early);
@@ -419,9 +415,7 @@ impl<'a> LocatorExpect<'a> {
             self.timeout,
             self.poll_interval,
             |limit| async move {
-                if locator.lease().is_closed() {
-                    return Err(Error::Other("page is closed".into()));
-                }
+                locator.lease().check_open()?;
                 match with_timeout(Some(limit), locator.count()).await {
                     Ok(0) => Ok(Probe::Value {
                         matched: false,
@@ -692,9 +686,7 @@ impl<'a> LocatorExpect<'a> {
             self.timeout,
             self.poll_interval,
             |limit| async move {
-                if locator.lease().is_closed() {
-                    return Err(Error::Other("page is closed".into()));
-                }
+                locator.lease().check_open()?;
                 match with_timeout(Some(limit), locator.count()).await {
                     Ok(actual) => Ok(Probe::Value {
                         matched: actual == expected,
@@ -769,9 +761,7 @@ impl<'a> PageExpect<'a> {
             |limit| {
                 let expected_norm = expected_norm.clone();
                 async move {
-                    if page.is_closed() {
-                        return Err(Error::Other("page is closed".into()));
-                    }
+                    page.check_open()?;
                     match with_timeout(Some(limit), page.title()).await {
                         Ok(title) => {
                             let actual_norm = normalize_whitespace(&title);
@@ -805,9 +795,7 @@ impl<'a> PageExpect<'a> {
             |_| {
                 let resolved = resolved.clone();
                 async move {
-                    if page.is_closed() {
-                        return Err(Error::Other("page is closed".into()));
-                    }
+                    page.check_open()?;
                     let actual = page.url();
                     Ok(Probe::Value {
                         matched: actual == resolved,
@@ -894,9 +882,7 @@ async fn capture_png_shot(
     options: &ToHaveScreenshotOptions,
     limit: Duration,
 ) -> Result<Vec<u8>> {
-    if page.is_closed() {
-        return Err(Error::Other("page is closed".into()));
-    }
+    page.check_open()?;
     let caret = if options.animations == Animations::Allow
         && options.caret == Some(fluxwright_cdp::ScreenshotCaret::Hide)
     {
@@ -994,9 +980,7 @@ async fn run_to_have_screenshot_inner(
     hide_caret: bool,
 ) -> Result<()> {
     let (baseline_path, actual_path, diff_path) = artifact_paths(path)?;
-    if page.is_closed() {
-        return Err(Error::Other("page is closed".into()));
-    }
+    page.check_open()?;
     let shot_limit = |remaining: Duration| -> Duration {
         remaining.clamp(Duration::from_millis(100), Duration::from_secs(2))
     };
