@@ -2820,11 +2820,9 @@ impl CdpPage {
 
     /// Every cookie in this page's context, plus localStorage (and IndexedDB when requested) of the current origin.
     pub async fn storage_state_with(&self, include_indexed_db: bool, timeout: Duration) -> Result<StorageState> {
-        let res = self
-            .browser
-            .call("Storage.getCookies", json!({ "browserContextId": self.context_id.0 }), None, timeout)
-            .await?;
-        let cookies = res["cookies"].as_array().map(|a| a.iter().filter_map(Cookie::from_cdp).collect()).unwrap_or_default();
+        // Collect page storage before reading context cookies: both scripts read `document.cookie`,
+        // flushing any prior async `document.cookie = ...` write through Blink's synchronous
+        // `GetCookiesString` IPC before `Storage.getCookies` queries the Network Service.
         let js = if include_indexed_db { STORAGE_WITH_INDEXED_DB_JS } else { LOCAL_STORAGE_JS };
         let mut local: Option<OriginStorage> = serde_json::from_value(self.evaluate(js, timeout).await?).unwrap_or(None);
         if let Some(ref mut orig) = local {
@@ -2836,6 +2834,11 @@ impl CdpPage {
             .into_iter()
             .filter(|o| !o.local_storage.is_empty() || o.indexed_db.as_ref().is_some_and(|d| !d.is_empty()))
             .collect();
+        let res = self
+            .browser
+            .call("Storage.getCookies", json!({ "browserContextId": self.context_id.0 }), None, timeout)
+            .await?;
+        let cookies = res["cookies"].as_array().map(|a| a.iter().filter_map(Cookie::from_cdp).collect()).unwrap_or_default();
         Ok(StorageState { cookies, origins })
     }
 

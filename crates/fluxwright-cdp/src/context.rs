@@ -528,11 +528,16 @@ try {{ \
 }
 
 /// localStorage of the page's own origin, or `null` where there is none (about:blank, data:).
+/// Reads `document.cookie` in `finally` so Blink's synchronous `GetCookiesString` IPC flushes any
+/// prior async `document.cookie = ...` write on the same `RestrictedCookieManager` pipe before
+/// `Storage.getCookies` queries the Network Service.
 pub(crate) const LOCAL_STORAGE_JS: &str = "(() => { try { \
     const localStorage_ = Object.keys(localStorage).map(name => ({ name, value: localStorage.getItem(name) })); \
-    return { origin: location.origin, localStorage: localStorage_ }; } catch { return null; } })()";
+    return { origin: location.origin, localStorage: localStorage_ }; } catch { return null; } \
+    finally { try { void document.cookie; } catch {} } })()";
 
 /// localStorage + IndexedDB of the page's own origin, or `null` where there is none.
+/// Reads `document.cookie` in `finally` for the same Mojo cookie-pipe flush as `LOCAL_STORAGE_JS`.
 pub(crate) const STORAGE_WITH_INDEXED_DB_JS: &str = r#"(async () => {
   try {
     const origin = location.origin;
@@ -654,6 +659,8 @@ pub(crate) const STORAGE_WITH_INDEXED_DB_JS: &str = r#"(async () => {
     return { origin, localStorage: localStorage_, indexedDB: indexedDB_ };
   } catch {
     return null;
+  } finally {
+    try { void document.cookie; } catch {}
   }
 })()"#;
 
@@ -807,5 +814,14 @@ mod tests {
         let methods: Vec<&str> = e.calls(true).iter().map(|(m, _)| *m).collect();
         assert_eq!(methods, ["Emulation.setLocaleOverride"]);
         assert!(permission_types(&["bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn storage_collection_scripts_flush_document_cookie() {
+        assert!(LOCAL_STORAGE_JS.contains("document.cookie"), "{LOCAL_STORAGE_JS}");
+        assert!(
+            STORAGE_WITH_INDEXED_DB_JS.contains("document.cookie"),
+            "{STORAGE_WITH_INDEXED_DB_JS}"
+        );
     }
 }

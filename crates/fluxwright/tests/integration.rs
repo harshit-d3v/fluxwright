@@ -3258,6 +3258,22 @@ async fn persistent_profile_reuses_cookies_and_localstorage_across_jobs() {
     let p3 = eng.acquire_job(&JobOptions::default().profile("acct_1")).await.unwrap();
     p3.goto(&format!("{base}/")).await.unwrap();
     assert_eq!(p3.evaluate("localStorage.getItem('fw_theme')").await.unwrap(), "dark");
+    // Rapid document.cookie mutations immediately before storage_state() must not race
+    // Chromium's async SetCookieFromString IPC, including after warming CookieJar's cache.
+    let _ = p3.evaluate("document.cookie").await.unwrap();
+    for i in 0..10 {
+        let expected = format!("v{i}");
+        p3.evaluate(&format!("document.cookie = 'fw_iter={expected}; Path=/'"))
+            .await
+            .unwrap();
+        let state = p3.storage_state().await.unwrap();
+        let seen = state
+            .cookies
+            .iter()
+            .find(|c| c.name == "fw_iter")
+            .map(|c| c.value.as_str());
+        assert_eq!(seen, Some(expected.as_str()), "iteration {i}: {state:?}");
+    }
     drop(p3);
 
     let _ = std::fs::remove_dir_all(&profiles_dir);
