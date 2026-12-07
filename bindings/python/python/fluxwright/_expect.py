@@ -48,7 +48,7 @@ MAX_PROBE_TIMEOUT_MS = 500.0
 DEFAULT_POLL_INTERVALS_MS: tuple[float, ...] = (100.0, 250.0, 500.0, 1000.0)
 
 _R = TypeVar("_R")
-_ProbeKind = Literal["value", "not-attached", "transient"]
+_ProbeKind = Literal["value", "not-attached", "transient", "deadline"]
 _ProbeResult = tuple[_ProbeKind, bool, str]
 
 _soft_errors_var: contextvars.ContextVar[list[AssertionError] | None] = contextvars.ContextVar(
@@ -183,6 +183,29 @@ def _resolve_url(page: Any, expected: str | re.Pattern[str]) -> str | re.Pattern
     return expected
 
 
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        with suppress(BaseException):
+            task.exception()
+
+
+async def _await_with_deadline(awaitable: Awaitable[Any], deadline: float) -> tuple[bool, Any]:
+    task = asyncio.ensure_future(awaitable)
+    remaining_s = max(0.0, deadline - time.monotonic())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=remaining_s)
+    except BaseException:
+        task.cancel()
+        task.add_done_callback(_consume_task_result)
+        raise
+    if task in done:
+        return False, task.result()
+    task.cancel()
+    task.add_done_callback(_consume_task_result)
+    await asyncio.wait({task}, timeout=0.05)
+    return True, None
+
+
 async def _poll_until(
     *,
     target_label: str,
@@ -196,6 +219,7 @@ async def _poll_until(
     unlimited = timeout_ms == 0.0
     deadline = None if unlimited else time.monotonic() + (timeout_ms / 1000.0)
     last_known_desc: str | None = None
+    last_err_desc: str | None = None
     for attempt in itertools.count():
         interval_s = intervals[min(attempt, len(intervals) - 1)] / 1000.0
         remaining_ms = None if deadline is None else max(0.0, (deadline - time.monotonic()) * 1000.0)
@@ -214,8 +238,21 @@ async def _poll_until(
         elif kind == "not-attached":
             actual_desc = "element not found (count: 0)"
             last_known_desc = actual_desc
-        elif last_known_desc is not None:
-            actual_desc = last_known_desc
+        elif kind == "deadline":
+            if last_known_desc is not None:
+                actual_desc = last_known_desc
+            elif last_err_desc is not None:
+                actual_desc = last_err_desc
+            exp_text = f"not {expected_desc}" if negated else expected_desc
+            raise AssertionError(
+                f"{target_label}.{matcher}: Timed out {timeout_ms:g}ms waiting for assertion.\n"
+                f"Expected: {exp_text}\n"
+                f"Actual: {actual_desc}"
+            )
+        else:
+            last_err_desc = actual_desc
+            if last_known_desc is not None:
+                actual_desc = last_known_desc
 
         if deadline is not None:
             rem_s = deadline - time.monotonic()
@@ -1278,10 +1315,17 @@ class _PollMatchers(Generic[_R]):
         self._message = message
 
     async def _poll(self, matcher: str, expected_desc: str, negated: bool, test: Callable[[Any], bool]) -> None:
+        deadline = None if self._timeout == 0.0 else time.monotonic() + (self._timeout / 1000.0)
+
         async def probe(_limit_ms: float) -> _ProbeResult:
             value = self._fn()
             if inspect.isawaitable(value):
-                value = await value
+                if deadline is None:
+                    value = await value
+                else:
+                    timed_out, value = await _await_with_deadline(value, deadline)
+                    if timed_out:
+                        return "deadline", False, "no value in time"
             return "value", bool(test(value)), repr(value)
 
         try:

@@ -460,6 +460,84 @@ def test_expect_poll_without_a_browser():
         assert len(async_expect.soft_errors()) == 2
         async_expect.clear_soft_errors()
 
+        # Hung async callback is cut off at the timeout (VIR-47).
+        async def hang() -> int:
+            await asyncio.Future()
+            return 1
+
+        t0 = time.monotonic()
+        with pytest.raises(AssertionError, match=r"Actual: no value in time"):
+            await async_expect.poll(hang, timeout=100, intervals=[10]).to_equal(1)
+        assert time.monotonic() - t0 < 1.0, "hung async callback exceeded timeout"
+
+        # Last observed value is preserved when a later async callback hangs.
+        hang_after = 0
+
+        async def value_then_hang() -> int:
+            nonlocal hang_after
+            hang_after += 1
+            if hang_after == 1:
+                return 1
+            await asyncio.Future()
+            return 2
+
+        with pytest.raises(AssertionError, match=r"Actual: 1"):
+            await async_expect.poll(value_then_hang, timeout=100, intervals=[10]).to_equal(2)
+        assert hang_after == 2
+
+        # Prior transient error is preserved when a later async callback hangs at the deadline.
+        err_then_hang = 0
+
+        async def error_then_hang() -> int:
+            nonlocal err_then_hang
+            err_then_hang += 1
+            if err_then_hang == 1:
+                raise RuntimeError("service 503")
+            await asyncio.Future()
+            return 200
+
+        with pytest.raises(AssertionError, match=r"Actual: error: service 503"):
+            await async_expect.poll(error_then_hang, timeout=100, intervals=[10]).to_equal(200)
+        assert err_then_hang == 2
+
+        # timeout=0 (unlimited) still awaits async callbacks cleanly.
+        unlimited_calls = 0
+
+        async def unlimited_probe() -> int:
+            nonlocal unlimited_calls
+            unlimited_calls += 1
+            await asyncio.sleep(0)
+            return unlimited_calls
+
+        await async_expect.poll(unlimited_probe, timeout=0, intervals=[10]).to_equal(2)
+        assert unlimited_calls == 2
+
+        # A callback's own TimeoutError before the deadline is retried, not treated as a hung probe.
+        timeout_calls = 0
+
+        async def raises_timeout_then_ok() -> str:
+            nonlocal timeout_calls
+            timeout_calls += 1
+            if timeout_calls == 1:
+                raise TimeoutError("inner timeout")
+            return "ok"
+
+        await async_expect.poll(raises_timeout_then_ok, timeout=500, intervals=[10]).to_equal("ok")
+        assert timeout_calls == 2
+
+        async def always_raises_timeout() -> str:
+            raise TimeoutError("inner timeout")
+
+        with pytest.raises(AssertionError, match=r"Actual: error: inner timeout"):
+            await async_expect.poll(always_raises_timeout, timeout=100, intervals=[20]).to_equal("ok")
+
+        # Slow async callback exceeding MAX_PROBE_TIMEOUT_MS (500ms) still succeeds within timeout.
+        async def slow_ok() -> int:
+            await asyncio.sleep(0.6)
+            return 42
+
+        await async_expect.poll(slow_ok, timeout=2000, intervals=[10]).to_equal(42)
+
     asyncio.run(_run_async())
 
     sync_expect.clear_soft_errors()
