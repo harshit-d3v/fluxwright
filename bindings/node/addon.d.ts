@@ -109,6 +109,8 @@ export interface PollAssertions<T> {
   toBeLessThanOrEqual(expected: number): Promise<void>
   toBeCloseTo(expected: number, numDigits?: number): Promise<void>
   toHaveLength(expected: number): Promise<void>
+  toHaveProperty(keyPath: string | Array<string>, value?: unknown): Promise<void>
+  toThrow(expected?: string | RegExp | (new (...args: any[]) => Error)): Promise<void>
 }
 
 /** Calls `fn` (sync or async) until the chained matcher passes; errors it throws are retried. */

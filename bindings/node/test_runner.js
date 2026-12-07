@@ -5,9 +5,8 @@ const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { isDeepStrictEqual } = require('node:util')
 const fluxwright = require('./addon.js')
-const { setSoftErrorCollector } = require('./expect.js')
+const { setSoftErrorCollector, VALUE_MATCHERS, formatValue } = require('./expect.js')
 
 const DEFAULT_TEST_TIMEOUT_MS = 30_000
 
@@ -59,17 +58,6 @@ class SkipSignal extends Error {
   }
 }
 
-function formatVal(v) {
-  try {
-    if (v instanceof RegExp) return String(v)
-    if (typeof v === 'undefined') return 'undefined'
-    if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`
-    return JSON.stringify(v)
-  } catch {
-    return String(v)
-  }
-}
-
 class ValueAssertions {
   #actual
   #negated
@@ -85,14 +73,16 @@ class ValueAssertions {
     return new ValueAssertions(this.#actual, !this.#negated, this.#onSoftError)
   }
 
-  #assert(pass, matcher, expectedDesc, actualDesc = formatVal(this.#actual)) {
+  #run(matcher, args) {
+    const { expected, match } = VALUE_MATCHERS[matcher](...args)
+    const { pass, actualDesc } = match(this.#actual)
     const ok = this.#negated ? !pass : pass
     if (ok) return
     const prefix = this.#negated ? 'not ' : ''
     const err = new assert.AssertionError({
-      message: `expect(received).${this.#negated ? 'not.' : ''}${matcher}\nExpected: ${prefix}${expectedDesc}\nReceived: ${actualDesc}`,
+      message: `expect(received).${this.#negated ? 'not.' : ''}${matcher}\nExpected: ${prefix}${expected}\nReceived: ${actualDesc ?? formatValue(this.#actual)}`,
       actual: this.#actual,
-      expected: expectedDesc,
+      expected,
       operator: matcher,
     })
     if (this.#onSoftError) {
@@ -102,135 +92,20 @@ class ValueAssertions {
     throw err
   }
 
-  toBe(expected) {
-    this.#assert(Object.is(this.#actual, expected), 'toBe', formatVal(expected))
-  }
-
-  toEqual(expected) {
-    this.#assert(isDeepStrictEqual(this.#actual, expected), 'toEqual', formatVal(expected))
-  }
-
-  toStrictEqual(expected) {
-    this.#assert(isDeepStrictEqual(this.#actual, expected), 'toStrictEqual', formatVal(expected))
-  }
-
-  toContain(expected) {
-    let has = false
-    if (typeof this.#actual === 'string') {
-      has = this.#actual.includes(String(expected))
-    } else if (Array.isArray(this.#actual)) {
-      has = this.#actual.includes(expected)
-    } else if (this.#actual instanceof Set) {
-      has = this.#actual.has(expected)
-    } else if (this.#actual && typeof this.#actual[Symbol.iterator] === 'function') {
-      has = [...this.#actual].includes(expected)
+  static {
+    for (const matcher of Object.keys(VALUE_MATCHERS)) {
+      const method = {
+        [matcher](...args) {
+          return this.#run(matcher, args)
+        },
+      }[matcher]
+      Object.defineProperty(ValueAssertions.prototype, matcher, {
+        value: method,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      })
     }
-    this.#assert(has, 'toContain', formatVal(expected))
-  }
-
-  toMatch(pattern) {
-    let ok
-    if (pattern instanceof RegExp) {
-      const re = new RegExp(pattern.source, pattern.flags.replace(/g/g, ''))
-      re.lastIndex = 0
-      ok = re.test(String(this.#actual))
-    } else {
-      ok = String(this.#actual).includes(String(pattern))
-    }
-    this.#assert(ok, 'toMatch', formatVal(pattern))
-  }
-
-  toBeTruthy() {
-    this.#assert(Boolean(this.#actual), 'toBeTruthy', 'truthy')
-  }
-
-  toBeFalsy() {
-    this.#assert(!this.#actual, 'toBeFalsy', 'falsy')
-  }
-
-  toBeNull() {
-    this.#assert(this.#actual === null, 'toBeNull', 'null')
-  }
-
-  toBeUndefined() {
-    this.#assert(this.#actual === undefined, 'toBeUndefined', 'undefined')
-  }
-
-  toBeDefined() {
-    this.#assert(this.#actual !== undefined, 'toBeDefined', 'defined')
-  }
-
-  toBeGreaterThan(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual > n, 'toBeGreaterThan', `> ${n}`)
-  }
-
-  toBeGreaterThanOrEqual(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual >= n, 'toBeGreaterThanOrEqual', `>= ${n}`)
-  }
-
-  toBeLessThan(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual < n, 'toBeLessThan', `< ${n}`)
-  }
-
-  toBeLessThanOrEqual(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual <= n, 'toBeLessThanOrEqual', `<= ${n}`)
-  }
-
-  toBeCloseTo(n, numDigits = 2) {
-    const pass =
-      typeof this.#actual === 'number' &&
-      Math.abs(this.#actual - n) < Math.pow(10, -numDigits) / 2
-    this.#assert(pass, 'toBeCloseTo', `${n} (precision ${numDigits})`)
-  }
-
-  toHaveLength(len) {
-    const actualLen = this.#actual != null ? this.#actual.length ?? this.#actual.size : undefined
-    this.#assert(actualLen === len, 'toHaveLength', `length ${len}`, `length ${actualLen}`)
-  }
-
-  toHaveProperty(keyPath, expectedValue) {
-    const parts = Array.isArray(keyPath) ? keyPath : String(keyPath).split('.')
-    let cur = this.#actual
-    let exists = true
-    for (const part of parts) {
-      if (cur == null || (typeof cur !== 'object' && typeof cur !== 'function') || !(part in Object(cur))) {
-        exists = false
-        cur = undefined
-        break
-      }
-      cur = cur[part]
-    }
-    const hasExpected = arguments.length >= 2
-    const pass = exists && (!hasExpected || isDeepStrictEqual(cur, expectedValue))
-    this.#assert(pass, 'toHaveProperty', hasExpected ? `${parts.join('.')} = ${formatVal(expectedValue)}` : parts.join('.'))
-  }
-
-  toThrow(expected) {
-    if (typeof this.#actual !== 'function') {
-      throw new TypeError('expect(fn).toThrow: received value must be a function')
-    }
-    let threw = false
-    let caught
-    try {
-      this.#actual()
-    } catch (err) {
-      threw = true
-      caught = err
-    }
-    let pass = threw
-    if (pass && expected !== undefined) {
-      const msg = caught instanceof Error ? caught.message : String(caught)
-      if (expected instanceof RegExp) {
-        const re = new RegExp(expected.source, expected.flags.replace(/g/g, ''))
-        re.lastIndex = 0
-        pass = re.test(msg)
-      } else if (typeof expected === 'string') {
-        pass = msg.includes(expected)
-      } else if (typeof expected === 'function') {
-        pass = caught instanceof expected
-      }
-    }
-    this.#assert(pass, 'toThrow', expected === undefined ? 'error' : formatVal(expected), threw ? String(caught) : 'did not throw')
   }
 }
 

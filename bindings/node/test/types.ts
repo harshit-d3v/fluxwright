@@ -338,6 +338,10 @@ export async function typed(): Promise<void> {
   await polled.not.toBeGreaterThan(500)
   await expect.soft.poll(() => 'ok').toEqual('ok')
   await softExpect.poll(() => [1, 2]).toContain(2)
+  await expect.poll(() => ({ a: { b: 1 } })).toHaveProperty('a.b', 1)
+  await expect.poll(() => ({ a: { b: 1 } })).toHaveProperty(['a', 'b'])
+  await expect.poll(() => () => { throw new Error('boom') }).toThrow(/boom/)
+  await expect.poll(() => () => { throw new TypeError('bad') }).toThrow(TypeError)
   // @ts-expect-error toBe takes the polled value's type
   await expect.poll(() => 200).toBe('200')
   // @ts-expect-error intervals are numbers of ms

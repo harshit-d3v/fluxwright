@@ -136,6 +136,91 @@ for (const msg of [
   const { expect: runnerExpect } = require('../test_runner.js')
   await runnerExpect.poll(async () => [1, 2]).toContain(2)
   assert.equal(runnerExpect.soft.poll, expect.soft.poll)
+
+  // Shared value matchers: toHaveProperty and toThrow on expect.poll (VIR-47).
+  let propAttempt = 0
+  await expect.poll(() => (++propAttempt < 2 ? { a: {} } : { a: { b: 42 } }), { intervals: [10] }).toHaveProperty('a.b', 42)
+  await expect.poll(() => ({ a: { b: undefined } })).toHaveProperty(['a', 'b'], undefined)
+  await expect.poll(() => ({ a: {} })).not.toHaveProperty('a.b')
+  let throwAttempt = 0
+  await expect.poll(
+    () => {
+      const n = ++throwAttempt
+      return () => {
+        if (n >= 2) throw new RangeError('out of bounds')
+      }
+    },
+    { intervals: [10] },
+  ).toThrow(RangeError)
+  await expect.poll(() => () => { throw new Error('boom') }).toThrow(/boom/)
+  await expect.poll(() => () => 'ok').not.toThrow()
+  await assert.rejects(
+    () => expect.poll(() => () => 'ok', { timeout: 80, intervals: [20] }).toThrow('boom'),
+    /Received: did not throw/,
+  )
+
+  // Hung async callback is cut off at the timeout (VIR-47).
+  const tHang = Date.now()
+  await assert.rejects(
+    () => expect.poll(() => new Promise(() => {}), { timeout: 100, intervals: [10] }).toBe(1),
+    /Received: no value in time/,
+  )
+  assert.ok(Date.now() - tHang < 1000, 'expect.poll hung beyond timeout')
+
+  // Late rejection after a hung callback cuts off must not cause an unhandled rejection.
+  await assert.rejects(
+    () => expect.poll(() => new Promise((_, rej) => setTimeout(() => rej(new Error('late')), 180)), { timeout: 60 }).toBe(1),
+    /Received: no value in time/,
+  )
+
+  // Prior observed value is preserved when a later callback hangs.
+  let hangAfter = 0
+  await assert.rejects(
+    () => expect.poll(() => (++hangAfter === 1 ? Promise.resolve(1) : new Promise(() => {})), { timeout: 100, intervals: [10] }).toBe(2),
+    /Received: 1/,
+  )
+  assert.equal(hangAfter, 2)
+
+  // Prior transient error is preserved when a later callback hangs at the deadline.
+  let errThenHang = 0
+  await assert.rejects(
+    () =>
+      expect
+        .poll(
+          async () => {
+            if (++errThenHang === 1) throw new Error('service 503')
+            return new Promise(() => {})
+          },
+          { timeout: 100, intervals: [10] },
+        )
+        .toBe(200),
+    /Received: error: service 503/,
+  )
+  assert.equal(errThenHang, 2)
+
+  // timeout: 0 (unlimited) and > 2^31-1 ms (MAX_TIMER_MS) still await async callbacks beyond 1ms.
+  let unlimitedCalls = 0
+  await expect
+    .poll(() => new Promise((r) => setTimeout(() => r(++unlimitedCalls), 30)), { timeout: 0, intervals: [10] })
+    .toBe(2)
+  assert.equal(unlimitedCalls, 2)
+  await expect
+    .poll(() => new Promise((r) => setTimeout(() => r('overflow-safe'), 30)), { timeout: 2 ** 31 })
+    .toBe('overflow-safe')
+
+  // A callback throwing an error with message "no value in time" before deadline is still retried.
+  let sameMsgCalls = 0
+  await expect.poll(
+    async () => {
+      if (++sameMsgCalls === 1) throw new Error('no value in time')
+      return 'ok'
+    },
+    { timeout: 500, intervals: [10] },
+  ).toBe('ok')
+  assert.equal(sameMsgCalls, 2)
+
+  // Slow async callback exceeding MAX_PROBE_TIMEOUT_MS (500ms) still succeeds within timeout.
+  await expect.poll(() => new Promise((r) => setTimeout(() => r(42), 600)), { timeout: 2000, intervals: [10] }).toBe(42)
 }
 
 // Regression (VIR-55): transient timeout on a later probe does not clobber last observed state.

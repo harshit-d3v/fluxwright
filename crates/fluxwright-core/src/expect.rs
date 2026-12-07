@@ -66,6 +66,7 @@ enum Probe {
     Value { matched: bool, actual: String },
     NotAttached,
     Transient(String),
+    Deadline(String),
 }
 
 fn normalize_whitespace(s: &str) -> String {
@@ -270,13 +271,22 @@ async fn poll_until<F, Fut>(
     negated: bool,
     timeout: Duration,
     poll_interval: Duration,
-    probe: F,
+    mut probe: F,
 ) -> Result<()>
 where
     F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Probe>>,
 {
-    poll_until_intervals(target, matcher, expected, negated, timeout, &[poll_interval], probe).await
+    poll_until_intervals(
+        target,
+        matcher,
+        expected,
+        negated,
+        timeout,
+        &[poll_interval],
+        |remaining| probe(probe_timeout(remaining)),
+    )
+    .await
 }
 
 /// [`poll_until`] that waits `intervals[n]` after the n-th probe; the last interval repeats.
@@ -296,10 +306,10 @@ where
     let start = Instant::now();
     let mut attempt = 0usize;
     let mut last_known: Option<String> = None;
+    let mut last_err: Option<String> = None;
     loop {
         let remaining = timeout.saturating_sub(start.elapsed());
-        let mut fallback_err: Option<String> = None;
-        match probe(probe_timeout(remaining)).await? {
+        match probe(remaining).await? {
             Probe::Value { matched, actual } => {
                 let ok = if negated { !matched } else { matched };
                 if ok {
@@ -312,8 +322,17 @@ where
             }
             Probe::Transient(msg) => {
                 if last_known.is_none() {
-                    fallback_err = Some(format!("error: {msg}"));
+                    last_err = Some(format!("error: {msg}"));
                 }
+            }
+            Probe::Deadline(msg) => {
+                let actual = last_known
+                    .as_deref()
+                    .or(last_err.as_deref())
+                    .unwrap_or(msg.as_str());
+                return Err(format_expect_error(
+                    target, matcher, expected, actual, negated, timeout,
+                ));
             }
         }
 
@@ -321,7 +340,7 @@ where
         if elapsed >= timeout {
             let actual = last_known
                 .as_deref()
-                .or(fallback_err.as_deref())
+                .or(last_err.as_deref())
                 .unwrap_or("error: timed out");
             return Err(format_expect_error(
                 target, matcher, expected, actual, negated, timeout,
@@ -348,8 +367,9 @@ const DEFAULT_POLL_INTERVALS: &[Duration] = &[
 ///
 /// Waits `intervals` between calls; the last one repeats, and an empty slice means Playwright's
 /// 100, 250, 500, 1000ms. Errors from `probe` are retried like a locator probe's, except fatal ones
-/// (a closed page or engine), which are returned at once. On timeout the error names `expected`
-/// and the last value (or error) received.
+/// (a closed page or engine), which are returned at once. A pending probe future is dropped at the
+/// deadline. On timeout the error names `expected` and the last value or error received (or
+/// `no value in time` if no attempt finished before the deadline).
 pub async fn expect_poll<T, F, Fut, M>(
     expected: &str,
     timeout: Duration,
@@ -376,17 +396,18 @@ where
         false,
         timeout,
         intervals,
-        |_| {
-            let value = probe();
+        |remaining| {
+            let fut = probe();
             async move {
-                Ok(match value.await {
-                    Ok(value) => Probe::Value {
+                match tokio::time::timeout(remaining, fut).await {
+                    Ok(Ok(value)) => Ok(Probe::Value {
                         matched: matches(&value),
                         actual: format!("{value:?}"),
-                    },
-                    Err(e) if is_fatal_error(&e) => return Err(e),
-                    Err(e) => Probe::Transient(e.to_string()),
-                })
+                    }),
+                    Ok(Err(e)) if is_fatal_error(&e) => Err(e),
+                    Ok(Err(e)) => Ok(Probe::Transient(e.to_string())),
+                    Err(_) => Ok(Probe::Deadline("no value in time".into())),
+                }
             }
         },
     )
@@ -1536,5 +1557,105 @@ mod tests {
         assert!(err.is_timeout());
         let msg = err.to_string();
         assert!(msg.contains("actual error: probe timeout"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn expect_poll_cuts_off_hung_callback_at_timeout() {
+        let start = Instant::now();
+        let err = expect_poll(
+            "1",
+            Duration::from_millis(80),
+            &[Duration::from_millis(10)],
+            std::future::pending::<Result<u32>>,
+            |n: &u32| *n == 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1), "hung beyond timeout");
+        assert!(err.is_timeout(), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("actual no value in time"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn expect_poll_preserves_last_error_when_later_callback_hangs() {
+        let mut calls = 0u32;
+        let err = expect_poll(
+            "200",
+            Duration::from_millis(100),
+            &[Duration::from_millis(10)],
+            || {
+                calls += 1;
+                let n = calls;
+                async move {
+                    if n == 1 {
+                        Err(Error::Other("service 503".into()))
+                    } else {
+                        std::future::pending::<Result<u32>>().await
+                    }
+                }
+            },
+            |n: &u32| *n == 200,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(err.is_timeout(), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("actual error: service 503"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn expect_poll_preserves_last_value_when_later_callback_hangs() {
+        let mut calls = 0u32;
+        let err = expect_poll(
+            "2",
+            Duration::from_millis(100),
+            &[Duration::from_millis(10)],
+            || {
+                calls += 1;
+                let n = calls;
+                async move {
+                    if n == 1 {
+                        Ok(1u32)
+                    } else {
+                        std::future::pending::<Result<u32>>().await
+                    }
+                }
+            },
+            |n: &u32| *n == 2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(err.is_timeout(), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("actual 1"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn expect_poll_allows_callback_slower_than_max_probe_timeout_and_retries_timeout_errors() {
+        let mut calls = 0u32;
+        expect_poll(
+            "7",
+            Duration::from_secs(2),
+            &[Duration::from_millis(10)],
+            || {
+                calls += 1;
+                let n = calls;
+                async move {
+                    if n == 1 {
+                        Err(Error::Cdp(fluxwright_cdp::Error::timeout("inner", 10)))
+                    } else {
+                        tokio::time::sleep(MAX_PROBE_TIMEOUT + Duration::from_millis(60)).await;
+                        Ok(7u32)
+                    }
+                }
+            },
+            |n: &u32| *n == 7,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
     }
 }
