@@ -1,6 +1,6 @@
 {
   "name": "fluxwright-mcp",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "High-concurrency Chromium MCP server for Claude, Codex, and Cursor (26 Playwright-parity tools, ARIA snapshots, API capture).",
   "bin": {
     "fluxwright-mcp": "bin/fluxwright-mcp.js"
@@ -42,12 +42,12 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "fluxwright-mcp-darwin-arm64": "0.16.0",
-    "fluxwright-mcp-darwin-x64": "0.16.0",
-    "fluxwright-mcp-linux-arm64-gnu": "0.16.0",
-    "fluxwright-mcp-linux-x64-gnu": "0.16.0",
-    "fluxwright-mcp-linux-x64-musl": "0.16.0",
-    "fluxwright-mcp-win32-arm64": "0.16.0",
-    "fluxwright-mcp-win32-x64": "0.16.0"
+    "fluxwright-mcp-darwin-arm64": "0.16.1",
+    "fluxwright-mcp-darwin-x64": "0.16.1",
+    "fluxwright-mcp-linux-arm64-gnu": "0.16.1",
+    "fluxwright-mcp-linux-x64-gnu": "0.16.1",
+    "fluxwright-mcp-linux-x64-musl": "0.16.1",
+    "fluxwright-mcp-win32-arm64": "0.16.1",
+    "fluxwright-mcp-win32-x64": "0.16.1"
   }
 }
