@@ -1190,6 +1190,7 @@ impl CdpBrowser {
                                         .get(&opener)
                                         .and_then(|p| p.popups.clone());
                                     if let Some(tx) = popup_tx {
+                                        let is_fallback_context = me.is_fallback_context(&ctx_id).await;
                                         let page = CdpPage {
                                             browser: me.conn.clone(),
                                             browser_pid: me.pid,
@@ -1197,6 +1198,7 @@ impl CdpBrowser {
                                             headless: me.headless,
                                             is_remote: me.is_remote(),
                                             context_id: ContextId(ctx_id),
+                                            is_fallback_context,
                                             target_id: TargetId(target_id),
                                             opener_id: Some(TargetId(opener)),
                                             session_id: SessionId(session_id),
@@ -1370,11 +1372,15 @@ impl CdpBrowser {
                             .as_ref()
                             .map(|s| s.http_defaults(None))
                             .unwrap_or_else(HttpContextDefaults::default);
+                        let cdp_ctx = match ctx {
+                            Some(id) if !self.is_fallback_context(&id).await => id,
+                            _ => String::new(),
+                        };
                         if let Some(req) = InterceptedRequest::from_paused(
                             &ev.params,
                             self.conn.clone(),
                             sid.clone(),
-                            ctx.unwrap_or_default(),
+                            cdp_ctx,
                             defaults,
                         ) {
                             let _ = routes.send(req);
@@ -1978,6 +1984,7 @@ impl CdpBrowser {
             headless: self.headless,
             is_remote: self.is_remote(),
             context_id: ctx.clone(),
+            is_fallback_context: is_fallback,
             target_id: TargetId(target_id),
             opener_id,
             session_id: SessionId(session_id),
@@ -2296,7 +2303,12 @@ impl CdpBrowser {
         url: &str,
         opts: &ApiRequestOptions,
     ) -> Result<ApiResponse> {
-        send_context_request(&self.conn, &ctx.0, defaults, url, opts, None).await
+        let cdp_ctx = if self.is_fallback_context(&ctx.0).await {
+            ""
+        } else {
+            ctx.0.as_str()
+        };
+        send_context_request(&self.conn, cdp_ctx, defaults, url, opts, None).await
     }
 
     pub async fn context_set_http_credentials(
@@ -3459,6 +3471,11 @@ mod tests {
                         ws.send(Message::Text(ev.to_string().into())).await.unwrap();
                         json!({ "id": id, "result": { "targetId": "T-LIGHT-1" } })
                     }
+                    "Runtime.evaluate" => json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "value": null } }
+                    }),
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
                 if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
@@ -3499,6 +3516,36 @@ mod tests {
             .await
             .expect("create_page in fallback default context");
         assert_eq!(page.target_id.0, "T-LIGHT-1");
+        assert!(page.is_fallback_context);
+        page.cookies_for_urls(&[], Duration::from_secs(2)).await.unwrap();
+        page.storage_state(Duration::from_secs(2)).await.unwrap();
+        page.clear_cookies(Duration::from_secs(2)).await.unwrap();
+
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: fw=1; Path=/\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let resp = browser
+            .context_api_fetch(
+                &ctx,
+                &HttpContextDefaults::default(),
+                &format!("http://{http_addr}/"),
+                &ApiRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let _ = http_srv.await;
 
         browser.dispose_context(&ctx).await.unwrap();
         browser.close().await.unwrap();
@@ -3506,15 +3553,18 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 
         let mut methods = Vec::new();
-        let mut create_target_had_ctx = false;
         while let Ok(msg) = seen_rx.try_recv() {
             let m = msg["method"].as_str().unwrap_or_default().to_string();
-            if m == "Target.createTarget" {
-                create_target_had_ctx = msg["params"].get("browserContextId").is_some();
-            }
+            assert!(
+                msg["params"].get("browserContextId").is_none(),
+                "fallback {m} must omit browserContextId: {msg}"
+            );
             methods.push(m);
         }
-        assert!(!create_target_had_ctx, "fallback Target.createTarget must omit browserContextId");
+        assert!(methods.iter().any(|m| m == "Target.createTarget"));
+        assert!(methods.iter().any(|m| m == "Storage.getCookies"));
+        assert!(methods.iter().any(|m| m == "Storage.setCookies"));
+        assert!(methods.iter().any(|m| m == "Storage.clearCookies"));
         assert!(methods.iter().any(|m| m == "Target.closeTarget"));
         assert!(!methods.iter().any(|m| m == "Target.disposeBrowserContext"));
     }
