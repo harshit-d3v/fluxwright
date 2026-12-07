@@ -198,10 +198,15 @@ for (const msg of [
   )
   assert.equal(errThenHang, 2)
 
-  // timeout: 0 (unlimited) still awaits async callbacks cleanly.
+  // timeout: 0 (unlimited) and > 2^31-1 ms (MAX_TIMER_MS) still await async callbacks beyond 1ms.
   let unlimitedCalls = 0
-  await expect.poll(async () => ++unlimitedCalls, { timeout: 0, intervals: [10] }).toBe(2)
+  await expect
+    .poll(() => new Promise((r) => setTimeout(() => r(++unlimitedCalls), 30)), { timeout: 0, intervals: [10] })
+    .toBe(2)
   assert.equal(unlimitedCalls, 2)
+  await expect
+    .poll(() => new Promise((r) => setTimeout(() => r('overflow-safe'), 30)), { timeout: 2 ** 31 })
+    .toBe('overflow-safe')
 
   // A callback throwing an error with message "no value in time" before deadline is still retried.
   let sameMsgCalls = 0
