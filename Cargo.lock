@@ -584,6 +584,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxwright-bidi"
+version = "0.15.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "fluxwright-cdp"
 version = "0.16.1"
 dependencies = [
