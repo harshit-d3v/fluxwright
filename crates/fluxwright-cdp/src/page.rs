@@ -2417,6 +2417,14 @@ impl CdpPage {
 
     /// Clears every cookie in this page's context.
     pub async fn clear_cookies(&self, timeout: Duration) -> Result<()> {
+        CdpBrowser::flush_context_cookies(
+            &self.browser,
+            &self.targets,
+            &self.context_id.0,
+            None,
+            timeout,
+        )
+        .await;
         self.browser
             .call(
                 "Storage.clearCookies",
@@ -2430,6 +2438,14 @@ impl CdpPage {
 
     /// Returns cookies in this page's context matching `urls` (or all cookies when empty).
     pub async fn cookies_for_urls(&self, urls: &[String], timeout: Duration) -> Result<Vec<Cookie>> {
+        CdpBrowser::flush_context_cookies(
+            &self.browser,
+            &self.targets,
+            &self.context_id.0,
+            None,
+            timeout,
+        )
+        .await;
         let res = self
             .browser
             .call(
@@ -2844,6 +2860,16 @@ impl CdpPage {
             .into_iter()
             .filter(|o| !o.local_storage.is_empty() || o.indexed_db.as_ref().is_some_and(|d| !d.is_empty()))
             .collect();
+        // Flush any sibling tabs/popups/OOPIFs in the same context (this session was just flushed
+        // by LOCAL_STORAGE_JS / STORAGE_WITH_INDEXED_DB_JS).
+        CdpBrowser::flush_context_cookies(
+            &self.browser,
+            &self.targets,
+            &self.context_id.0,
+            Some(self.sid()),
+            timeout,
+        )
+        .await;
         let res = self
             .browser
             .call(

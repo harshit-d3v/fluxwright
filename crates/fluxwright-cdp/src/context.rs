@@ -527,14 +527,31 @@ try {{ \
     }
 }
 
+/// Flushes pending async `document.cookie = ...` (`SetCookieFromString`) Mojo IPCs on this
+/// session's document and any accessible same-origin child frames by triggering Blink's
+/// synchronous `GetCookiesString` barrier.
+pub(crate) const FLUSH_DOCUMENT_COOKIE_JS: &str = "(() => { \
+    const seen = new Set(); \
+    const flush = (w) => { \
+        if (!w || seen.has(w)) return; \
+        seen.add(w); \
+        try { void w.document.cookie; } catch {} \
+        try { const n = w.frames.length; for (let i = 0; i < n; i++) { try { flush(w.frames[i]); } catch {} } } catch {} \
+    }; \
+    flush(window); \
+})()";
+
 /// localStorage of the page's own origin, or `null` where there is none (about:blank, data:).
-/// Reads `document.cookie` in `finally` so Blink's synchronous `GetCookiesString` IPC flushes any
-/// prior async `document.cookie = ...` write on the same `RestrictedCookieManager` pipe before
-/// `Storage.getCookies` queries the Network Service.
+/// Reads `document.cookie` (on the document and accessible same-origin child frames) in `finally`
+/// so Blink's synchronous `GetCookiesString` IPC flushes any prior async `document.cookie = ...`
+/// write on the same `RestrictedCookieManager` pipe before `Storage.getCookies` queries the
+/// Network Service.
 pub(crate) const LOCAL_STORAGE_JS: &str = "(() => { try { \
     const localStorage_ = Object.keys(localStorage).map(name => ({ name, value: localStorage.getItem(name) })); \
     return { origin: location.origin, localStorage: localStorage_ }; } catch { return null; } \
-    finally { try { void document.cookie; } catch {} } })()";
+    finally { const seen = new Set(); const flush = (w) => { if (!w || seen.has(w)) return; seen.add(w); \
+    try { void w.document.cookie; } catch {} \
+    try { const n = w.frames.length; for (let i = 0; i < n; i++) { try { flush(w.frames[i]); } catch {} } } catch {} }; flush(window); } })()";
 
 /// localStorage + IndexedDB of the page's own origin, or `null` where there is none.
 /// Reads `document.cookie` in `finally` for the same Mojo cookie-pipe flush as `LOCAL_STORAGE_JS`.
@@ -660,7 +677,14 @@ pub(crate) const STORAGE_WITH_INDEXED_DB_JS: &str = r#"(async () => {
   } catch {
     return null;
   } finally {
-    try { void document.cookie; } catch {}
+    const seen = new Set();
+    const flush = (w) => {
+      if (!w || seen.has(w)) return;
+      seen.add(w);
+      try { void w.document.cookie; } catch {}
+      try { const n = w.frames.length; for (let i = 0; i < n; i++) { try { flush(w.frames[i]); } catch {} } } catch {}
+    };
+    flush(window);
   }
 })()"#;
 
@@ -818,6 +842,10 @@ mod tests {
 
     #[test]
     fn storage_collection_scripts_flush_document_cookie() {
+        assert!(
+            FLUSH_DOCUMENT_COOKIE_JS.contains("document.cookie"),
+            "{FLUSH_DOCUMENT_COOKIE_JS}"
+        );
         assert!(LOCAL_STORAGE_JS.contains("document.cookie"), "{LOCAL_STORAGE_JS}");
         assert!(
             STORAGE_WITH_INDEXED_DB_JS.contains("document.cookie"),
