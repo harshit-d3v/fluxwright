@@ -3274,6 +3274,24 @@ async fn persistent_profile_reuses_cookies_and_localstorage_across_jobs() {
             .map(|c| c.value.as_str());
         assert_eq!(seen, Some(expected.as_str()), "iteration {i}: {state:?}");
     }
+    // Rapid document.cookie mutation followed immediately by ApiRequestContext::storage_state()
+    // (context_cookies) and clear_cookies() must flush Chromium's async SetCookieFromString IPC (VIR-60).
+    p3.evaluate("document.cookie = 'fw_clear=before; Path=/'")
+        .await
+        .unwrap();
+    let api_state = p3.request().storage_state().await.unwrap();
+    assert!(
+        api_state
+            .cookies
+            .iter()
+            .any(|c| c.name == "fw_clear" && c.value == "before"),
+        "{api_state:?}"
+    );
+    p3.evaluate("document.cookie = 'fw_clear=after; Path=/'")
+        .await
+        .unwrap();
+    p3.clear_cookies().await.unwrap();
+    assert!(p3.request().storage_state().await.unwrap().cookies.is_empty());
     drop(p3);
 
     let _ = std::fs::remove_dir_all(&profiles_dir);

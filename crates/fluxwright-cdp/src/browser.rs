@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::connection::{CdpEvent, Connection};
 use crate::context::{
     filter_cookies, permission_types, Cookie, CookieFilter, Emulation, StorageState,
+    FLUSH_DOCUMENT_COOKIE_JS,
 };
 use crate::error::{Error, LaunchOptions, Result};
 use crate::har::{HarContextScope, HarRecorder, RecordHarOptions};
@@ -2259,7 +2260,53 @@ impl CdpBrowser {
         }
     }
 
+    /// Best-effort, tightly bounded flush of Chromium's async `document.cookie` Mojo pipes across
+    /// live page and iframe sessions in `context` before browser-level `Storage.getCookies` or
+    /// `Storage.clearCookies`. Skips `exclude_session` when already flushed (e.g. `storage_state_with`).
+    pub(crate) async fn flush_context_cookies(
+        conn: &Connection,
+        targets: &Mutex<HashMap<String, TargetState>>,
+        context: &str,
+        exclude_session: Option<&str>,
+        timeout: Duration,
+    ) {
+        if conn.is_dead() {
+            return;
+        }
+        let flush_timeout = timeout.min(Duration::from_millis(250));
+        if flush_timeout.is_zero() {
+            return;
+        }
+        let sessions: Vec<String> = {
+            let map = targets.lock().await;
+            map.values()
+                .filter(|t| {
+                    t.browser_context_id.as_deref() == Some(context)
+                        && matches!(t.r#type.as_str(), "page" | "iframe")
+                        && !t.closed.load(Ordering::SeqCst)
+                })
+                .filter_map(|t| t.session_id.clone())
+                .filter(|sid| exclude_session != Some(sid.as_str()))
+                .collect()
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        let params = json!({
+            "expression": FLUSH_DOCUMENT_COOKIE_JS,
+            "returnByValue": true,
+        });
+        let _ = futures_util::future::join_all(sessions.into_iter().map(|sid| {
+            let p = params.clone();
+            async move {
+                let _ = call_cdp(conn, "Runtime.evaluate", p, Some(&sid), flush_timeout).await;
+            }
+        }))
+        .await;
+    }
+
     pub async fn context_cookies(&self, ctx: &ContextId, timeout: Duration) -> Result<Vec<Cookie>> {
+        Self::flush_context_cookies(&self.conn, &self.targets, &ctx.0, None, timeout).await;
         let params = if self.is_fallback_context(&ctx.0).await {
             json!({})
         } else {
@@ -2299,6 +2346,7 @@ impl CdpBrowser {
     }
 
     pub async fn context_clear_cookies(&self, ctx: &ContextId, timeout: Duration) -> Result<()> {
+        Self::flush_context_cookies(&self.conn, &self.targets, &ctx.0, None, timeout).await;
         let params = if self.is_fallback_context(&ctx.0).await {
             json!({})
         } else {
@@ -2351,6 +2399,8 @@ impl CdpBrowser {
         url: &str,
         opts: &ApiRequestOptions,
     ) -> Result<ApiResponse> {
+        let flush_budget = opts.timeout.unwrap_or(Duration::from_secs(10));
+        Self::flush_context_cookies(&self.conn, &self.targets, &ctx.0, None, flush_budget).await;
         let cdp_ctx = if self.is_fallback_context(&ctx.0).await {
             ""
         } else {
@@ -3617,5 +3667,115 @@ mod tests {
         assert!(methods.iter().any(|m| m == "Storage.clearCookies"));
         assert!(methods.iter().any(|m| m == "Target.closeTarget"));
         assert!(!methods.iter().any(|m| m == "Target.disposeBrowserContext"));
+    }
+
+    #[tokio::test]
+    async fn context_cookie_calls_flush_live_page_and_iframe_sessions_bounded() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
+        let stall_eval = Arc::new(AtomicBool::new(false));
+        let stall_srv = Arc::clone(&stall_eval);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let sid = req["sessionId"].as_str().map(str::to_owned);
+                let _ = seen_tx.send((method.to_string(), sid.clone()));
+                if method == "Runtime.evaluate"
+                    && sid.as_deref() == Some("s-page")
+                    && stall_srv.load(Ordering::SeqCst)
+                {
+                    // Simulate a tab blocked on a JS dialog/infinite loop: never reply.
+                    continue;
+                }
+                let reply = match method {
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
+                    "Runtime.evaluate" => {
+                        json!({ "id": id, "result": { "result": { "type": "undefined" } } })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let conn = Connection::connect(&format!("ws://{addr}")).await.unwrap();
+        let targets = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = targets.lock().await;
+            let mut mk = |tid: &str, ty: &str, ctx: &str, sid: &str, closed: bool| {
+                let mut t = TargetState::new(
+                    tid,
+                    ty.into(),
+                    String::new(),
+                    Some(ctx.into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                t.session_id = Some(sid.into());
+                t.closed.store(closed, Ordering::SeqCst);
+                map.insert(tid.to_string(), t);
+            };
+            mk("t-page", "page", "ctx-1", "s-page", false);
+            mk("t-iframe", "iframe", "ctx-1", "s-iframe", false);
+            mk("t-worker", "worker", "ctx-1", "s-worker", false);
+            mk("t-closed", "page", "ctx-1", "s-closed", true);
+            mk("t-other", "page", "ctx-2", "s-other", false);
+        }
+
+        // 1. Flush sends Runtime.evaluate to live page + iframe in ctx-1 only, skipping worker/closed/other-ctx.
+        CdpBrowser::flush_context_cookies(&conn, &targets, "ctx-1", None, Duration::from_secs(5))
+            .await;
+        let mut flushed_sids = Vec::new();
+        while let Ok((method, sid)) = seen_rx.try_recv() {
+            assert_eq!(method, "Runtime.evaluate");
+            flushed_sids.push(sid.unwrap());
+        }
+        flushed_sids.sort();
+        assert_eq!(flushed_sids, vec!["s-iframe", "s-page"]);
+
+        // 2. exclude_session skips the already-flushed session (e.g. CdpPage::storage_state_with).
+        CdpBrowser::flush_context_cookies(
+            &conn,
+            &targets,
+            "ctx-1",
+            Some("s-page"),
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut excl_sids = Vec::new();
+        while let Ok((method, sid)) = seen_rx.try_recv() {
+            assert_eq!(method, "Runtime.evaluate");
+            excl_sids.push(sid.unwrap());
+        }
+        assert_eq!(excl_sids, vec!["s-iframe"]);
+
+        // 3. A hung tab in ctx-1 bounds flush delay to ~250ms and never stalls or errors callers.
+        stall_eval.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        CdpBrowser::flush_context_cookies(&conn, &targets, "ctx-1", None, Duration::from_secs(10))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung flush must stay tightly bounded, took {elapsed:?}"
+        );
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }
