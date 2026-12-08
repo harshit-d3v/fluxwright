@@ -1766,7 +1766,7 @@ impl CdpBrowser {
         }
     }
 
-    async fn is_fallback_context(&self, id: &str) -> bool {
+    pub async fn is_fallback_context(&self, id: &str) -> bool {
         self.fallback_contexts.lock().await.contains(id)
     }
 

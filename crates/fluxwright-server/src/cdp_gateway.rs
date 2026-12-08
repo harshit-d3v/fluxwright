@@ -377,24 +377,34 @@ pub(crate) async fn ws_handler(
 
     let enforce_server_proxy = compute_enforce_server_proxy(&engine);
 
-    let lease = engine.acquire_context_with(&opts).await.map_err(|e| match e {
-        fluxwright::Error::ShuttingDown => ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shutting_down",
-            e.to_string(),
-        ),
-        fluxwright::Error::QueueFull => ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "capacity_exceeded",
-            e.to_string(),
-        ),
-        fluxwright::Error::AcquireTimeout => ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "acquire_timeout",
-            e.to_string(),
-        ),
-        other => ApiError::new(StatusCode::BAD_GATEWAY, "browser_error", other.to_string()),
-    })?;
+    let lease = engine
+        .try_acquire_isolated_context_with(&opts)
+        .await
+        .map_err(|e| match e {
+            fluxwright::Error::ShuttingDown => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                e.to_string(),
+            ),
+            fluxwright::Error::QueueFull => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "capacity_exceeded",
+                e.to_string(),
+            ),
+            fluxwright::Error::AcquireTimeout => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "acquire_timeout",
+                e.to_string(),
+            ),
+            other => ApiError::new(StatusCode::BAD_GATEWAY, "browser_error", other.to_string()),
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_browser",
+                "CDP gateway requires isolated browser contexts, but this browser does not support Target.createBrowserContext",
+            )
+        })?;
 
     lease.discard_warm_page().await;
     // Always mark gateway contexts external so CdpBrowser never double-attaches or installs

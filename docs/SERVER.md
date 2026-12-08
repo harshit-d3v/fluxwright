@@ -89,7 +89,10 @@ process-tree RSS reaches `<mb>` MiB, allowing active jobs to finish before closi
 `http://`) for pluggable external light-CDP backends such as Moli, Obscura, or Lightpanda without
 bundling AGPL code. Optional Chrome-only CDP calls (`Target.createBrowserContext`,
 `Emulation.setDeviceMetricsOverride`, and optional `Fetch.enable`) degrade gracefully on `-32601`
-Method Not Found errors so lightweight CDP engines stay compatible alongside Chromium.
+Method Not Found errors so lightweight CDP engines stay compatible alongside Chromium. Because the
+`/cdp` gateway and managed `POST /v1/sessions` rely on real isolated browser contexts for tenant
+isolation, those endpoints return `501 unsupported_browser` when backed by a browser that does not
+support `Target.createBrowserContext`.
 
 Without `--max-browsers` or `--memory-ceiling-mb`, the engine sizes itself to the machine.
 

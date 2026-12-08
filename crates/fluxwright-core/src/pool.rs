@@ -550,10 +550,27 @@ impl Engine {
 
     /// Acquires an isolated browser context configured with `opts`; open tabs via [`ContextLease::new_page`].
     pub async fn acquire_context_with(&self, opts: &JobOptions) -> Result<ContextLease> {
-        self.acquire_context_inner(opts, false).await
+        self.acquire_context_inner(opts, false, false)
+            .await?
+            .ok_or_else(|| Error::Other("browser context unavailable".into()))
     }
 
-    async fn acquire_context_inner(&self, opts: &JobOptions, eager_page: bool) -> Result<ContextLease> {
+    /// Acquires an isolated browser context configured with `opts`, returning `Ok(None)` without
+    /// applying storage, cookies, or permissions if the browser fell back to its shared default
+    /// context (no `Target.createBrowserContext`).
+    pub async fn try_acquire_isolated_context_with(
+        &self,
+        opts: &JobOptions,
+    ) -> Result<Option<ContextLease>> {
+        self.acquire_context_inner(opts, false, true).await
+    }
+
+    async fn acquire_context_inner(
+        &self,
+        opts: &JobOptions,
+        eager_page: bool,
+        require_isolated: bool,
+    ) -> Result<Option<ContextLease>> {
         let loaded_profile_state = if let Some(ref profile_name) = opts.profile {
             validate_profile_name(profile_name)?;
             if let Some(ref ns) = opts.profile_namespace {
@@ -603,6 +620,15 @@ impl Engine {
                 eager_page,
             )
             .await?;
+        if require_isolated
+            && guard
+                .browser
+                .is_fallback_context(&guard.context.0)
+                .await
+        {
+            guard.dispose(true).await;
+            return Ok(None);
+        }
         if proxy_lease.is_some() {
             *guard.proxy_lease.lock().unwrap() = proxy_lease;
         }
@@ -701,7 +727,7 @@ impl Engine {
                 .await;
             guard.har_recorders.lock().unwrap().push(rec);
         }
-        Ok(ContextLease {
+        Ok(Some(ContextLease {
             guard,
             base_url: opts.base_url.clone(),
             action_timeout: None,
@@ -710,7 +736,7 @@ impl Engine {
             context_bindings_installed: Arc::default(),
             binding_handlers: Default::default(),
             binding_dispatch_started: AtomicBool::new(false),
-        })
+        }))
     }
 
     /// A lease set up for `opts`: priority, proxy, resource blocking, permissions, saved
@@ -722,7 +748,10 @@ impl Engine {
             && opts.record_video.is_none()
             && opts.emulation.javascript_enabled != Some(false)
             && !opts.emulation.bypass_csp;
-        let ctx = self.acquire_context_inner(opts, eager_page).await?;
+        let ctx = self
+            .acquire_context_inner(opts, eager_page, false)
+            .await?
+            .ok_or_else(|| Error::Other("browser context unavailable".into()))?;
         let mut page = match ctx.new_page().await {
             Ok(p) => p,
             Err(e) => {
@@ -1949,6 +1978,15 @@ impl ContextLease {
 
     pub fn context_id(&self) -> &str {
         &self.guard.context.0
+    }
+
+    /// True when this lease fell back to the browser's shared default context because
+    /// `Target.createBrowserContext` is unsupported.
+    pub async fn is_fallback_context(&self) -> bool {
+        self.guard
+            .browser
+            .is_fallback_context(&self.guard.context.0)
+            .await
     }
 
     pub async fn discard_warm_page(&self) {
