@@ -455,6 +455,19 @@ impl HarFlusher {
     }
 }
 
+/// How a [`HarRecorder`] matches incoming `Target.attachedToTarget` events to its lease.
+pub(crate) enum HarContextScope {
+    /// Normal isolated browser context: match `targetInfo.browserContextId` directly.
+    Isolated(String),
+    /// Fallback default context (`Target.createBrowserContext` unsupported): only match targets
+    /// that Fluxwright assigned to `context_id` or that descend from already-tracked targets/sessions.
+    Fallback {
+        context_id: String,
+        pending: Arc<Mutex<Option<String>>>,
+        targets: Arc<Mutex<HashMap<String, String>>>,
+    },
+}
+
 /// Active CDP listener recording HTTP traffic in HAR 1.2 format until [`finish`](Self::finish).
 pub struct HarRecorder {
     path: PathBuf,
@@ -467,8 +480,9 @@ pub struct HarRecorder {
 impl HarRecorder {
     pub(crate) fn start(
         conn: Arc<Connection>,
-        context_id: String,
+        context_scope: HarContextScope,
         initial_sessions: Vec<String>,
+        initial_targets: Vec<String>,
         scope_page_target_id: Option<String>,
         opts: RecordHarOptions,
     ) -> Self {
@@ -482,12 +496,14 @@ impl HarRecorder {
 
         let task = tokio::spawn(async move {
             let mut sessions: HashSet<String> = initial_sessions.into_iter().collect();
+            let mut tracked_targets: HashSet<String> = initial_targets.into_iter().collect();
             let mut in_flight: HashMap<(String, String), InFlightHar> = HashMap::new();
             let mut completed: Vec<RecordedSlot> = Vec::new();
             let mut next_seq: u64 = 0;
 
             let handle_event = |ev: Arc<CdpEvent>,
                                 sessions: &mut HashSet<String>,
+                                tracked_targets: &mut HashSet<String>,
                                 in_flight: &mut HashMap<(String, String), InFlightHar>,
                                 completed: &mut Vec<RecordedSlot>,
                                 next_seq: &mut u64| {
@@ -495,12 +511,43 @@ impl HarRecorder {
                     "Target.attachedToTarget" => {
                         let info = &ev.params["targetInfo"];
                         let ty = info["type"].as_str().unwrap_or("");
+                        let target_id = info["targetId"].as_str();
                         let parent_tracked = ev
                             .session_id
                             .as_deref()
                             .is_some_and(|psid| sessions.contains(psid));
-                        let same_ctx =
-                            info["browserContextId"].as_str() == Some(context_id.as_str());
+                        let opener_tracked = info["openerId"]
+                            .as_str()
+                            .is_some_and(|op| tracked_targets.contains(op));
+                        let same_ctx = match &context_scope {
+                            HarContextScope::Isolated(expected) => {
+                                info["browserContextId"].as_str() == Some(expected.as_str())
+                            }
+                            HarContextScope::Fallback {
+                                context_id: expected,
+                                pending,
+                                targets,
+                            } => {
+                                let owned_by_ctx = target_id.is_some_and(|tid| {
+                                    let owner = targets.lock().unwrap().get(tid).cloned();
+                                    match owner {
+                                        Some(owner) => owner == *expected,
+                                        // Only match `pending` for top-level pages without an opener,
+                                        // matching CdpBrowser::on_event so another job's iframes or
+                                        // popups cannot attach during this context's create_page().
+                                        None => {
+                                            ty == "page"
+                                                && info["openerId"]
+                                                    .as_str()
+                                                    .is_none_or(str::is_empty)
+                                                && pending.lock().unwrap().as_deref()
+                                                    == Some(expected.as_str())
+                                        }
+                                    }
+                                });
+                                parent_tracked || opener_tracked || owned_by_ctx
+                            }
+                        };
                         if ty == "worker" {
                             if parent_tracked {
                                 if let Some(sid) = ev.params["sessionId"].as_str() {
@@ -515,14 +562,18 @@ impl HarRecorder {
                         let matches_scope = match scope_page_target_id.as_deref() {
                             None => true,
                             Some(pid) => {
-                                info["targetId"].as_str() == Some(pid)
+                                target_id == Some(pid)
                                     || info["openerId"].as_str() == Some(pid)
+                                    || opener_tracked
                                     || parent_tracked
                             }
                         };
                         if matches_scope {
                             if let Some(sid) = ev.params["sessionId"].as_str() {
                                 sessions.insert(sid.to_string());
+                            }
+                            if let Some(tid) = target_id {
+                                tracked_targets.insert(tid.to_string());
                             }
                         }
                     }
@@ -796,6 +847,7 @@ impl HarRecorder {
                             handle_event(
                                 ev,
                                 &mut sessions,
+                                &mut tracked_targets,
                                 &mut in_flight,
                                 &mut completed,
                                 &mut next_seq,
@@ -810,6 +862,7 @@ impl HarRecorder {
                                     handle_event(
                                         ev,
                                         &mut sessions,
+                                        &mut tracked_targets,
                                         &mut in_flight,
                                         &mut completed,
                                         &mut next_seq,
@@ -822,6 +875,7 @@ impl HarRecorder {
                             handle_event(
                                 ev,
                                 &mut sessions,
+                                &mut tracked_targets,
                                 &mut in_flight,
                                 &mut completed,
                                 &mut next_seq,
@@ -834,6 +888,7 @@ impl HarRecorder {
                             handle_event(
                                 ev,
                                 &mut sessions,
+                                &mut tracked_targets,
                                 &mut in_flight,
                                 &mut completed,
                                 &mut next_seq,
@@ -850,6 +905,7 @@ impl HarRecorder {
                                     handle_event(
                                         ev,
                                         &mut sessions,
+                                        &mut tracked_targets,
                                         &mut in_flight,
                                         &mut completed,
                                         &mut next_seq,
@@ -862,6 +918,7 @@ impl HarRecorder {
                             handle_event(
                                 ev,
                                 &mut sessions,
+                                &mut tracked_targets,
                                 &mut in_flight,
                                 &mut completed,
                                 &mut next_seq,
@@ -885,6 +942,7 @@ impl HarRecorder {
                         handle_event(
                             ev,
                             &mut sessions,
+                            &mut tracked_targets,
                             &mut in_flight,
                             &mut completed,
                             &mut next_seq,
@@ -1199,5 +1257,213 @@ mod tests {
             vec![0u8, 159, 255]
         );
         assert!(router.match_request("https://api.test/missing", "GET", &[], None).is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_context_records_only_owned_targets_and_descendants() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pending: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let targets: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([
+            ("p1".to_string(), "default-1".to_string()),
+            ("p2".to_string(), "default-2".to_string()),
+        ])));
+        let pending_srv = Arc::clone(&pending);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let net_events = |sid: &str, req_id: &str, url: &str| {
+                [
+                    json!({
+                        "method": "Network.requestWillBeSent",
+                        "sessionId": sid,
+                        "params": { "requestId": req_id, "request": { "url": url, "method": "GET", "headers": {} } }
+                    }),
+                    json!({
+                        "method": "Network.responseReceived",
+                        "sessionId": sid,
+                        "params": { "requestId": req_id, "response": { "status": 200, "statusText": "OK", "headers": {}, "mimeType": "text/plain" } }
+                    }),
+                    json!({
+                        "method": "Network.loadingFinished",
+                        "sessionId": sid,
+                        "params": { "requestId": req_id, "encodedDataLength": 2 }
+                    }),
+                ]
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "Test.emit_assigned" {
+                    let mut events = vec![
+                        // p1 assigned to default-1, browser reports its own real default context id.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "s-p1",
+                                "targetInfo": { "targetId": "p1", "type": "page", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                        // Child iframe of p1 with omitted browserContextId.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "sessionId": "s-p1",
+                            "params": {
+                                "sessionId": "s-iframe",
+                                "targetInfo": { "targetId": "f1", "type": "iframe" }
+                            }
+                        }),
+                        // Popup opened by p1.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "s-pop",
+                                "targetInfo": { "targetId": "p1-pop", "type": "page", "openerId": "p1", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                        // Concurrent job 2's page (assigned to default-2) must NOT leak into default-1's HAR.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "s-p2",
+                                "targetInfo": { "targetId": "p2", "type": "page", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                        // External non-Fluxwright page (unassigned, pending is None) must NOT leak either.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "s-ext",
+                                "targetInfo": { "targetId": "p-ext", "type": "page", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                    ];
+                    events.extend(net_events("s-p1", "r1", "https://a.test/p1"));
+                    events.extend(net_events("s-iframe", "r2", "https://a.test/iframe"));
+                    events.extend(net_events("s-pop", "r3", "https://a.test/popup"));
+                    events.extend(net_events("s-p2", "r4", "https://a.test/other-job"));
+                    events.extend(net_events("s-ext", "r5", "https://a.test/external"));
+                    for ev in events {
+                        ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+                    }
+                } else if method == "Test.emit_pending" {
+                    // Simulate in-flight create_page for default-1 before targets map is updated.
+                    *pending_srv.lock().unwrap() = Some("default-1".to_string());
+                    let mut events = vec![
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "s-p3",
+                                "targetInfo": { "targetId": "p3-pending", "type": "page", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                        // Other job's iframe attaching during default-1's pending window must NOT match.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "sessionId": "s-p2",
+                            "params": {
+                                "sessionId": "s-p2-iframe",
+                                "targetInfo": { "targetId": "f2", "type": "iframe", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                        // Other job's popup (not yet in targets map) during default-1's pending window must NOT match.
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "s-p2-pop",
+                                "targetInfo": { "targetId": "p2-pop", "type": "page", "openerId": "p2", "browserContextId": "browser-real-default" }
+                            }
+                        }),
+                    ];
+                    events.extend(net_events("s-p3", "r6", "https://a.test/p3-pending"));
+                    events.extend(net_events("s-p2-iframe", "r7", "https://a.test/other-iframe"));
+                    events.extend(net_events("s-p2-pop", "r8", "https://a.test/other-popup"));
+                    for ev in events {
+                        ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+                    }
+                }
+                let reply = json!({ "id": id, "result": {} });
+                if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let conn = Connection::connect(&format!("ws://{addr}")).await.unwrap();
+        let tmp = std::env::temp_dir();
+        let ctx_path = tmp.join(format!("fw-har-fb-ctx-{}.har", uuid::Uuid::new_v4()));
+        let page_path = tmp.join(format!("fw-har-fb-page-{}.har", uuid::Uuid::new_v4()));
+
+        let mut ctx_opts = RecordHarOptions::new(&ctx_path);
+        ctx_opts.content = Some(HarContentPolicy::Omit);
+        let mut page_opts = RecordHarOptions::new(&page_path);
+        page_opts.content = Some(HarContentPolicy::Omit);
+
+        let ctx_rec = HarRecorder::start(
+            conn.clone(),
+            HarContextScope::Fallback {
+                context_id: "default-1".into(),
+                pending: Arc::clone(&pending),
+                targets: Arc::clone(&targets),
+            },
+            Vec::new(),
+            Vec::new(),
+            None,
+            ctx_opts,
+        );
+        let page_rec = HarRecorder::start(
+            conn.clone(),
+            HarContextScope::Fallback {
+                context_id: "default-1".into(),
+                pending: Arc::clone(&pending),
+                targets: Arc::clone(&targets),
+            },
+            Vec::new(),
+            vec!["p1".into()],
+            Some("p1".into()),
+            page_opts,
+        );
+
+        conn.call("Test.emit_assigned", json!({}), None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        // Flush recorders before mutating pending so p-ext was evaluated while pending == None.
+        ctx_rec.flusher().flush_session(None).await;
+        page_rec.flusher().flush_session(None).await;
+        conn.call("Test.emit_pending", json!({}), None, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let ctx_har = ctx_rec.finish().await.unwrap();
+        let page_har = page_rec.finish().await.unwrap();
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let _ = std::fs::remove_file(&ctx_path);
+        let _ = std::fs::remove_file(&page_path);
+
+        let ctx_urls: Vec<&str> = ctx_har.log.entries.iter().map(|e| e.request.url.as_str()).collect();
+        let page_urls: Vec<&str> = page_har.log.entries.iter().map(|e| e.request.url.as_str()).collect();
+        assert_eq!(
+            ctx_urls,
+            vec![
+                "https://a.test/p1",
+                "https://a.test/iframe",
+                "https://a.test/popup",
+                "https://a.test/p3-pending",
+            ]
+        );
+        assert_eq!(
+            page_urls,
+            vec![
+                "https://a.test/p1",
+                "https://a.test/iframe",
+                "https://a.test/popup",
+            ]
+        );
     }
 }

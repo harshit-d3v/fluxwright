@@ -2992,7 +2992,7 @@ impl CdpPage {
         let watch = crate::log::Watch {
             session: self.session_id.0.clone(),
             main_frame: self.target_id.0.clone(),
-            context: self.context_id.0.clone(),
+            context: (!self.is_fallback_context).then(|| self.context_id.0.clone()),
             download_dir: download_dir.to_path_buf(),
         };
         let events = self
