@@ -208,7 +208,9 @@ type InFlight = HashMap<(String, String), (NetRequest, Option<tokio::sync::watch
 pub(crate) struct Watch {
     pub(crate) session: String,
     pub(crate) main_frame: String,
-    pub(crate) context: String,
+    /// `None` on fallback contexts where browser-reported `targetInfo.browserContextId` does not
+    /// match Fluxwright's synthetic `default-<uuid>` key.
+    pub(crate) context: Option<String>,
     pub(crate) download_dir: PathBuf,
 }
 
@@ -264,9 +266,12 @@ async fn collect_routed(
         let str_of = |k: &str| e.params[k].as_str().unwrap_or("").to_string();
         match e.method.as_str() {
             "Target.attachedToTarget" => {
-                let ctx_matches = e.params["targetInfo"]["browserContextId"]
-                    .as_str()
-                    .is_none_or(|c| c == context.as_str());
+                let ctx_matches = match context.as_deref() {
+                    Some(expected) => e.params["targetInfo"]["browserContextId"]
+                        .as_str()
+                        .is_none_or(|c| c == expected),
+                    None => true,
+                };
                 let ty = e.params["targetInfo"]["type"].as_str().unwrap_or("");
                 let is_child_target = ctx_matches
                     && matches!(ty, "iframe" | "worker")
@@ -520,7 +525,7 @@ mod tests {
         let watch = Watch {
             session: "s1".into(),
             main_frame: "f1".into(),
-            context: "c1".into(),
+            context: Some("c1".into()),
             download_dir: PathBuf::from("downloads"),
         };
         let handle = tokio::spawn(collect(events_rx, watch, log, dl_tx, conn));
@@ -609,7 +614,7 @@ mod tests {
         let watch = Watch {
             session: "s1".into(),
             main_frame: "f1".into(),
-            context: "c1".into(),
+            context: Some("c1".into()),
             download_dir: PathBuf::from("downloads"),
         };
         let handle = tokio::spawn(collect(events_rx, watch, log, dl_tx, conn));
@@ -668,7 +673,7 @@ mod tests {
         let watch = Watch {
             session: "s-opener".into(),
             main_frame: "t-opener".into(),
-            context: "c1".into(),
+            context: Some("c1".into()),
             download_dir: PathBuf::from("downloads"),
         };
         let handle = tokio::spawn(collect(events_rx, watch, log.clone(), dl_tx, conn));
@@ -851,7 +856,7 @@ mod tests {
         let watch = Watch {
             session: "s-page".into(),
             main_frame: "f-main".into(),
-            context: "c1".into(),
+            context: Some("c1".into()),
             download_dir: PathBuf::from("downloads"),
         };
         let handle = tokio::spawn(collect_session(sub, watch, log.clone(), dl_tx, conn));
@@ -871,5 +876,135 @@ mod tests {
         assert_eq!(texts, vec!["from-page", "from-iframe"]);
         let dl = dl_rx.try_recv().unwrap().unwrap();
         assert_eq!(dl.suggested_filename, "f.bin");
+    }
+
+    #[tokio::test]
+    async fn fallback_context_tracks_child_iframes_regardless_of_reported_browser_context_id() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let events = [
+                json!({
+                    "method": "Runtime.consoleAPICalled",
+                    "params": { "type": "log", "args": [{ "type": "string", "value": "from-page" }] },
+                    "sessionId": "s-page"
+                }),
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "s-iframe-1",
+                        "targetInfo": { "targetId": "f-1", "type": "iframe", "browserContextId": "browser-real-default" }
+                    },
+                    "sessionId": "s-page"
+                }),
+                json!({
+                    "method": "Runtime.consoleAPICalled",
+                    "params": { "type": "log", "args": [{ "type": "string", "value": "from-iframe-1" }] },
+                    "sessionId": "s-iframe-1"
+                }),
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "s-iframe-2",
+                        "targetInfo": { "targetId": "f-2", "type": "iframe" }
+                    },
+                    "sessionId": "s-page"
+                }),
+                json!({
+                    "method": "Runtime.consoleAPICalled",
+                    "params": { "type": "log", "args": [{ "type": "string", "value": "from-iframe-2" }] },
+                    "sessionId": "s-iframe-2"
+                }),
+                // Child iframe attached under another page session must still be ignored.
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "s-other-iframe",
+                        "targetInfo": { "targetId": "f-other", "type": "iframe", "browserContextId": "browser-real-default" }
+                    },
+                    "sessionId": "s-other"
+                }),
+                json!({
+                    "method": "Runtime.consoleAPICalled",
+                    "params": { "type": "log", "args": [{ "type": "string", "value": "from-other-iframe" }] },
+                    "sessionId": "s-other-iframe"
+                }),
+            ];
+            for ev in events {
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+            let _ = ws.close(None).await;
+        });
+
+        let conn = Connection::connect(&format!("ws://{addr}")).await.unwrap();
+        let sub = conn.subscribe_session("s-page");
+        let log = Arc::new(Mutex::new(PageLog::default()));
+        let (dl_tx, _dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch = Watch {
+            session: "s-page".into(),
+            main_frame: "f-main".into(),
+            context: None,
+            download_dir: PathBuf::from("downloads"),
+        };
+        let handle = tokio::spawn(collect_session(sub, watch, log.clone(), dl_tx, conn));
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = server.await;
+
+        let texts: Vec<String> = log
+            .lock()
+            .unwrap()
+            .console
+            .iter()
+            .map(|m| m.text.clone())
+            .collect();
+        assert_eq!(texts, vec!["from-page", "from-iframe-1", "from-iframe-2"]);
+
+        // Also exercise collect() directly (without SessionRouter pre-filtering) to confirm the
+        // collector itself rejects child iframes whose parent session is not tracked.
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let direct_log = Arc::new(Mutex::new(PageLog::default()));
+        let (direct_dl_tx, _direct_dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let direct_watch = Watch {
+            session: "s-page".into(),
+            main_frame: "f-main".into(),
+            context: None,
+            download_dir: PathBuf::from("downloads"),
+        };
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((s, _)) = l2.accept().await {
+                let _ = tokio_tungstenite::accept_async(s).await;
+            }
+        });
+        let direct_conn = Connection::connect(&format!("ws://{a2}")).await.unwrap();
+        ev_tx
+            .send(Arc::new(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({
+                    "sessionId": "s-other-iframe",
+                    "targetInfo": { "targetId": "f-other", "type": "iframe", "browserContextId": "browser-real-default" }
+                }),
+                session_id: Some("s-other".into()),
+            }))
+            .unwrap();
+        ev_tx
+            .send(Arc::new(CdpEvent {
+                method: "Runtime.consoleAPICalled".into(),
+                params: json!({ "type": "log", "args": [{ "type": "string", "value": "must-ignore" }] }),
+                session_id: Some("s-other-iframe".into()),
+            }))
+            .unwrap();
+        drop(ev_tx);
+        collect(ev_rx, direct_watch, direct_log.clone(), direct_dl_tx, direct_conn).await;
+        assert!(direct_log.lock().unwrap().console.is_empty());
     }
 }

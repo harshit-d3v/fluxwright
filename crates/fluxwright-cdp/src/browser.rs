@@ -17,7 +17,7 @@ use crate::context::{
     filter_cookies, permission_types, Cookie, CookieFilter, Emulation, StorageState,
 };
 use crate::error::{Error, LaunchOptions, Result};
-use crate::har::{HarRecorder, RecordHarOptions};
+use crate::har::{HarContextScope, HarRecorder, RecordHarOptions};
 use crate::http_client::{
     send_context_request, ApiRequestOptions, ApiResponse, HttpContextDefaults,
 };
@@ -521,6 +521,9 @@ pub struct CdpBrowser {
     default_context_only: AtomicBool,
     fallback_create_lock: Arc<Mutex<()>>,
     pending_fallback_context: Arc<std::sync::Mutex<Option<String>>>,
+    /// Maps target_id -> Fluxwright synthetic `default-<uuid>` context id for fallback browsers,
+    /// so context-scoped HAR recorders only capture targets belonging to their own lease.
+    fallback_target_contexts: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Browser contexts delegated to external CDP gateway clients (not prepared by `CdpBrowser`).
     external_contexts: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Per external context: what the gateway must do to a new target (install its request
@@ -601,6 +604,7 @@ impl CdpBrowser {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
             external_target_hooks: Default::default(),
             external_sessions: Default::default(),
@@ -718,6 +722,7 @@ impl CdpBrowser {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
             external_target_hooks: Default::default(),
             external_sessions: Default::default(),
@@ -979,6 +984,11 @@ impl CdpBrowser {
                         });
                         let pending_ctx = self.pending_fallback_context.lock().unwrap().clone();
                         if let Some(fb) = opener_ctx.or(pending_ctx) {
+                            self.fallback_target_contexts
+                                .lock()
+                                .unwrap()
+                                .entry(target_id.clone())
+                                .or_insert_with(|| fb.clone());
                             effective_ctx = Some(fb);
                         }
                     }
@@ -1278,6 +1288,7 @@ impl CdpBrowser {
             }
             "Target.targetDestroyed" => {
                 if let Some(id) = ev.params["targetId"].as_str() {
+                    self.fallback_target_contexts.lock().unwrap().remove(id);
                     if let Some(t) = self.targets.lock().await.remove(id) {
                         t.closed.store(true, Ordering::SeqCst);
                         if t.r#type == "worker" {
@@ -1834,6 +1845,12 @@ impl CdpBrowser {
     pub async fn dispose_context(&self, id: &ContextId) -> Result<()> {
         self.contexts.lock().await.remove(&id.0);
         let is_fallback = self.fallback_contexts.lock().await.remove(&id.0);
+        if is_fallback {
+            self.fallback_target_contexts
+                .lock()
+                .unwrap()
+                .retain(|_, ctx| ctx != &id.0);
+        }
         self.external_contexts.lock().unwrap().remove(&id.0);
         self.setups.lock().await.remove(&id.0);
         let mut page_targets_to_close = Vec::new();
@@ -1893,6 +1910,10 @@ impl CdpBrowser {
     }
 
     pub async fn close_target(&self, target_id: &TargetId) -> Result<()> {
+        self.fallback_target_contexts
+            .lock()
+            .unwrap()
+            .remove(&target_id.0);
         if let Some(t) = self.targets.lock().await.remove(&target_id.0) {
             t.closed.store(true, Ordering::SeqCst);
             if t.r#type == "page" {
@@ -1939,6 +1960,12 @@ impl CdpBrowser {
             .as_str()
             .ok_or_else(|| Error::Other("createTarget: no targetId".into()))?
             .to_string();
+        if is_fallback {
+            self.fallback_target_contexts
+                .lock()
+                .unwrap()
+                .insert(target_id.clone(), ctx.0.clone());
+        }
 
         // Auto-attach prepares the session before announcing it; see on_event.
         let session_id = self.wait_for_session(&target_id, timeout).await?;
@@ -2155,10 +2182,31 @@ impl CdpBrowser {
             Some(pid) => Self::sessions_for_page(&self.targets, pid).await,
             None => Self::sessions_in_context(&self.targets, &ctx.0).await,
         };
+        let initial_targets = match scope_page_target_id.as_deref() {
+            Some(pid) => vec![pid.to_string()],
+            None => self
+                .targets
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, t)| t.browser_context_id.as_deref() == Some(ctx.0.as_str()))
+                .map(|(tid, _)| tid.clone())
+                .collect(),
+        };
+        let scope = if self.is_fallback_context(&ctx.0).await {
+            HarContextScope::Fallback {
+                context_id: ctx.0.clone(),
+                pending: self.pending_fallback_context.clone(),
+                targets: self.fallback_target_contexts.clone(),
+            }
+        } else {
+            HarContextScope::Isolated(ctx.0.clone())
+        };
         HarRecorder::start(
             self.conn.clone(),
-            ctx.0.clone(),
+            scope,
             initial_sessions,
+            initial_targets,
             scope_page_target_id,
             opts,
         )
@@ -3101,6 +3149,7 @@ mod tests {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
             external_target_hooks: Default::default(),
             external_sessions: Default::default(),
@@ -3206,6 +3255,7 @@ mod tests {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
             external_target_hooks: Default::default(),
             external_sessions: Default::default(),
