@@ -13,7 +13,7 @@
       "name": "fluxwright",
       "source": "./plugins/fluxwright",
       "description": "High-concurrency Chromium browser automation, @eN ARIA snapshots with incremental diffs, Markdown extraction, viewport resize, uploads, drag-and-drop, dialogs, and curl/JSON API export.",
-      "version": "0.16.1",
+      "version": "0.16.2",
       "author": {
         "name": "Harshit Prakash",
         "url": "https://github.com/harshit-d3v"
