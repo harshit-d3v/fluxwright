@@ -1151,8 +1151,18 @@ pub(crate) async fn create_session(
         (None, engine)
     };
 
-    let lease = match active_engine.acquire_context_with(&opts).await {
-        Ok(l) => Arc::new(l),
+    let lease = match active_engine.try_acquire_isolated_context_with(&opts).await {
+        Ok(Some(l)) => Arc::new(l),
+        Ok(None) => {
+            if let Some(ref byob) = byob_engine {
+                let _ = byob.shutdown(BYOB_SHUTDOWN_TIMEOUT).await;
+            }
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_browser",
+                "managed CDP sessions require isolated browser contexts, but this browser does not support Target.createBrowserContext",
+            ));
+        }
         Err(err) => {
             if let Some(ref byob) = byob_engine {
                 let _ = byob.shutdown(BYOB_SHUTDOWN_TIMEOUT).await;

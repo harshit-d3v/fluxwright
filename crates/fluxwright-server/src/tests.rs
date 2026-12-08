@@ -6559,3 +6559,154 @@ async fn evidence_grace_applies_only_once_a_job_started() {
     .await;
     assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "but not past it");
 }
+
+#[tokio::test]
+async fn cdp_gateway_and_sessions_reject_fallback_browsers() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    // Mock lightweight CDP browser (like Lightpanda) where Target.createBrowserContext returns -32601.
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_addr = cdp_listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cdp_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = cdp_listener.accept().await else {
+                break;
+            };
+            let tx = seen_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let _ = tx.send(method.to_string());
+                    let reply = match method {
+                        "Browser.getVersion" => json!({
+                            "id": id,
+                            "result": { "product": "Lightpanda/0.1.0", "protocolVersion": "1.3" }
+                        }),
+                        "Target.createBrowserContext" | "Target.disposeBrowserContext" => json!({
+                            "id": id,
+                            "error": { "code": -32601, "message": "unsupported command" }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let profiles_dir = std::env::temp_dir().join(format!("fluxwright-fallback-prof-{}", Uuid::new_v4()));
+    let cdp_url = format!("ws://{cdp_addr}");
+    let engine = BrowserEngine::builder()
+        .connect_over_cdp(cdp_url.clone())
+        .profiles_dir(&profiles_dir)
+        .max_browsers(1)
+        .max_contexts_per_browser(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    engine
+        .profiles()
+        .unwrap()
+        .save(
+            "acct_1",
+            &fluxwright::StorageState {
+                cookies: vec![fluxwright::Cookie {
+                    name: "leak".into(),
+                    value: "1".into(),
+                    domain: "127.0.0.1".into(),
+                    path: "/".into(),
+                    expires: -1.0,
+                    http_only: false,
+                    secure: false,
+                    same_site: "Lax".into(),
+                    partition_key: None,
+                    cross_site_ancestor: None,
+                }],
+                origins: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut cfg = ServerConfig::new(TOKEN.into()).unwrap();
+    cfg.allow_any_url = true;
+    cfg.allow_session_cdp_endpoint = true;
+    let srv = HttpServer::new(engine.clone(), cfg).unwrap();
+
+    // 1. POST /v1/sessions on a fallback-context RemoteCdp pool returns 501 without creating targets or leaking profile cookies.
+    let resp = call(&srv, "POST", "/v1/sessions", r#"{"profile":"acct_1"}"#).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let err_body = body(resp).await;
+    assert_eq!(err_body["error"]["code"], "unsupported_browser");
+
+    // Pool slot must be freed so a second request also gets 501 immediately instead of timing out.
+    let resp2 = call(&srv, "POST", "/v1/sessions", "{}").await;
+    assert_eq!(resp2.status(), StatusCode::NOT_IMPLEMENTED);
+
+    // 2. GET /cdp WebSocket upgrade on a fallback-context RemoteCdp pool returns HTTP 501 before upgrading.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let router = srv.router();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, router).await;
+    });
+
+    let mut ws_req = format!("ws://{http_addr}/cdp").into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    match tokio_tungstenite::connect_async(ws_req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(http_resp)) => {
+            assert_eq!(http_resp.status().as_u16(), 501);
+            let raw = String::from_utf8_lossy(http_resp.body().as_deref().unwrap_or_default());
+            if !raw.is_empty() {
+                assert!(raw.contains("unsupported_browser"), "{raw}");
+            }
+        }
+        other => panic!("expected HTTP 501 rejection on /cdp, got {other:?}"),
+    }
+
+    // 3. BYOB POST /v1/sessions with cdp_endpoint pointing at a fallback browser returns 501 too.
+    let mut byob_cfg = ServerConfig::new(TOKEN.into()).unwrap();
+    byob_cfg.allow_any_url = true;
+    byob_cfg.allow_session_cdp_endpoint = true;
+    let byob_srv = HttpServer::new(idle_engine().await, byob_cfg).unwrap();
+    let byob_resp = call(
+        &byob_srv,
+        "POST",
+        "/v1/sessions",
+        json!({ "cdp_endpoint": cdp_url }).to_string(),
+    )
+    .await;
+    assert_eq!(byob_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let byob_body = body(byob_resp).await;
+    assert_eq!(byob_body["error"]["code"], "unsupported_browser");
+
+    http_task.abort();
+    let _ = engine.shutdown(Duration::from_secs(2)).await;
+    cdp_task.abort();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+
+    let mut seen = Vec::new();
+    while let Ok(m) = seen_rx.try_recv() {
+        seen.push(m);
+    }
+    assert!(seen.iter().any(|m| m == "Target.createBrowserContext"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|m| m == "Target.createTarget"),
+        "fallback rejection must never create a target: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|m| m == "Storage.setCookies"),
+        "fallback rejection must happen before applying storage_state: {seen:?}"
+    );
+}
