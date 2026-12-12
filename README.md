@@ -197,7 +197,8 @@ Reproduce on Linux/macOS/Windows with `cargo run --release -p fluxwright-benchma
 
 ```toml
 [dependencies]
-fluxwright = "0.14"
+fluxwright = "0.16"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
@@ -229,7 +230,42 @@ async fn main() -> fluxwright::Result<()> {
 }
 ```
 
-Requires Rust 1.95+ and Chrome or Chromium (found on the standard install paths, or set `FLUXWRIGHT_CHROMIUM`, `CHROME` or `CHROMIUM`). `--no-sandbox` is off unless you set `FLUXWRIGHT_NO_SANDBOX=1` (logs a warning).
+Requires Rust 1.95+. For local launches, install Chrome or Chromium (found on the standard install paths, or set `FLUXWRIGHT_CHROMIUM`, `CHROME` or `CHROMIUM`). `--no-sandbox` is off unless you set `FLUXWRIGHT_NO_SANDBOX=1` (logs a warning).
+
+### Connect to an existing Chrome
+
+Use `BrowserEngine::connect_over_cdp` to attach to an externally managed Chrome. The runner does not need a local Chrome installation. A loopback address such as `http://127.0.0.1:9222` uses `/json/version` discovery. For a hosted browser, use its full browser-level `wss://` CDP URL, including any path and query. For example, [Cloudbrowser's virtual browser guide](https://cloudbrowser.tv/virtual-browser#virtual-browser-automation) shows where to create a CDP link for a running browser. Supply the endpoint via `BROWSER_CDP_URL` and keep it out of logs.
+
+This smoke check changes the title in a disposable page lease. Closing the lease and shutting down the engine releases Fluxwright's resources while leaving the externally managed browser running.
+
+```rust
+use std::time::Duration;
+
+use fluxwright::BrowserEngine;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = std::env::var("BROWSER_CDP_URL")?;
+    let engine = BrowserEngine::connect_over_cdp(endpoint)
+        .await
+        .map_err(|_| "could not attach to Chrome")?;
+
+    let result = async {
+        let page = engine.acquire().await?;
+        page.evaluate("document.title = 'Fluxwright remote smoke test'")
+            .await?;
+        let title = page.title().await?;
+        page.close().await?;
+        Ok::<_, fluxwright::Error>(title)
+    }
+    .await;
+
+    engine.shutdown(Duration::from_secs(5)).await?;
+    assert_eq!(result?, "Fluxwright remote smoke test");
+    println!("Fluxwright remote smoke test");
+    Ok(())
+}
+```
 
 | Crate | Role |
 |-------|------|
