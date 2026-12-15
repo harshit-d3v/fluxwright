@@ -14,6 +14,8 @@ pub enum Error {
     JobTimeout,
     #[error("engine is shut down")]
     ShuttingDown,
+    #[error("browser does not support isolated browser contexts")]
+    IsolatedContextUnsupported,
     #[error("{0}")]
     Other(String),
 }

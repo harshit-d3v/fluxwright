@@ -1285,6 +1285,7 @@ fn enqueue_job(
                 progress,
                 EVIDENCE_GRACE,
                 profile_namespace,
+                false,
             )
             .await
         });
@@ -1382,6 +1383,7 @@ pub(crate) fn remaining_retries(requested: u32, initial_attempts: u32) -> u32 {
     requested.saturating_sub(initial_attempts.saturating_sub(1))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_job(
     engine: BrowserEngine,
     request: JobRequest,
@@ -1393,6 +1395,7 @@ pub(crate) async fn execute_job(
     // EVIDENCE_GRACE where the failure evidence is kept (submitted jobs), else zero.
     evidence_grace: Duration,
     profile_namespace: Option<String>,
+    require_isolated_context: bool,
 ) -> fluxwright::Result<Vec<Value>> {
     let timeout = Duration::from_millis(request.timeout_ms);
     let priority_label = match request.priority {
@@ -1406,8 +1409,20 @@ pub(crate) async fn execute_job(
         .options()
         .timeout(timeout.saturating_add(evidence_grace));
     options.retries = remaining_retries(request.retries, initial_attempts);
+    let has_profile_namespace = profile_namespace.is_some();
     if let Some(ns) = profile_namespace {
         options = options.profile_namespace(ns);
+    }
+    let multi_tenant = inner
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .is_some_and(|inn| inn.tenants.has_tenants());
+    if require_isolated_context
+        || multi_tenant
+        || has_profile_namespace
+        || request.profile.is_some()
+    {
+        options = options.require_isolated_context(true);
     }
     let steps = Arc::new(request.steps);
     let attempt_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2166,6 +2181,11 @@ pub(crate) fn map_sync_job_error(err: fluxwright::Error, failed_code: &'static s
         fluxwright::Error::JobTimeout => {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", err.to_string())
         }
+        fluxwright::Error::IsolatedContextUnsupported => ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_browser",
+            err.to_string(),
+        ),
         other => {
             let msg = other.to_string();
             if msg.contains("profiles_dir") {

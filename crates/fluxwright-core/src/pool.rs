@@ -550,9 +550,15 @@ impl Engine {
 
     /// Acquires an isolated browser context configured with `opts`; open tabs via [`ContextLease::new_page`].
     pub async fn acquire_context_with(&self, opts: &JobOptions) -> Result<ContextLease> {
-        self.acquire_context_inner(opts, false, false)
+        self.acquire_context_inner(opts, false, opts.require_isolated_context)
             .await?
-            .ok_or_else(|| Error::Other("browser context unavailable".into()))
+            .ok_or_else(|| {
+                if opts.require_isolated_context {
+                    Error::IsolatedContextUnsupported
+                } else {
+                    Error::Other("browser context unavailable".into())
+                }
+            })
     }
 
     /// Acquires an isolated browser context configured with `opts`, returning `Ok(None)` without
@@ -620,7 +626,7 @@ impl Engine {
                 eager_page,
             )
             .await?;
-        if require_isolated
+        if (require_isolated || opts.require_isolated_context)
             && guard
                 .browser
                 .is_fallback_context(&guard.context.0)
@@ -742,16 +748,23 @@ impl Engine {
     /// A lease set up for `opts`: priority, proxy, resource blocking, permissions, saved
     /// storage and emulation.
     pub async fn acquire_job(&self, opts: &JobOptions) -> Result<PageLease> {
-        let eager_page = opts.profile.is_none()
+        let eager_page = !opts.require_isolated_context
+            && opts.profile.is_none()
             && opts.storage_state.is_none()
             && opts.record_har.is_none()
             && opts.record_video.is_none()
             && opts.emulation.javascript_enabled != Some(false)
             && !opts.emulation.bypass_csp;
         let ctx = self
-            .acquire_context_inner(opts, eager_page, false)
+            .acquire_context_inner(opts, eager_page, opts.require_isolated_context)
             .await?
-            .ok_or_else(|| Error::Other("browser context unavailable".into()))?;
+            .ok_or_else(|| {
+                if opts.require_isolated_context {
+                    Error::IsolatedContextUnsupported
+                } else {
+                    Error::Other("browser context unavailable".into())
+                }
+            })?;
         let mut page = match ctx.new_page().await {
             Ok(p) => p,
             Err(e) => {

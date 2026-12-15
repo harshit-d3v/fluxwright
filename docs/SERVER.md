@@ -90,9 +90,12 @@ process-tree RSS reaches `<mb>` MiB, allowing active jobs to finish before closi
 bundling AGPL code. Optional Chrome-only CDP calls (`Target.createBrowserContext`,
 `Emulation.setDeviceMetricsOverride`, and optional `Fetch.enable`) degrade gracefully on `-32601`
 Method Not Found errors so lightweight CDP engines stay compatible alongside Chromium. Because the
-`/cdp` gateway and managed `POST /v1/sessions` rely on real isolated browser contexts for tenant
-isolation, those endpoints return `501 unsupported_browser` when backed by a browser that does not
-support `Target.createBrowserContext`.
+`/cdp` gateway, managed `POST /v1/sessions`, multi-tenant (`--tenants-file`) jobs, and named
+`profile` jobs rely on real isolated browser contexts to prevent cookie and storage leakage,
+`/cdp`, `POST /v1/sessions`, `/v1/scrape`, and `/v1/map` return `501 unsupported_browser` (and
+async `/v1/jobs` / `/v1/crawl` tasks fail without applying profile cookies) when backed by a
+browser that does not support `Target.createBrowserContext`; in multi-tenant mode,
+`--fast-cdp-endpoint` also skips fallback browsers and escalates to the main isolated pool.
 
 Without `--max-browsers` or `--memory-ceiling-mb`, the engine sizes itself to the machine.
 

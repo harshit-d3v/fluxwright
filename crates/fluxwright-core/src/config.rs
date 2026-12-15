@@ -225,6 +225,8 @@ pub struct JobOptions {
     pub persist_profile: bool,
     /// Sticky session affinity key for `EngineConfig::proxy_pool`.
     pub proxy_session: Option<String>,
+    /// Reject browsers that fall back to a shared default context (no `Target.createBrowserContext`).
+    pub require_isolated_context: bool,
 }
 
 impl Default for JobOptions {
@@ -252,6 +254,7 @@ impl Default for JobOptions {
             profile_namespace: None,
             persist_profile: true,
             proxy_session: None,
+            require_isolated_context: false,
         }
     }
 }
@@ -417,6 +420,13 @@ impl JobOptions {
 
     pub fn proxy_session(mut self, session: impl Into<String>) -> Self {
         self.proxy_session = Some(session.into());
+        self
+    }
+
+    /// Fails with [`crate::Error::IsolatedContextUnsupported`] if the browser falls back to its
+    /// shared default context instead of creating an isolated browser context.
+    pub fn require_isolated_context(mut self, require: bool) -> Self {
+        self.require_isolated_context = require;
         self
     }
 }

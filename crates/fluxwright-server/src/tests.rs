@@ -6710,3 +6710,371 @@ async fn cdp_gateway_and_sessions_reject_fallback_browsers() {
         "fallback rejection must happen before applying storage_state: {seen:?}"
     );
 }
+
+#[tokio::test]
+async fn multi_tenant_and_profile_jobs_reject_fallback_browsers() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Tiny SPA HTTP fixture so mode="auto" triggers Tier 2 fast-CDP escalation and crawl/map have a valid URL.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{http_port}");
+    let http_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let html = "<!doctype html><title>Shell</title><body><div id='root'></div><script>hydrate()</script></body>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // Mock lightweight CDP browser where Target.createBrowserContext returns -32601.
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_addr = cdp_listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let target_seq = Arc::new(AtomicU64::new(0));
+    let cdp_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = cdp_listener.accept().await else {
+                break;
+            };
+            let tx = seen_tx.clone();
+            let seq = Arc::clone(&target_seq);
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let _ = tx.send(method.to_string());
+                    let reply = match method {
+                        "Browser.getVersion" => json!({
+                            "id": id,
+                            "result": { "product": "Lightpanda/0.1.0", "protocolVersion": "1.3" }
+                        }),
+                        "Target.createBrowserContext" | "Target.disposeBrowserContext" => json!({
+                            "id": id,
+                            "error": { "code": -32601, "message": "unsupported command" }
+                        }),
+                        "Target.createTarget" => {
+                            let n = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let tid = format!("T-FB-{n}");
+                            let sid = format!("S-FB-{n}");
+                            let ev = json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": sid,
+                                    "waitingForDebugger": false,
+                                    "targetInfo": {
+                                        "targetId": tid,
+                                        "type": "page",
+                                        "url": "about:blank"
+                                    }
+                                }
+                            });
+                            if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                break;
+                            }
+                            json!({ "id": id, "result": { "targetId": tid } })
+                        }
+                        "Runtime.evaluate" => json!({
+                            "id": id,
+                            "result": { "result": { "type": "string", "value": "ok" } }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let profiles_dir =
+        std::env::temp_dir().join(format!("fluxwright-vir63-prof-{}", Uuid::new_v4()));
+    let cdp_url = format!("ws://{cdp_addr}");
+    let engine = BrowserEngine::builder()
+        .connect_over_cdp(cdp_url.clone())
+        .profiles_dir(&profiles_dir)
+        .max_browsers(1)
+        .max_contexts_per_browser(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    let sample_state = fluxwright::StorageState {
+        cookies: vec![fluxwright::Cookie {
+            name: "leak".into(),
+            value: "1".into(),
+            domain: "127.0.0.1".into(),
+            path: "/".into(),
+            expires: -1.0,
+            http_only: false,
+            secure: false,
+            same_site: "Lax".into(),
+            partition_key: None,
+            cross_site_ancestor: None,
+        }],
+        origins: Vec::new(),
+    };
+    engine
+        .profiles()
+        .unwrap()
+        .save_in(Some("acme"), "acct_1", &sample_state)
+        .unwrap();
+    engine
+        .profiles()
+        .unwrap()
+        .save("root_prof", &sample_state)
+        .unwrap();
+
+    // 1. Multi-tenant server on a fallback RemoteCdp pool (+ fallback fast-CDP endpoint) rejects
+    // /v1/scrape, /v1/map, /v1/jobs, and /v1/crawl for both tenant and admin tokens without
+    // creating targets or applying profile cookies.
+    let mut mt_cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants(vec![TenantConfig {
+            id: "acme".into(),
+            token: ACME_TOKEN.into(),
+            max_concurrent_jobs: None,
+            rate_limit_per_min: None,
+        }])
+        .unwrap()
+        .with_fast_cdp_endpoint(cdp_url.clone())
+        .unwrap();
+    mt_cfg.allow_any_url = true;
+    let mt_srv = HttpServer::new(engine.clone(), mt_cfg).unwrap();
+
+    // /v1/scrape (mode=auto escalates past SPA shell, skips fallback fast-CDP, then main pool rejects 501).
+    let scrape_tenant = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/scrape",
+        json!({ "url": format!("{base}/"), "mode": "auto" }).to_string(),
+    )
+    .await;
+    assert_eq!(scrape_tenant.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(scrape_tenant).await["error"]["code"], "unsupported_browser");
+
+    // Admin token shares the same multi-tenant pool, so it must also require isolated contexts.
+    let scrape_admin = call(
+        &mt_srv,
+        "POST",
+        "/v1/scrape",
+        json!({ "url": format!("{base}/"), "mode": "browser" }).to_string(),
+    )
+    .await;
+    assert_eq!(scrape_admin.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(scrape_admin).await["error"]["code"], "unsupported_browser");
+
+    // /v1/map returns 501 unsupported_browser too.
+    let map_resp = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/map",
+        json!({ "url": format!("{base}/"), "mode": "browser" }).to_string(),
+    )
+    .await;
+    assert_eq!(map_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(map_resp).await["error"]["code"], "unsupported_browser");
+
+    // /v1/jobs with tenant profile fails cleanly without retrying or setting cookies.
+    let job_submit = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        json!({
+            "profile": "acct_1",
+            "steps": [{ "action": "evaluate", "expression": "'ok'" }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(job_submit.status(), StatusCode::ACCEPTED);
+    let job_id = body(job_submit).await["id"].as_str().unwrap().to_string();
+    let mut final_job = Value::Null;
+    for _ in 0..80 {
+        let poll = call_with_token(
+            &mt_srv,
+            ACME_TOKEN,
+            "GET",
+            &format!("/v1/jobs/{job_id}"),
+            Body::empty(),
+        )
+        .await;
+        let snap = body(poll).await;
+        if snap["status"] == "failed" || snap["status"] == "succeeded" {
+            final_job = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_job["status"], "failed", "{final_job}");
+    assert!(
+        final_job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("isolated browser contexts"),
+        "{final_job}"
+    );
+
+    // /v1/crawl in browser mode records page failure without creating targets.
+    let crawl_start = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/crawl",
+        json!({
+            "url": format!("{base}/"),
+            "mode": "browser",
+            "max_pages": 1
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(crawl_start.status(), StatusCode::ACCEPTED);
+    let crawl_id = body(crawl_start).await["id"].as_str().unwrap().to_string();
+    let mut final_crawl = Value::Null;
+    for _ in 0..80 {
+        let poll = call_with_token(
+            &mt_srv,
+            ACME_TOKEN,
+            "GET",
+            &format!("/v1/crawl/{crawl_id}"),
+            Body::empty(),
+        )
+        .await;
+        let snap = body(poll).await;
+        if snap["status"] == "completed" || snap["status"] == "failed" {
+            final_crawl = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_crawl["failed"], 1, "{final_crawl}");
+    assert!(
+        final_crawl["pages"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("isolated browser contexts"),
+        "{final_crawl}"
+    );
+
+    // 2. Multi-tenant coordinator marks leased jobs (including admin jobs) require_isolated_context=true.
+    let coord_cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants(vec![TenantConfig {
+            id: "acme".into(),
+            token: ACME_TOKEN.into(),
+            max_concurrent_jobs: None,
+            rate_limit_per_min: None,
+        }])
+        .unwrap();
+    let coord = HttpServer::coordinator(coord_cfg).unwrap();
+    let sub_admin = call(
+        &coord,
+        "POST",
+        "/v1/jobs",
+        json!({ "steps": [{ "action": "evaluate", "expression": "'ok'" }] }).to_string(),
+    )
+    .await;
+    assert_eq!(sub_admin.status(), StatusCode::ACCEPTED);
+    let lease_resp = call(
+        &coord,
+        "POST",
+        "/v1/workers/w1/lease",
+        json!({ "max_jobs": 1 }).to_string(),
+    )
+    .await;
+    assert_eq!(lease_resp.status(), StatusCode::OK);
+    let leased = body(lease_resp).await;
+    assert_eq!(leased["jobs"][0]["require_isolated_context"], true, "{leased}");
+
+    // 3. Single-tenant server on fallback RemoteCdp rejects profile-backed requests (501) without
+    // leaking profile cookies, while still allowing stateless single-tenant jobs.
+    let mut st_cfg = ServerConfig::new(TOKEN.into()).unwrap();
+    st_cfg.allow_any_url = true;
+    let st_srv = HttpServer::new(engine.clone(), st_cfg).unwrap();
+
+    let prof_scrape = call(
+        &st_srv,
+        "POST",
+        "/v1/scrape",
+        json!({
+            "url": format!("{base}/"),
+            "mode": "browser",
+            "profile": "root_prof"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(prof_scrape.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(prof_scrape).await["error"]["code"], "unsupported_browser");
+
+    // Verify none of the rejected multi-tenant / profile calls created targets or set cookies.
+    let mut rejected_seen = Vec::new();
+    while let Ok(m) = seen_rx.try_recv() {
+        rejected_seen.push(m);
+    }
+    assert!(
+        rejected_seen.iter().any(|m| m == "Target.createBrowserContext"),
+        "{rejected_seen:?}"
+    );
+    assert!(
+        !rejected_seen.iter().any(|m| m == "Target.createTarget"),
+        "rejected fallback jobs must not create targets: {rejected_seen:?}"
+    );
+    assert!(
+        !rejected_seen.iter().any(|m| m == "Storage.setCookies"),
+        "rejected fallback jobs must not apply profile cookies: {rejected_seen:?}"
+    );
+
+    // Stateless single-tenant job on the fallback pool still works.
+    let ok_submit = call(
+        &st_srv,
+        "POST",
+        "/v1/jobs",
+        json!({ "steps": [{ "action": "evaluate", "expression": "'ok'" }] }).to_string(),
+    )
+    .await;
+    assert_eq!(ok_submit.status(), StatusCode::ACCEPTED);
+    let ok_id = body(ok_submit).await["id"].as_str().unwrap().to_string();
+    let mut ok_job = Value::Null;
+    for _ in 0..80 {
+        let poll = call(&st_srv, "GET", &format!("/v1/jobs/{ok_id}"), Body::empty()).await;
+        let snap = body(poll).await;
+        if snap["status"] == "succeeded" || snap["status"] == "failed" {
+            ok_job = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ok_job["status"], "succeeded", "{ok_job}");
+    assert_eq!(ok_job["results"][0], "ok");
+
+    mt_srv.shutdown(Duration::from_secs(2)).await.unwrap();
+    st_srv.shutdown(Duration::from_secs(2)).await.unwrap();
+    coord.shutdown(Duration::ZERO).await.unwrap();
+    let _ = engine.shutdown(Duration::from_secs(2)).await;
+    cdp_task.abort();
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+}

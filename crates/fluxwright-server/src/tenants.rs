@@ -326,6 +326,10 @@ impl TenantRegistry {
         Ok(())
     }
 
+    pub(crate) fn has_tenants(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     pub(crate) fn max_concurrent_jobs(&self, tenant_id: &str) -> Option<usize> {
         self.entries
             .iter()

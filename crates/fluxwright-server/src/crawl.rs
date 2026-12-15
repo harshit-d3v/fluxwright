@@ -941,6 +941,7 @@ async fn crawl_one_page(
         progress,
         Duration::ZERO,
         cfg.profile_namespace,
+        false,
     )
     .await
     {
