@@ -418,6 +418,7 @@ pub(crate) async fn scrape_handler(
         progress,
         Duration::ZERO,
         tenant.profile_namespace().map(str::to_string),
+        false,
     )
     .await
     .map_err(map_scrape_error)?;
@@ -549,6 +550,11 @@ pub(crate) fn map_scrape_error(err: fluxwright::Error) -> ApiError {
         fluxwright::Error::JobTimeout => {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", err.to_string())
         }
+        fluxwright::Error::IsolatedContextUnsupported => ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_browser",
+            err.to_string(),
+        ),
         other => {
             let msg = other.to_string();
             if msg.contains("profiles_dir") {

@@ -212,6 +212,8 @@ pub(crate) struct LeasedJob {
     pub(crate) trace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) require_isolated_context: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -478,6 +480,7 @@ pub(crate) async fn lease(
     let stale_after = lease_ms.saturating_mul(2).max(1_000);
     let max_per_host = inner.max_concurrency_per_host;
     let min_delay_ms = inner.min_delay_per_host_ms;
+    let multi_tenant = inner.tenants.has_tenants();
     let leased = inner.with_registry(|registry, now| -> Result<Vec<LeasedJob>, ApiError> {
         if !registry.accepting {
             return Err(ApiError::new(
@@ -583,6 +586,9 @@ pub(crate) async fn lease(
                         attempts: record.job.attempts + 1,
                         trace_id: record.job.trace_id.clone(),
                         tenant: profile_ns.map(str::to_string),
+                        require_isolated_context: multi_tenant
+                            || profile_ns.is_some()
+                            || record.request.profile.is_some(),
                     };
                     let entry_bytes =
                         json_len(&candidate) + usize::from(!candidates.is_empty());
@@ -1662,6 +1668,7 @@ fn spawn_leased_job(
     let initial_attempts = leased.attempts;
     let trace_id = leased.trace_id;
     let request = leased.request;
+    let require_isolated_context = leased.require_isolated_context;
     let profile_namespace = leased
         .tenant
         .as_deref()
@@ -1683,6 +1690,7 @@ fn spawn_leased_job(
             progress_for_task.clone(),
             crate::EVIDENCE_GRACE,
             profile_namespace,
+            require_isolated_context,
         )
         .await;
         let prog = progress_for_task.lock().unwrap().clone();

@@ -235,8 +235,10 @@ struct PreparedPage {
 enum PrepareAttempt {
     Ready(PreparedPage),
     Blocked(String),
+    Fallback(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_and_navigate(
     browser: &Arc<CdpBrowser>,
     url: &str,
@@ -244,6 +246,7 @@ async fn prepare_and_navigate(
     resource_preset: Option<ServerResourcePreset>,
     block_cookie_banners: bool,
     allow_any_url: bool,
+    require_isolated: bool,
     exec_budget: Duration,
 ) -> Result<PrepareAttempt, CdpError> {
     let step_budget = exec_budget;
@@ -252,6 +255,13 @@ async fn prepare_and_navigate(
         browser: browser.clone(),
         ctx: Some(ctx.clone()),
     };
+    if require_isolated && browser.is_fallback_context(&ctx.0).await {
+        ctx_guard.dispose().await;
+        return Ok(PrepareAttempt::Fallback(
+            "fast-CDP browser does not support isolated browser contexts in multi-tenant mode"
+                .into(),
+        ));
+    }
 
     if let Some(preset) = resource_preset {
         let _ = browser
@@ -376,6 +386,7 @@ pub(crate) async fn scrape(
     };
 
     let allow_any_url = inner.allow_any_url();
+    let require_isolated = inner.tenants.has_tenants();
     let wait = wait_until.into_core();
     let browser_for_run = browser.clone();
     let work = async {
@@ -386,11 +397,13 @@ pub(crate) async fn scrape(
             resource_preset,
             block_cookie_banners,
             allow_any_url,
+            require_isolated,
             exec_budget,
         )
         .await?
         {
             PrepareAttempt::Blocked(msg) => return Ok(FastCdpOutcome::Blocked(msg)),
+            PrepareAttempt::Fallback(reason) => return Ok(FastCdpOutcome::Fallback(reason)),
             PrepareAttempt::Ready(p) => p,
         };
 
@@ -490,6 +503,7 @@ pub(crate) async fn map(
     };
 
     let allow_any_url = inner.allow_any_url();
+    let require_isolated = inner.tenants.has_tenants();
     let wait = wait_until.into_core();
     let browser_for_run = browser.clone();
     let work = async {
@@ -500,11 +514,13 @@ pub(crate) async fn map(
             resource_preset,
             block_cookie_banners,
             allow_any_url,
+            require_isolated,
             exec_budget,
         )
         .await?
         {
             PrepareAttempt::Blocked(msg) => return Ok(FastCdpOutcome::Blocked(msg)),
+            PrepareAttempt::Fallback(reason) => return Ok(FastCdpOutcome::Fallback(reason)),
             PrepareAttempt::Ready(p) => p,
         };
 

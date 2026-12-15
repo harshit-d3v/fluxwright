@@ -453,6 +453,7 @@ pub(crate) async fn map_handler(
                 progress,
                 Duration::ZERO,
                 tenant.profile_namespace().map(str::to_string),
+                false,
             )
             .await
             .map_err(|err| map_sync_job_error(err, "map_failed"))?;
