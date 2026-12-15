@@ -234,9 +234,9 @@ Requires Rust 1.95+. For local launches, install Chrome or Chromium (found on th
 
 ### Connect to an existing Chrome
 
-Use `BrowserEngine::connect_over_cdp` to attach to an externally managed Chrome. The runner does not need a local Chrome installation. A loopback address such as `http://127.0.0.1:9222` uses `/json/version` discovery. For a hosted browser, use its full browser-level `wss://` CDP URL, including any path and query. For example, [Cloudbrowser's virtual browser guide](https://cloudbrowser.tv/virtual-browser#virtual-browser-automation) shows where to create a CDP link for a running browser. Supply the endpoint via `BROWSER_CDP_URL` and keep it out of logs.
+Use `BrowserEngine::connect_over_cdp` to attach to an externally managed Chrome. The runner does not need a local Chrome installation. A loopback address such as `http://127.0.0.1:9222` uses `/json/version` discovery. For a hosted browser, use its full browser-level `wss://` CDP URL, including any path and query. Supply the endpoint via `BROWSER_CDP_URL` and keep it out of logs.
 
-This smoke check changes the title in a disposable page lease. Closing the lease and shutting down the engine releases Fluxwright's resources while leaving the externally managed browser running.
+The example sets and prints the title of a disposable page. Closing the page and shutting down the engine leaves the externally managed Chrome running.
 
 ```rust
 use std::time::Duration;
@@ -250,19 +250,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|_| "could not attach to Chrome")?;
 
-    let result = async {
-        let page = engine.acquire().await?;
-        page.evaluate("document.title = 'Fluxwright remote smoke test'")
-            .await?;
-        let title = page.title().await?;
-        page.close().await?;
-        Ok::<_, fluxwright::Error>(title)
-    }
-    .await;
-
+    let page = engine.acquire().await?;
+    page.evaluate("document.title = 'Fluxwright remote tab'").await?;
+    println!("{}", page.title().await?);
+    page.close().await?;
     engine.shutdown(Duration::from_secs(5)).await?;
-    assert_eq!(result?, "Fluxwright remote smoke test");
-    println!("Fluxwright remote smoke test");
     Ok(())
 }
 ```
