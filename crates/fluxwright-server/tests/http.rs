@@ -567,6 +567,9 @@ async fn worker_pulls_and_executes_jobs_from_coordinator() {
     });
 
     let engine = BrowserEngine::builder()
+        // Pre-start Chrome before submitting the timed failure job below so cold browser
+        // launch on loaded macOS runners does not exhaust its timeout before acquiring a page.
+        .min_browsers(1)
         .max_browsers(1)
         .max_contexts_per_browser(2)
         .memory_ceiling_mb(16_384)
@@ -597,7 +600,7 @@ async fn worker_pulls_and_executes_jobs_from_coordinator() {
     let fail_sub = submit(
         &coordinator,
         json!({
-            "timeout_ms": 3000,
+            "timeout_ms": 5000,
             "steps": [
                 { "action": "goto", "url": format!("{}/forms", fixture.base_url) },
                 { "action": "wait_for_selector", "selector": "#missing-cluster-el" }
