@@ -2768,6 +2768,8 @@ async fn managed_session_ttl_expires_and_frees_slot() {
 async fn sync_scrape_returns_multiple_formats_in_one_call() {
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
     let engine = BrowserEngine::builder()
+        // Keep browser startup outside the scrape job's timeout.
+        .min_browsers(1)
         .max_browsers(1)
         .max_contexts_per_browser(2)
         .memory_ceiling_mb(16_384)
