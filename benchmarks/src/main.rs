@@ -143,24 +143,32 @@ const SOAK_CHAOS_JOB_RETRIES: u32 = 3;
 const MIN_SOAK_GROWTH_SAMPLES: usize = 90;
 
 fn is_fluxwright_temp_dir_name(name: &str) -> bool {
-    FLUXWRIGHT_TEMP_DIR_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    // The launcher and pool prefix both profiles and downloads with the
+    // owning process id. Ignore concurrent runs belonging to other processes.
+    name.strip_prefix("fluxwright-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, suffix)| {
+            !suffix.is_empty() && pid.parse::<u32>() == Ok(std::process::id())
+        })
+        || FLUXWRIGHT_TEMP_DIR_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
-fn count_fluxwright_temp_dirs(dir: &Path) -> u32 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_fluxwright_temp_dir_name)
-        })
-        .count() as u32
+fn fluxwright_temp_dirs(dir: &Path) -> std::io::Result<HashSet<PathBuf>> {
+    let mut dirs = HashSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_fluxwright_temp_dir_name)
+            && entry.file_type()?.is_dir()
+        {
+            dirs.insert(entry.path());
+        }
+    }
+    Ok(dirs)
 }
 
 #[cfg(target_os = "linux")]
@@ -301,6 +309,14 @@ struct WatchLoopOut {
     samples: Vec<u64>,
 }
 
+// Random soak kills exercise recovery of running browsers; the focused
+// launch-retry test covers startup failure separately.
+const CHAOS_STARTUP_GRACE_SECS: u64 = 5;
+
+fn chaos_kill_eligible(runtime_secs: u64, parent_is_chrome: bool) -> bool {
+    runtime_secs >= CHAOS_STARTUP_GRACE_SECS && !parent_is_chrome
+}
+
 /// Samples the memory and CPU of `root`'s process tree four times a second on its own thread, so
 /// no process-table walk sits inside a timed job. With `chaos`, also kills one of the top-level
 /// browsers the driver started every two seconds.
@@ -350,6 +366,15 @@ impl Watch {
                 tick += 1;
                 if Instant::now() >= next_sample {
                     samples.push(mb);
+                    if std::env::var_os("FLUXWRIGHT_RSS_TRACE").is_some() {
+                        let driver_bytes =
+                            sys.process(Pid::from_u32(root)).map_or(0, |p| p.memory());
+                        eprintln!(
+                            "rss sample={} tree_mb={mb} driver_bytes={driver_bytes} descendants={} kills={killed} peak_mb={peak}",
+                            samples.len() - 1,
+                            pids.len().saturating_sub(1)
+                        );
+                    }
                     next_sample += Duration::from_secs(60);
                 }
                 seen.extend(
@@ -364,9 +389,12 @@ impl Watch {
                         .iter()
                         .filter(|p| is_chrome(&sys, **p))
                         .filter(|p| {
-                            !sys.process(**p)
-                                .and_then(|x| x.parent())
-                                .is_some_and(|parent| is_chrome(&sys, parent))
+                            sys.process(**p).is_some_and(|process| {
+                                let parent_is_chrome = process
+                                    .parent()
+                                    .is_some_and(|parent| is_chrome(&sys, parent));
+                                chaos_kill_eligible(process.run_time(), parent_is_chrome)
+                            })
                         })
                         .copied()
                         .collect();
@@ -400,7 +428,7 @@ impl Watch {
     /// Call once the tool has shut down: whatever Chrome it started and left behind is a leak.
     fn finish(self) -> Watched {
         self.stop.store(true, Ordering::Relaxed);
-        let out = self.thread.join().unwrap_or_default();
+        let out = self.thread.join().expect("resource watcher panicked");
         std::thread::sleep(Duration::from_secs(2));
         let sys = snapshot();
         let leaked = out
@@ -736,7 +764,7 @@ async fn run_soak(
 ) -> Result<Record> {
     let launch_retries_before = fluxwright::launch_retry_count();
     let temp_dir = std::env::temp_dir();
-    let temp_dirs_before = count_fluxwright_temp_dirs(&temp_dir);
+    let temp_dirs_before = fluxwright_temp_dirs(&temp_dir)?;
     let open_fds_start = count_open_fds();
     let mut builder = BrowserEngine::builder()
         .max_browsers(3)
@@ -759,6 +787,8 @@ async fn run_soak(
         JobOptions::default()
     };
     let start = Instant::now();
+    let trace = std::env::var_os("FLUXWRIGHT_RSS_TRACE").is_some();
+    let mut next_checkpoint = Duration::from_secs(60);
     while Instant::now() < deadline {
         let url = url.to_string();
         jobs += 1;
@@ -777,6 +807,14 @@ async fn run_soak(
             failures += 1;
             *reasons.entry(err.to_string()).or_default() += 1;
         }
+        if trace && start.elapsed() >= next_checkpoint {
+            eprintln!(
+                "progress seconds={} jobs={jobs} failures={failures} launch_retries={}",
+                start.elapsed().as_secs(),
+                fluxwright::launch_retry_count().saturating_sub(launch_retries_before)
+            );
+            next_checkpoint += Duration::from_secs(60);
+        }
     }
     let mut reasons: Vec<(String, u32)> = reasons.into_iter().collect();
     reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -794,7 +832,9 @@ async fn run_soak(
     engine.shutdown(Duration::from_secs(10)).await.ok();
     let launch_retries = fluxwright::launch_retry_count().saturating_sub(launch_retries_before);
     let watched = tokio::task::spawn_blocking(move || watch.finish()).await?;
-    let leaked_temp_dirs = count_fluxwright_temp_dirs(&temp_dir).saturating_sub(temp_dirs_before);
+    let leaked_temp_dirs = fluxwright_temp_dirs(&temp_dir)?
+        .difference(&temp_dirs_before)
+        .count() as u32;
     let open_fds_end = count_open_fds();
     Ok(Record {
         tool: "fluxwright".into(),
@@ -886,6 +926,14 @@ fn which(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chaos_kills_only_top_level_browsers_past_startup_grace() {
+        assert!(!chaos_kill_eligible(0, false));
+        assert!(!chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS - 1, false));
+        assert!(chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS, false));
+        assert!(!chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS, true));
+    }
 
     /// The harness sees itself and a child it starts, and stops seeing the child once it is gone.
     #[test]
@@ -1063,6 +1111,27 @@ mod tests {
         assert_eq!(parsed.rss_slope_mb_per_hour, None);
         assert_eq!(parsed.job_retries, 0);
         assert_eq!(parsed.launch_retries, 0);
+    }
+
+    #[test]
+    fn detects_new_pid_scoped_dirs_even_when_old_dirs_disappear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("fluxwright-profile-old");
+        std::fs::create_dir(&old).unwrap();
+        let before = fluxwright_temp_dirs(tmp.path()).unwrap();
+        std::fs::remove_dir(old).unwrap();
+        let pid = std::process::id();
+        for name in [
+            format!("fluxwright-{pid}-abc"),
+            format!("fluxwright-{pid}-dl-ctx"),
+            format!("fluxwright-{}-other", pid.wrapping_add(1)),
+        ] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        std::fs::write(tmp.path().join("fluxwright-dl-file"), []).unwrap();
+        let after = fluxwright_temp_dirs(tmp.path()).unwrap();
+        assert_eq!(after.difference(&before).count(), 2);
+        assert!(!is_fluxwright_temp_dir_name(&format!("fluxwright-{pid}-")));
     }
 
     #[test]
