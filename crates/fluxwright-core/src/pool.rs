@@ -55,6 +55,8 @@ struct Inner {
 
 struct State {
     browsers: Vec<Slot>,
+    /// Local Chrome processes removed from the pool but still winding down.
+    closing_browsers: HashMap<Uuid, u32>,
     queue: VecDeque<Waiter>,
     mixed_priorities: bool,
     counters: Counters,
@@ -63,6 +65,25 @@ struct State {
 }
 
 impl State {
+    fn memory_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<_> = self
+            .browsers
+            .iter()
+            .map(|s| s.browser.pid)
+            .chain(self.closing_browsers.values().copied())
+            .filter(|&pid| pid != 0)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn note_browser_closing(&mut self, browser: &CdpBrowser) {
+        if browser.pid != 0 {
+            self.closing_browsers.insert(browser.id.0, browser.pid);
+        }
+    }
+
     fn push_waiter(&mut self, waiter: Waiter) {
         if waiter.priority != Priority::Normal {
             self.mixed_priorities = true;
@@ -449,6 +470,7 @@ impl Engine {
             adaptive,
             state: Mutex::new(State {
                 browsers: Vec::new(),
+                closing_browsers: HashMap::new(),
                 queue: VecDeque::new(),
                 mixed_priorities: false,
                 counters: Counters::default(),
@@ -899,12 +921,7 @@ impl Engine {
     pub async fn metrics(&self) -> MetricsSnapshot {
         let (browsers, contexts, queued, warm_contexts, reuse, warm_hits, crash, recycle, pids) = {
             let st = self.inner.state.lock().await;
-            let pids: Vec<u32> = st
-                .browsers
-                .iter()
-                .filter(|s| !s.crashed && s.browser.pid > 0)
-                .map(|s| s.browser.pid)
-                .collect();
+            let pids = st.memory_pids();
             (
                 st.browsers.iter().filter(|s| !s.crashed).count(),
                 st.browsers.iter().map(|s| s.active).sum::<usize>(),
@@ -1002,8 +1019,10 @@ impl Engine {
                 while let Some(w) = st.queue.pop_front() {
                     let _ = w.tx.send(Err(Error::ShuttingDown));
                 }
-                // A browser still starting counts: it would otherwise come up after this returns.
-                let idle = st.launching == 0 && st.browsers.iter().all(|s| s.active == 0);
+                // Within grace, include in-flight starts and closes from normal recycling.
+                let idle = st.launching == 0
+                    && st.closing_browsers.is_empty()
+                    && st.browsers.iter().all(|s| s.active == 0);
                 if idle || start.elapsed() > grace {
                     Some(std::mem::take(&mut st.browsers))
                 } else {
@@ -1253,14 +1272,7 @@ impl Inner {
         {
             let me = self.clone();
             tokio::spawn(async move {
-                let pids: Vec<u32> = {
-                    let st = me.state.lock().await;
-                    st.browsers
-                        .iter()
-                        .filter(|s| !s.crashed && s.browser.pid > 0)
-                        .map(|s| s.browser.pid)
-                        .collect()
-                };
+                let pids = me.state.lock().await.memory_pids();
                 let by_pid = if pids.is_empty() {
                     HashMap::new()
                 } else {
@@ -1548,7 +1560,25 @@ impl Inner {
         self.admit.notify_one();
     }
 
-    async fn reap(&self) {
+    /// Closing a browser can wait on CDP. Do not stall dispatch, but leave the process in the
+    /// memory budget until close completes and wake any blocked dispatcher once it has.
+    fn close_in_background(self: &Arc<Self>, browser: Arc<CdpBrowser>) {
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let _ = browser.close().await;
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .state
+                    .lock()
+                    .await
+                    .closing_browsers
+                    .remove(&browser.id.0);
+                inner.admit.notify_one();
+            }
+        });
+    }
+
+    async fn reap(self: &Arc<Self>) {
         let mut st = self.state.lock().await;
         let mut i = 0;
         while i < st.browsers.len() {
@@ -1560,10 +1590,8 @@ impl Inner {
                 }
                 st.counters.crash_count += 1;
                 warn!(pid = slot.browser.pid, "removing dead browser");
-                // Not awaited: dispatch serves every waiter, and a close can take seconds.
-                tokio::spawn(async move {
-                    let _ = slot.browser.close().await;
-                });
+                st.note_browser_closing(&slot.browser);
+                self.close_in_background(slot.browser);
                 continue;
             }
             i += 1;
@@ -1636,6 +1664,9 @@ impl Inner {
                 }
             }
             st.counters.recycle_count += bump;
+            for browser in &to_close {
+                st.note_browser_closing(browser);
+            }
             st.browsers.retain(|s| {
                 !to_close
                     .iter()
@@ -1653,11 +1684,8 @@ impl Inner {
                 }
             });
         }
-        // Not awaited: dispatch serves every waiter, and a close can take seconds.
-        for b in to_close {
-            tokio::spawn(async move {
-                let _ = b.close().await;
-            });
+        for browser in to_close {
+            self.close_in_background(browser);
         }
     }
 }
@@ -5665,6 +5693,55 @@ mod tests {
         for h in waiters {
             assert!(matches!(h.await.unwrap(), Err(Error::ShuttingDown)));
         }
+    }
+
+    #[tokio::test]
+    async fn process_exiting_after_recycle_still_counts_against_memory_budget() {
+        let eng = Engine::builder()
+            .min_browsers(0)
+            .memory_ceiling_mb(1)
+            .build()
+            .await
+            .unwrap();
+        let pid = std::process::id();
+        {
+            let mut st = eng.inner.state.lock().await;
+            // Stand in for a retired browser whose asynchronous close has not completed.
+            st.closing_browsers.insert(Uuid::nil(), pid);
+            assert!(st.browsers.is_empty());
+            assert_eq!(st.memory_pids(), vec![pid]);
+        }
+        // Use the running test process only as a source of real, measurable RSS.
+        let retained = eng.metrics().await.browser_tree_rss_bytes;
+        assert!(retained > 1024 * 1024);
+        eng.inner.state.lock().await.closing_browsers.remove(&Uuid::nil());
+        assert_eq!(eng.metrics().await.browser_tree_rss_bytes, 0);
+        eng.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_outstanding_browser_recycle_within_grace() {
+        let eng = Engine::builder().min_browsers(0).build().await.unwrap();
+        eng.inner
+            .state
+            .lock()
+            .await
+            .closing_browsers
+            .insert(Uuid::nil(), std::process::id());
+        let waiter = {
+            let eng = eng.clone();
+            tokio::spawn(async move { eng.shutdown(Duration::from_secs(5)).await })
+        };
+        while !eng.inner.state.lock().await.shutting_down {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished());
+        eng.inner.state.lock().await.closing_browsers.remove(&Uuid::nil());
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     /// Over the ceiling a running browser with room is still used; only launches stop.
