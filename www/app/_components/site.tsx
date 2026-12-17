@@ -14,6 +14,10 @@ export const CRATES = "https://crates.io/crates/fluxwright";
 export const NPM = "https://www.npmjs.com/package/fluxwright";
 export const PYPI = "https://pypi.org/project/fluxwright/";
 export const RELEASES = "https://github.com/harshit-d3v/fluxwright/releases";
+// Keep this on the latest published stable release, not an unreleased workspace version.
+export const RELEASE_TAG = "v0.16.3";
+export const RELEASE_URL = `${RELEASES}/tag/${RELEASE_TAG}`;
+export const RUST_VERSION_REQUIREMENT = RELEASE_TAG.slice(1).split(".").slice(0, 2).join(".");
 export const GHCR = "https://github.com/harshit-d3v/fluxwright/pkgs/container/fluxwright";
 export const SERVER_DOCS = "https://github.com/harshit-d3v/fluxwright/blob/main/docs/SERVER.md";
 export const CLUSTER_DOCS = "https://github.com/harshit-d3v/fluxwright/blob/main/docs/CLUSTER.md";
