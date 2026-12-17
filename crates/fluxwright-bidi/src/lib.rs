@@ -127,12 +127,52 @@ impl Firefox {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+type Replies = HashMap<u64, oneshot::Sender<Value>>;
+
+// None means the transport has closed. Keep registration and shutdown under
+// the same lock so nothing can register a waiter after the transport closes.
+struct Pending(Mutex<Option<Replies>>);
+
+impl Pending {
+    fn open() -> Self {
+        Self(Mutex::new(Some(HashMap::new())))
+    }
+
+    fn register(&self, id: u64, tx: oneshot::Sender<Value>) -> Result<PendingCommand<'_>> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .insert(id, tx);
+        Ok(PendingCommand { pending: self, id })
+    }
+
+    fn remove(&self, id: u64) -> Option<oneshot::Sender<Value>> {
+        self.0.lock().unwrap().as_mut()?.remove(&id)
+    }
+
+    fn close(&self) {
+        let replies = self.0.lock().unwrap().take();
+        drop(replies);
+    }
+}
+
+struct PendingCommand<'a> {
+    pending: &'a Pending,
+    id: u64,
+}
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        let _ = self.pending.remove(self.id);
+    }
+}
 
 /// A WebDriver BiDi session on one WebSocket connection.
 pub struct Session {
     out: mpsc::UnboundedSender<Message>,
-    pending: Pending,
+    pending: Arc<Pending>,
     next_id: AtomicU64,
     tasks: [tokio::task::JoinHandle<()>; 2],
 }
@@ -154,18 +194,24 @@ impl Session {
             .map_err(|e| Error::Socket(e.to_string()))?;
         let (mut sink, mut source) = socket.split();
         let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let pending = Arc::new(Pending::open());
+        let writer_pending = pending.clone();
         let writer = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 if sink.send(msg).await.is_err() {
                     break;
                 }
             }
+            writer_pending.close();
         });
-        let pending: Pending = Arc::default();
         let routes = pending.clone();
         let reader = tokio::spawn(async move {
             while let Some(Ok(msg)) = source.next().await {
-                let Message::Text(text) = msg else { continue };
+                let text = match msg {
+                    Message::Text(text) => text,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
                 let Ok(reply) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
@@ -173,13 +219,12 @@ impl Session {
                 let Some(id) = reply.get("id").and_then(Value::as_u64) else {
                     continue;
                 };
-                let waiter = routes.lock().unwrap().remove(&id);
-                if let Some(tx) = waiter {
+                if let Some(tx) = routes.remove(id) {
                     let _ = tx.send(reply);
                 }
             }
             // Dropping the senders fails every waiting command with `Closed`.
-            routes.lock().unwrap().clear();
+            routes.close();
         });
         let session = Self {
             out,
@@ -197,23 +242,19 @@ impl Session {
     pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        let _pending = self.pending.register(id, tx)?;
         let msg = json!({ "id": id, "method": method, "params": params });
         if self
             .out
             .send(Message::Text(msg.to_string().into()))
             .is_err()
         {
-            self.pending.lock().unwrap().remove(&id);
             return Err(Error::Closed);
         }
         let reply = match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => return Err(Error::Closed),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                return Err(Error::Timeout(method.to_string()));
-            }
+            Err(_) => return Err(Error::Timeout(method.to_string())),
         };
         if reply["type"] == "success" {
             return Ok(reply["result"].clone());
@@ -330,6 +371,42 @@ pub fn remote_value_to_json(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn close_fails_waiting_commands_and_rejects_new_ones() {
+        let pending = Pending::open();
+        let (tx, rx) = oneshot::channel();
+        let _command = pending.register(1, tx).unwrap();
+
+        pending.close();
+        pending.close();
+        assert!(rx.await.is_err());
+
+        let (tx, _) = oneshot::channel();
+        assert!(matches!(pending.register(2, tx), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn canceling_send_removes_its_waiter() {
+        let (out, mut outgoing) = mpsc::unbounded_channel();
+        let pending = Arc::new(Pending::open());
+        let session = Arc::new(Session {
+            out,
+            pending: pending.clone(),
+            next_id: AtomicU64::new(1),
+            tasks: [
+                tokio::spawn(std::future::pending::<()>()),
+                tokio::spawn(std::future::pending::<()>()),
+            ],
+        });
+        let task = tokio::spawn(async move { session.send("test.command", json!({})).await });
+        assert!(outgoing.recv().await.is_some());
+        assert!(pending.0.lock().unwrap().as_ref().unwrap().contains_key(&1));
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!pending.0.lock().unwrap().as_ref().unwrap().contains_key(&1));
+    }
 
     #[test]
     fn remote_values_become_json() {
