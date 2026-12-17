@@ -301,6 +301,14 @@ struct WatchLoopOut {
     samples: Vec<u64>,
 }
 
+// Random soak kills exercise recovery of running browsers; the focused
+// launch-retry test covers startup failure separately.
+const CHAOS_STARTUP_GRACE_SECS: u64 = 5;
+
+fn chaos_kill_eligible(runtime_secs: u64, parent_is_chrome: bool) -> bool {
+    runtime_secs >= CHAOS_STARTUP_GRACE_SECS && !parent_is_chrome
+}
+
 /// Samples the memory and CPU of `root`'s process tree four times a second on its own thread, so
 /// no process-table walk sits inside a timed job. With `chaos`, also kills one of the top-level
 /// browsers the driver started every two seconds.
@@ -364,9 +372,12 @@ impl Watch {
                         .iter()
                         .filter(|p| is_chrome(&sys, **p))
                         .filter(|p| {
-                            !sys.process(**p)
-                                .and_then(|x| x.parent())
-                                .is_some_and(|parent| is_chrome(&sys, parent))
+                            sys.process(**p).is_some_and(|process| {
+                                let parent_is_chrome = process
+                                    .parent()
+                                    .is_some_and(|parent| is_chrome(&sys, parent));
+                                chaos_kill_eligible(process.run_time(), parent_is_chrome)
+                            })
                         })
                         .copied()
                         .collect();
@@ -886,6 +897,14 @@ fn which(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chaos_kills_only_top_level_browsers_past_startup_grace() {
+        assert!(!chaos_kill_eligible(0, false));
+        assert!(!chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS - 1, false));
+        assert!(chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS, false));
+        assert!(!chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS, true));
+    }
 
     /// The harness sees itself and a child it starts, and stops seeing the child once it is gone.
     #[test]
