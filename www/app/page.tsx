@@ -16,7 +16,9 @@ import {
   MIGRATION_DOCS,
   NPM,
   PYPI,
+  RELEASE_TAG,
   RELEASES,
+  RUST_VERSION_REQUIREMENT,
   SECTIONS,
   SERVER_DOCS,
 } from "./_components/site";
@@ -220,7 +222,7 @@ export default function Home() {
       <main id="main" tabIndex={-1}>
         <section className="hero container" id="top" aria-labelledby="hero-title">
           <div className="hero-text">
-            <p className="eyebrow">APACHE-2.0 · V0.14.0 RELEASED · 3-TIER HYBRID ENGINE</p>
+            <p className="eyebrow">APACHE-2.0 · {RELEASE_TAG.toUpperCase()} RELEASED · 3-TIER HYBRID ENGINE</p>
             <h1 id="hero-title">
               Run a fast, isolated <em className="serif-italic">fleet</em> of headless Chrome.
             </h1>
@@ -239,7 +241,7 @@ export default function Home() {
               </a>
             </div>
             <p className="meta">
-              Published at <strong>v0.14.0</strong> across crates.io (6 crates), npm (6 unscoped packages, 5 native targets), PyPI (5 wheels + sdist), GitHub Releases (7 targets including Windows ARM64 and Linux musl), and multi-arch GHCR.
+              Published at <strong>{RELEASE_TAG}</strong> across crates.io (6 crates), npm (6 unscoped packages, 5 native targets), PyPI (5 wheels + sdist), GitHub Releases (7 targets including Windows ARM64 and Linux musl), and multi-arch GHCR.
             </p>
           </div>
           <FleetBoard />
@@ -470,7 +472,7 @@ export default function Home() {
                   content: (
                     <>
                       <CodeBlock label="Add to Cargo.toml">{`[dependencies]
-fluxwright = "0.14"
+fluxwright = "${RUST_VERSION_REQUIREMENT}"
 tokio = { version = "1", features = ["full"] }`}</CodeBlock>
                       <p className="note">Published on crates.io for Rust 1.95+ with pure-Rust ring TLS (zero cmake/nasm required).</p>
                     </>
@@ -641,7 +643,7 @@ docker run --rm \\
           <hr className="footer-dotted" />
 
           <div className="footer-bottom">
-            <p className="footer-note">Apache-2.0 licensed · Published release v0.14.0 · Created by <a href="https://github.com/harshit-d3v">Harshit Prakash</a></p>
+            <p className="footer-note">Apache-2.0 licensed · Published release {RELEASE_TAG} · Created by <a href="https://github.com/harshit-d3v">Harshit Prakash</a></p>
             <div className="footer-links">
               <a href={GITHUB}>GitHub</a>
               <a href={CRATES}>crates.io</a>

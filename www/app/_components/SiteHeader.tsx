@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { GITHUB, Logo, NPM, PYPI, RELEASES, SECTIONS } from "./site";
+import { GITHUB, Logo, NPM, PYPI, RELEASE_TAG, RELEASE_URL, SECTIONS } from "./site";
 
 function GitHubMark() {
   return (
@@ -59,12 +59,12 @@ export function SiteHeader() {
     <>
       <div className="announce-bar">
         <div className="container announce-inner">
-          <span className="announce-pill">v0.14.0 Published</span>
+          <span className="announce-pill">{RELEASE_TAG} Published</span>
           <span className="announce-copy">
-            <strong>3-tier hybrid engine</strong> is now live at v0.14.0 across crates.io, npm, PyPI, GHCR, and GitHub Releases.
+            <strong>Latest stable release:</strong> {RELEASE_TAG} is available on crates.io, npm, PyPI, GHCR, and GitHub Releases.
           </span>
-          <a className="announce-link" href={`${RELEASES}/tag/v0.14.0`}>
-            Release v0.14.0 →
+          <a className="announce-link" href={RELEASE_URL}>
+            Release {RELEASE_TAG} →
           </a>
         </div>
       </div>

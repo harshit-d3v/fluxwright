@@ -1,9 +1,10 @@
-# Fluxwright (`v0.14.0`)
+# Fluxwright
 
 > Apache-2.0 3-tier hybrid browser fleet engine for Rust, Node.js/TypeScript, Python, HTTP/CDP, and MCP. Designed to run hundreds of isolated Chromium jobs, AI agent workflows, web scrapers, and parallel E2E tests on your own machines.
 
 Website: https://fluxwright.vercel.app
 Repository: https://github.com/harshit-d3v/fluxwright
+Latest release: https://github.com/harshit-d3v/fluxwright/releases/latest
 
 ## Key Capabilities
 
