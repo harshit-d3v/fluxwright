@@ -22,7 +22,8 @@ except ImportError:  # pragma: no cover
     _native = None  # type: ignore[assignment]
 from ._errors import Error
 
-_SNAPSHOT_TIMEOUT = 0.5
+_SNAPSHOT_TIMEOUT = 2.0
+_SNAPSHOT_RETRY_DELAY = 0.05
 
 _SNAPSHOT_JS = r"""(() => {
   try {
@@ -844,27 +845,45 @@ class AsyncTracing:
         cdp = watcher.get("cdp")
         if cdp is None:
             return None
-        if (
-            not self._active
-            or not self._chunk_active
-            or self._chunk_seq != chunk_seq
-            or self._session_gen != session_gen
-        ):
+        deadline = time.monotonic() + _SNAPSHOT_TIMEOUT
+        val: Any = None
+        for attempt in range(2):
+            if (
+                not self._active
+                or not self._chunk_active
+                or self._chunk_seq != chunk_seq
+                or self._session_gen != session_gen
+                or page.is_closed()
+                or getattr(cdp, "_detached", False)
+            ):
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                res = await asyncio.wait_for(
+                    cdp.send(
+                        "Runtime.evaluate",
+                        {"expression": _SNAPSHOT_JS, "returnByValue": True},
+                    ),
+                    timeout=remaining,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                return None
+            except Exception:
+                res = None
+            if isinstance(res, dict) and not res.get("exceptionDetails"):
+                candidate = (res.get("result") or {}).get("value")
+                if isinstance(candidate, dict) and isinstance(candidate.get("html"), list):
+                    val = candidate
+                    break
+            if attempt == 0 and not page.is_closed() and not getattr(cdp, "_detached", False):
+                sleep_s = min(_SNAPSHOT_RETRY_DELAY, deadline - time.monotonic())
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+                    continue
             return None
-        try:
-            res = await asyncio.wait_for(
-                cdp.send(
-                    "Runtime.evaluate",
-                    {"expression": _SNAPSHOT_JS, "returnByValue": True},
-                ),
-                timeout=_SNAPSHOT_TIMEOUT,
-            )
-        except Exception:
-            return None
-        if not isinstance(res, dict) or res.get("exceptionDetails"):
-            return None
-        val = (res.get("result") or {}).get("value")
-        if not isinstance(val, dict) or not isinstance(val.get("html"), list):
+        if val is None:
             return None
         if (
             not self._active

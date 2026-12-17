@@ -14,9 +14,10 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 
 const MAX_PROFILE_NAME_LEN: usize = 64;
+const MAX_PROFILE_NAMESPACE_LEN: usize = 64;
 
 /// Validates a profile identifier (`1..=64` ASCII `[A-Za-z0-9_-]`), rejecting path separators,
-/// traversal segments, whitespace, and non-ASCII characters.
+/// traversal segments, whitespace, non-ASCII characters, and reserved Windows device names.
 pub fn validate_profile_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_PROFILE_NAME_LEN {
         return Err(Error::Other(format!(
@@ -29,6 +30,53 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
     {
         return Err(Error::Other(
             "profile name may only contain ASCII letters, digits, '_' and '-'".into(),
+        ));
+    }
+    if is_windows_reserved_name(name) {
+        return Err(Error::Other(
+            "profile name must not be a reserved Windows device name".into(),
+        ));
+    }
+    Ok(())
+}
+
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
+/// Validates a profile namespace / tenant identifier (`1..=64` ASCII `[A-Za-z0-9._-]`,
+/// without leading or trailing `.`), rejecting path separators, traversal segments,
+/// whitespace, Windows trailing-dot aliasing, and Windows reserved device names.
+pub fn validate_profile_namespace(namespace: &str) -> Result<()> {
+    if namespace.is_empty() || namespace.len() > MAX_PROFILE_NAMESPACE_LEN {
+        return Err(Error::Other(format!(
+            "profile namespace must be 1-{MAX_PROFILE_NAMESPACE_LEN} ASCII characters ([A-Za-z0-9._-])"
+        )));
+    }
+    if namespace.starts_with('.') || namespace.ends_with('.') {
+        return Err(Error::Other(
+            "profile namespace must not start or end with '.'".into(),
+        ));
+    }
+    if !namespace
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Other(
+            "profile namespace may only contain ASCII letters, digits, '.', '_' and '-'".into(),
+        ));
+    }
+    if is_windows_reserved_name(namespace) {
+        return Err(Error::Other(
+            "profile namespace must not be a reserved Windows device name".into(),
         ));
     }
     Ok(())
@@ -79,16 +127,31 @@ impl ProfileStore {
             .clone()
     }
 
-    fn profile_path(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("{name}.json"))
+    fn scope_dir(&self, namespace: Option<&str>) -> Result<PathBuf> {
+        match namespace {
+            None => Ok(self.dir.clone()),
+            Some(ns) => {
+                validate_profile_namespace(ns)?;
+                Ok(self.dir.join("tenants").join(ns))
+            }
+        }
     }
 
-    /// Loads `storageState` for `name`, or `Ok(None)` when no profile exists yet.
-    pub fn load(&self, name: &str) -> Result<Option<StorageState>> {
+    fn lock_key(namespace: Option<&str>, name: &str) -> String {
+        match namespace {
+            None => name.to_string(),
+            Some(ns) => format!("{ns}/{name}"),
+        }
+    }
+
+    /// Loads `storageState` for `name` within `namespace`, or `Ok(None)` when absent.
+    pub fn load_in(&self, namespace: Option<&str>, name: &str) -> Result<Option<StorageState>> {
         validate_profile_name(name)?;
-        let lock = self.lock_for(name);
+        let dir = self.scope_dir(namespace)?;
+        let lock_key = Self::lock_key(namespace, name);
+        let lock = self.lock_for(&lock_key);
         let _guard = lock.lock().unwrap();
-        let path = self.profile_path(name);
+        let path = dir.join(format!("{name}.json"));
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -99,13 +162,25 @@ impl ProfileStore {
         Ok(Some(stored.storage_state))
     }
 
-    /// Saves `state` atomically under `name`, creating the store directory if missing.
-    pub fn save(&self, name: &str, state: &StorageState) -> Result<ProfileInfo> {
+    /// Loads `storageState` for `name`, or `Ok(None)` when no profile exists yet.
+    pub fn load(&self, name: &str) -> Result<Option<StorageState>> {
+        self.load_in(None, name)
+    }
+
+    /// Saves `state` atomically under `name` within `namespace`, creating directories if missing.
+    pub fn save_in(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+        state: &StorageState,
+    ) -> Result<ProfileInfo> {
         validate_profile_name(name)?;
-        let lock = self.lock_for(name);
+        let dir = self.scope_dir(namespace)?;
+        let lock_key = Self::lock_key(namespace, name);
+        let lock = self.lock_for(&lock_key);
         let _guard = lock.lock().unwrap();
 
-        ensure_private_dir(&self.dir)?;
+        ensure_private_dir(&dir)?;
 
         let updated_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -118,8 +193,8 @@ impl ProfileStore {
         let bytes = serde_json::to_vec(&payload)
             .map_err(|e| Error::Other(format!("encode profile {name}: {e}")))?;
 
-        let dest = self.profile_path(name);
-        let tmp = self.dir.join(format!("{name}.json.{}.tmp", Uuid::new_v4().simple()));
+        let dest = dir.join(format!("{name}.json"));
+        let tmp = dir.join(format!("{name}.json.{}.tmp", Uuid::new_v4().simple()));
         if let Err(e) = write_private_atomic(&tmp, &dest, &bytes) {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::Other(format!("save profile {name}: {e}")));
@@ -134,9 +209,15 @@ impl ProfileStore {
         })
     }
 
-    /// Lists all valid profiles on disk, sorted newest first.
-    pub fn list(&self) -> Result<Vec<ProfileInfo>> {
-        let entries = match std::fs::read_dir(&self.dir) {
+    /// Saves `state` atomically under `name`, creating the store directory if missing.
+    pub fn save(&self, name: &str, state: &StorageState) -> Result<ProfileInfo> {
+        self.save_in(None, name, state)
+    }
+
+    /// Lists all valid profiles on disk within `namespace`, sorted newest first.
+    pub fn list_in(&self, namespace: Option<&str>) -> Result<Vec<ProfileInfo>> {
+        let dir = self.scope_dir(namespace)?;
+        let entries = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::Other(format!("list profiles: {e}"))),
@@ -175,17 +256,29 @@ impl ProfileStore {
         Ok(out)
     }
 
-    /// Removes `name` from disk; returns `false` if it did not exist.
-    pub fn delete(&self, name: &str) -> Result<bool> {
+    /// Lists all valid profiles on disk, sorted newest first.
+    pub fn list(&self) -> Result<Vec<ProfileInfo>> {
+        self.list_in(None)
+    }
+
+    /// Removes `name` within `namespace` from disk; returns `false` if it did not exist.
+    pub fn delete_in(&self, namespace: Option<&str>, name: &str) -> Result<bool> {
         validate_profile_name(name)?;
-        let lock = self.lock_for(name);
+        let dir = self.scope_dir(namespace)?;
+        let lock_key = Self::lock_key(namespace, name);
+        let lock = self.lock_for(&lock_key);
         let _guard = lock.lock().unwrap();
-        let path = self.profile_path(name);
+        let path = dir.join(format!("{name}.json"));
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::Other(format!("delete profile {name}: {e}"))),
         }
+    }
+
+    /// Removes `name` from disk; returns `false` if it did not exist.
+    pub fn delete(&self, name: &str) -> Result<bool> {
+        self.delete_in(None, name)
     }
 }
 
@@ -233,7 +326,20 @@ mod tests {
         for ok in ["user-1", "acct_prod", "A", &"x".repeat(64)] {
             assert!(validate_profile_name(ok).is_ok(), "{ok}");
         }
-        for bad in ["", ".", "..", "../secret", "a/b", "a\\b", "has space", "é", &"x".repeat(65)] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "has space",
+            "é",
+            "nul",
+            "COM0",
+            "lpt0",
+            &"x".repeat(65),
+        ] {
             assert!(validate_profile_name(bad).is_err(), "{bad:?}");
         }
     }
@@ -289,6 +395,128 @@ mod tests {
         assert!(store.delete("alice").unwrap());
         assert!(store.load("alice").unwrap().is_none());
         assert_eq!(store.list().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_profile_namespaces_strictly() {
+        for ok in [
+            "acme",
+            "acme-1.prod_a",
+            "A",
+            "console",
+            "null",
+            &"x".repeat(64),
+        ] {
+            assert!(validate_profile_namespace(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "acme.",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "has space",
+            "é",
+            "nul",
+            "NUL",
+            "con.txt",
+            "COM0",
+            "COM1",
+            "lpt0",
+            "lpt9",
+            &"x".repeat(65),
+        ] {
+            assert!(validate_profile_namespace(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn scoped_profiles_isolate_tenants_from_each_other_and_default() {
+        let root = std::env::temp_dir().join(format!("fluxwright-prof-scope-{}", Uuid::new_v4()));
+        let profiles_dir = root.join("profiles");
+        let store = ProfileStore::new(&profiles_dir);
+
+        let make_state = |val: &str| StorageState {
+            cookies: vec![Cookie {
+                name: "who".into(),
+                value: val.into(),
+                domain: "example.com".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: false,
+                secure: false,
+                same_site: "Lax".into(),
+                partition_key: None,
+                cross_site_ancestor: None,
+            }],
+            origins: Vec::new(),
+        };
+
+        store.save_in(None, "shop", &make_state("admin")).unwrap();
+        store
+            .save_in(Some("acme"), "shop", &make_state("acme"))
+            .unwrap();
+        store
+            .save_in(Some("acme"), "acme_only", &make_state("acme2"))
+            .unwrap();
+        store
+            .save_in(Some("beta"), "shop", &make_state("beta"))
+            .unwrap();
+
+        assert!(profiles_dir.join("shop.json").is_file());
+        assert!(profiles_dir.join("tenants").join("acme").join("shop.json").is_file());
+        assert!(profiles_dir.join("tenants").join("beta").join("shop.json").is_file());
+
+        assert_eq!(
+            store.load_in(None, "shop").unwrap().unwrap().cookies[0].value,
+            "admin"
+        );
+        assert_eq!(
+            store.load_in(Some("acme"), "shop").unwrap().unwrap().cookies[0].value,
+            "acme"
+        );
+        assert_eq!(
+            store.load_in(Some("beta"), "shop").unwrap().unwrap().cookies[0].value,
+            "beta"
+        );
+        assert!(store.load_in(Some("beta"), "acme_only").unwrap().is_none());
+
+        let root_names: Vec<String> = store.list().unwrap().into_iter().map(|p| p.name).collect();
+        assert_eq!(root_names, vec!["shop"]);
+
+        let mut acme_names: Vec<String> = store
+            .list_in(Some("acme"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        acme_names.sort();
+        assert_eq!(acme_names, vec!["acme_only", "shop"]);
+
+        let beta_names: Vec<String> = store
+            .list_in(Some("beta"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(beta_names, vec!["shop"]);
+
+        assert!(!store.delete_in(Some("beta"), "acme_only").unwrap());
+        assert!(store.delete_in(Some("acme"), "shop").unwrap());
+        assert!(store.load_in(Some("acme"), "shop").unwrap().is_none());
+        assert_eq!(
+            store.load_in(None, "shop").unwrap().unwrap().cookies[0].value,
+            "admin"
+        );
+        assert_eq!(
+            store.load_in(Some("beta"), "shop").unwrap().unwrap().cookies[0].value,
+            "beta"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

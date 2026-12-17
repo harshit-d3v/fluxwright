@@ -39,14 +39,22 @@ const SAFE_CREATE_CONTEXT_FIELDS: &[&str] = &[
 pub(crate) struct BlockerConfig {
     pub(crate) resource_preset: Option<ResourcePreset>,
     pub(crate) block_cookie_banners: bool,
+    /// Fail requests to link-local and cloud-metadata hosts, including names whose DNS answer
+    /// is one (on unless `allow_any_url`).
+    pub(crate) block_link_local: bool,
 }
 
 impl BlockerConfig {
     pub(crate) fn is_enabled(self) -> bool {
-        self.resource_preset.is_some() || self.block_cookie_banners
+        self.resource_preset.is_some() || self.block_cookie_banners || self.block_link_local
     }
 
     fn fetch_patterns(self) -> Vec<Value> {
+        // A host's DNS answer is not something a URL pattern can express, so link-local
+        // blocking pauses every request and `should_fail` decides each one (other rules too).
+        if self.block_link_local {
+            return vec![json!({ "urlPattern": "*", "requestStage": "Request" })];
+        }
         let mut patterns = match self.resource_preset {
             Some(preset) => preset_fetch_patterns(preset),
             None => Vec::new(),
@@ -60,6 +68,59 @@ impl BlockerConfig {
         }
         patterns
     }
+
+    /// Whether a request the blocker paused must fail. Without link-local blocking only
+    /// blocked requests pause, so all of them fail; with it every request pauses, and this
+    /// applies the preset and cookie-banner rules, the literal host check (Chrome's canonical
+    /// URL: `2852039166` arrives as `169.254.169.254`) and the cached DNS check.
+    async fn should_fail(
+        self,
+        url: &str,
+        resource_type: &str,
+        verdicts: &netguard::Verdicts,
+    ) -> bool {
+        if !self.block_link_local {
+            return true;
+        }
+        self.resource_preset
+            .is_some_and(|p| preset_resource_types(p).contains(&resource_type))
+            || (self.block_cookie_banners
+                && fluxwright::COOKIE_BANNER_URL_PATTERNS
+                    .iter()
+                    .any(|p| fetch_url_pattern_matches(p, url)))
+            // `file:` is not a host check; /cdp keeps the behaviour it had.
+            || (!url.starts_with("file:") && netguard::request_blocked(url))
+            || netguard::resolves_to_blocked(url, verdicts).await
+    }
+}
+
+/// Chrome's Fetch `urlPattern` match: `*` is any run of characters, `?` exactly one.
+/// shortcut: no `\` escapes, which the cookie-banner patterns never use.
+fn fetch_url_pattern_matches(pattern: &str, url: &str) -> bool {
+    let (p, u): (Vec<char>, Vec<char>) = (pattern.chars().collect(), url.chars().collect());
+    let (mut pi, mut ui) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ui < u.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some((pi + 1, ui));
+                pi += 1;
+            }
+            Some(&c) if c == '?' || c == u[ui] => {
+                pi += 1;
+                ui += 1;
+            }
+            _ => match star {
+                Some((after_star, matched)) => {
+                    star = Some((after_star, matched + 1));
+                    pi = after_star;
+                    ui = matched + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 #[derive(Clone)]
@@ -76,6 +137,7 @@ impl GatewayPolicy {
         BlockerConfig {
             resource_preset: self.resource_preset,
             block_cookie_banners: self.block_cookie_banners,
+            block_link_local: !self.allow_any_url,
         }
     }
 
@@ -315,24 +377,34 @@ pub(crate) async fn ws_handler(
 
     let enforce_server_proxy = compute_enforce_server_proxy(&engine);
 
-    let lease = engine.acquire_context_with(&opts).await.map_err(|e| match e {
-        fluxwright::Error::ShuttingDown => ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shutting_down",
-            e.to_string(),
-        ),
-        fluxwright::Error::QueueFull => ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "capacity_exceeded",
-            e.to_string(),
-        ),
-        fluxwright::Error::AcquireTimeout => ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "acquire_timeout",
-            e.to_string(),
-        ),
-        other => ApiError::new(StatusCode::BAD_GATEWAY, "browser_error", other.to_string()),
-    })?;
+    let lease = engine
+        .try_acquire_isolated_context_with(&opts)
+        .await
+        .map_err(|e| match e {
+            fluxwright::Error::ShuttingDown => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                e.to_string(),
+            ),
+            fluxwright::Error::QueueFull => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "capacity_exceeded",
+                e.to_string(),
+            ),
+            fluxwright::Error::AcquireTimeout => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "acquire_timeout",
+                e.to_string(),
+            ),
+            other => ApiError::new(StatusCode::BAD_GATEWAY, "browser_error", other.to_string()),
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_browser",
+                "CDP gateway requires isolated browser contexts, but this browser does not support Target.createBrowserContext",
+            )
+        })?;
 
     lease.discard_warm_page().await;
     // Always mark gateway contexts external so CdpBrowser never double-attaches or installs
@@ -571,6 +643,7 @@ async fn run_gateway(
         live_target,
         live_url,
     )));
+    guard_new_targets(&conn, &state, &lease, lease.context_id(), policy.blocker_config());
     if initial_page {
         let _ = create_initial_page(&conn, &state, &lease, &policy, None).await;
     }
@@ -588,20 +661,30 @@ async fn run_gateway(
     teardown_gateway_state(&conn, &state, &lease, &policy).await;
 }
 
-pub(crate) fn spawn_fail_blocked_request(conn: &Arc<Connection>, sid: &str, req_id: String) {
-    let conn = conn.clone();
-    let sid = sid.to_string();
+/// Fails or continues a request a blocker session paused (`Fetch.requestPaused` `params`).
+/// One task per request: a slow DNS answer for one host holds up no other request.
+pub(crate) fn spawn_answer_paused_request(
+    conn: &Arc<Connection>,
+    sid: &str,
+    params: &Value,
+    blocker: BlockerConfig,
+    verdicts: &netguard::Verdicts,
+) {
+    let Some(req_id) = params["requestId"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let url = params["request"]["url"].as_str().unwrap_or_default().to_owned();
+    let resource_type = params["resourceType"].as_str().unwrap_or_default().to_owned();
+    let (conn, sid, verdicts) = (conn.clone(), sid.to_string(), verdicts.clone());
     tokio::spawn(async move {
+        let (method, params) = if blocker.should_fail(&url, &resource_type, &verdicts).await {
+            let reason = "BlockedByClient";
+            ("Fetch.failRequest", json!({ "requestId": req_id, "errorReason": reason }))
+        } else {
+            ("Fetch.continueRequest", json!({ "requestId": req_id }))
+        };
         let _ = conn
-            .call_raw(
-                "Fetch.failRequest",
-                json!({
-                    "requestId": req_id,
-                    "errorReason": "BlockedByClient",
-                }),
-                Some(&sid),
-                Duration::from_secs(5),
-            )
+            .call_raw(method, params, Some(&sid), Duration::from_secs(5))
             .await;
     });
 }
@@ -637,6 +720,7 @@ pub(crate) async fn run_gateway_loop(
         let lease = lease.clone();
         let out_tx = out_tx.clone();
         let blocker = policy.blocker_config();
+        let verdicts = netguard::Verdicts::default();
         tokio::spawn(async move {
             while let Some(ev) = cdp_events.recv().await {
                 if ev.method == "Fluxwright.disconnected" {
@@ -674,8 +758,7 @@ pub(crate) async fn run_gateway_loop(
                                             {
                                                 g.owned_pages.push(child_tid.clone());
                                             }
-                                            if blocker.is_enabled()
-                                                && matches!(child_ty, "page" | "iframe")
+                                            if blocker.is_enabled() && blocker_guards(child_ty)
                                             {
                                                 blocker_child_tid = Some(child_tid);
                                             }
@@ -694,10 +777,7 @@ pub(crate) async fn run_gateway_loop(
                     };
                     if is_blocker {
                         if handle_blockers && ev.method == "Fetch.requestPaused" {
-                            if let Some(req_id) = ev.params["requestId"].as_str().map(str::to_owned)
-                            {
-                                spawn_fail_blocked_request(&conn, sid, req_id);
-                            }
+                            spawn_answer_paused_request(&conn, sid, &ev.params, blocker, &verdicts);
                         }
                         continue;
                     }
@@ -782,7 +862,7 @@ pub(crate) async fn run_gateway_loop(
                                 };
                                 let should_block = ev.method == "Target.targetCreated"
                                     && blocker.is_enabled()
-                                    && matches!(ty, "page" | "iframe")
+                                    && blocker_guards(ty)
                                     && !g.blocker_targets.contains(tid);
                                 (true, g.discover_targets, attach_tx, should_block)
                             }
@@ -1169,8 +1249,18 @@ async fn handle_client_text(
         }
         let conn = conn.clone();
         let state = state.clone();
+        let lease = lease.clone();
+        let blocker = policy.blocker_config();
         let out_tx = out_tx.clone();
         tasks.spawn(async move {
+            // A client's own auto-attach can resume a paused child (a service worker) before
+            // the gateway's blocker is on it: hold the resume until the blocker is installed.
+            if method == "Runtime.runIfWaitingForDebugger" && blocker.is_enabled() {
+                let tid = state.lock().await.owned_sessions.get(&sid).cloned();
+                if let Some(tid) = tid.filter(|t| !t.is_empty()) {
+                    ensure_preset_blocker(&conn, &state, &lease, &tid, blocker).await;
+                }
+            }
             let res = conn
                 .call_raw(&method, params, Some(&sid), CDP_CMD_TIMEOUT)
                 .await;
@@ -1247,6 +1337,18 @@ async fn handle_browser_command(
                     return;
                 }
             };
+            if policy.blocker_config().block_link_local
+                && proxy_server_blocked(&filtered["proxyServer"]).await
+            {
+                send_error(
+                    out_tx,
+                    id,
+                    None,
+                    -32000,
+                    "proxyServer must not be a link-local or cloud metadata host",
+                );
+                return;
+            }
             {
                 let mut g = state.lock().await;
                 if g.closing {
@@ -1266,6 +1368,7 @@ async fn handle_browser_command(
             }
             // Spawn so disconnect/cancellation of the caller task cannot abandon a newly created
             // Chrome BrowserContext without disposing it.
+            let blocker = policy.blocker_config();
             let create_handle = tokio::spawn({
                 let conn = conn.clone();
                 let state = state.clone();
@@ -1286,6 +1389,7 @@ async fn handle_browser_command(
                                         true
                                     } else {
                                         lease.mark_external_context(ctx_id);
+                                        guard_new_targets(&conn, &state, &lease, ctx_id, blocker);
                                         g.allowed_contexts.insert(ctx_id.to_string());
                                         g.extra_contexts.push(ctx_id.to_string());
                                         false
@@ -1806,16 +1910,58 @@ async fn prepare_download_behavior(
     Ok(())
 }
 
-fn preset_fetch_patterns(preset: ResourcePreset) -> Vec<Value> {
-    let types: &[&str] = match preset {
+fn preset_resource_types(preset: ResourcePreset) -> &'static [&'static str] {
+    match preset {
         ResourcePreset::Scraping => &["Image", "Font", "Media"],
         ResourcePreset::Minimal => &["Image", "Font", "Media", "Stylesheet"],
         ResourcePreset::NoMedia => &["Image", "Media"],
-    };
-    types
+    }
+}
+
+fn preset_fetch_patterns(preset: ResourcePreset) -> Vec<Value> {
+    preset_resource_types(preset)
         .iter()
         .map(|t| json!({ "urlPattern": "*", "resourceType": t, "requestStage": "Request" }))
         .collect()
+}
+
+/// Target types the request blocker guards: each one sends requests of its own. A worker's
+/// requests skip its page's blocker (VIR-52).
+pub(crate) fn blocker_guards(ty: &str) -> bool {
+    matches!(ty, "page" | "iframe" | "worker" | "shared_worker" | "service_worker")
+}
+
+/// Installs the request blocker on each new page, iframe or top-level worker of external context
+/// `ctx_id` while Chrome still holds it paused, so a popup's first request (`window.open` to the
+/// metadata address) is checked too; the blocker added after `Target.targetCreated` came too late
+/// for it.
+/// Weak references: the hook lives in the browser, which the lease keeps alive.
+pub(crate) fn guard_new_targets(
+    conn: &Arc<Connection>,
+    state: &Arc<Mutex<GatewayState>>,
+    lease: &Arc<ContextLease>,
+    ctx_id: &str,
+    blocker: BlockerConfig,
+) {
+    if !blocker.is_enabled() {
+        return;
+    }
+    let (conn, state, weak_lease) = (
+        Arc::downgrade(conn),
+        Arc::downgrade(state),
+        Arc::downgrade(lease),
+    );
+    lease.set_external_target_hook(ctx_id, move |target_id: String, ty: String| {
+        let (conn, state, lease) = (conn.upgrade(), state.upgrade(), weak_lease.upgrade());
+        async move {
+            if !blocker_guards(&ty) {
+                return;
+            }
+            if let (Some(conn), Some(state), Some(lease)) = (conn, state, lease) {
+                ensure_preset_blocker(&conn, &state, &lease, &target_id, blocker).await;
+            }
+        }
+    });
 }
 
 pub(crate) async fn ensure_preset_blocker(
@@ -1920,12 +2066,8 @@ pub(crate) async fn ensure_preset_blocker(
                         )
                         .await;
                     if !matches!(enabled, Ok(Ok(_))) {
-                        {
-                            let mut g = state.lock().await;
-                            g.blocker_sessions.remove(&bsid);
-                            g.blocker_targets.remove(&target_id);
-                        }
-                        lease.unmark_external_session(&bsid);
+                        // Detach first: until then the gateway still answers this session's
+                        // paused requests (Fetch.enable may have applied despite the error).
                         let _ = conn
                             .call_raw(
                                 "Target.detachFromTarget",
@@ -1934,6 +2076,13 @@ pub(crate) async fn ensure_preset_blocker(
                                 CLEANUP_TIMEOUT,
                             )
                             .await;
+                        {
+                            let mut g = state.lock().await;
+                            g.blocker_sessions.remove(&bsid);
+                            g.blocker_targets.remove(&target_id);
+                        }
+                        lease.unmark_external_session(&bsid);
+                        tracing::warn!(%target_id, ?enabled, "request blocker could not enable Fetch; target runs unguarded");
                     }
                     state.lock().await.blocker_waiters.remove(&target_id);
                     let _ = tx.send(true);
@@ -2045,6 +2194,77 @@ fn filter_create_context_params(
         }
     }
     Ok(Value::Object(map))
+}
+
+/// The proxies a `--proxy-server`-style value names, as `http://<authority>/` URLs for the host
+/// checks: `host:port`, `scheme://host:port`, `http=a:1;https=b:2`, comma lists and
+/// `[v6]:port`. `direct://` names none. `None` (refused) when an entry's `host[:port]` is not
+/// plain: the host checks could misread anything else (`%` escapes, IDNA, userinfo, an IPv6
+/// address without brackets, whose port Chrome splits at the last `:`).
+fn proxy_server_urls(value: &str) -> Option<Vec<String>> {
+    let mut urls = Vec::new();
+    for entry in value.split([';', ',']).map(str::trim).filter(|e| !e.is_empty()) {
+        // `http=host:port` applies the proxy to one URL scheme only.
+        let entry = match entry.split_once('=') {
+            Some((scheme, rest)) if !scheme.contains([':', '/']) => rest.trim(),
+            _ => entry,
+        };
+        let authority = match entry.split_once("://") {
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("direct") => continue,
+            Some((_, rest)) => rest,
+            None => entry,
+        };
+        let authority = authority.split('/').next().unwrap_or("");
+        if !plain_host_port(authority) {
+            return None;
+        }
+        urls.push(format!("http://{authority}/"));
+    }
+    Some(urls)
+}
+
+/// `name[:digits]` (ASCII letters, digits, `.`, `-`, `_`) or `[hex:.][:digits]`.
+fn plain_host_port(authority: &str) -> bool {
+    let (host_ok, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((h, p)) => (
+                !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')),
+                p,
+            ),
+            None => return false,
+        },
+        None => {
+            let (h, p) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            (
+                !h.is_empty()
+                    && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                p,
+            )
+        }
+    };
+    host_ok
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Whether a client's `proxyServer` names a link-local or cloud metadata host, literally or by
+/// its DNS answer. A value that does not parse is refused too; null passes.
+async fn proxy_server_blocked(value: &Value) -> bool {
+    let Some(s) = value.as_str() else {
+        return !value.is_null();
+    };
+    let Some(urls) = proxy_server_urls(s) else {
+        return true;
+    };
+    let verdicts = netguard::Verdicts::default();
+    for url in &urls {
+        if netguard::request_blocked(url) || netguard::resolves_to_blocked(url, &verdicts).await {
+            return true;
+        }
+    }
+    false
 }
 
 async fn filter_and_record_targets(
@@ -2250,7 +2470,7 @@ async fn attach_target(
             g.owned_pages.push(target_id.to_string());
         }
     }
-    if blocker.is_enabled() && matches!(ty, "page" | "iframe" | "") {
+    if blocker.is_enabled() && (ty.is_empty() || blocker_guards(ty)) {
         ensure_preset_blocker(conn, state, lease, target_id, blocker).await;
     }
 
@@ -2547,6 +2767,59 @@ mod tests {
         assert_eq!(enforced_ok, json!({ "disposeOnDetach": true }));
     }
 
+    #[test]
+    fn proxy_server_urls_read_chrome_proxy_syntax() {
+        assert_eq!(
+            proxy_server_urls("http=a:1;https=socks5://b:2,c:3, direct://").unwrap(),
+            vec!["http://a:1/", "http://b:2/", "http://c:3/"]
+        );
+        // Chrome trims whitespace around `=` and each entry.
+        assert_eq!(
+            proxy_server_urls(" http = a:1 ; https= b:2 ").unwrap(),
+            vec!["http://a:1/", "http://b:2/"]
+        );
+        assert_eq!(proxy_server_urls("[fe80::1]:8080").unwrap(), vec!["http://[fe80::1]:8080/"]);
+        assert_eq!(proxy_server_urls("").unwrap(), Vec::<String>::new());
+        assert!(proxy_server_urls("http=").is_none());
+        assert!(proxy_server_urls("socks5://").is_none());
+    }
+
+    /// VIR-52: a client's own proxy must not be the metadata service, in any spelling.
+    #[tokio::test]
+    async fn proxy_server_refuses_link_local_hosts() {
+        for bad in [
+            json!("169.254.169.254:80"),
+            json!("http://169.254.169.254"),
+            json!("socks5://169.254.169.254:1080"),
+            json!("http=127.0.0.1:8080;https=169.254.169.254:80"),
+            json!("127.0.0.1:8888,169.254.169.254:80"),
+            json!("[fe80::1]:8080"),
+            json!("2852039166:80"),
+            json!("0xa9.0xfe.0xa9.0xfe:80"),
+            json!("%31%36%39.254.169.254:80"),
+            json!("metadata.google.internal:80"),
+            json!("user:pw@169.254.169.254:80"),
+            json!("::ffff:169.254.169.254:80"),
+            json!("socks5://fd00:ec2::254:1080"),
+            json!("①⑥⑨.254.169.254:80"),
+            json!("%E2%91%A0%E2%91%A5%E2%91%A8.254.169.254:80"),
+            json!("a:80\\169.254.169.254"),
+            json!("a:1 169.254.169.254:80"),
+            json!("https="),
+            json!(42),
+        ] {
+            assert!(proxy_server_blocked(&bad).await, "{bad} must be refused");
+        }
+        for ok in [
+            Value::Null,
+            json!("http://127.0.0.1:8888"),
+            json!("10.0.0.5:3128"),
+            json!("direct://"),
+        ] {
+            assert!(!proxy_server_blocked(&ok).await, "{ok} must pass");
+        }
+    }
+
     #[tokio::test]
     async fn download_behavior_strips_and_clamps_caller_download_path() {
         let mut bad_type = json!({ "behavior": "allow", "downloadPath": 42 });
@@ -2621,6 +2894,7 @@ mod tests {
         let cmp_only = BlockerConfig {
             resource_preset: None,
             block_cookie_banners: true,
+            block_link_local: false,
         };
         assert!(cmp_only.is_enabled());
         let patterns = cmp_only.fetch_patterns();
@@ -2633,10 +2907,79 @@ mod tests {
         let combined = BlockerConfig {
             resource_preset: Some(ResourcePreset::Scraping),
             block_cookie_banners: true,
+            block_link_local: false,
         };
         assert_eq!(
             combined.fetch_patterns().len(),
             3 + fluxwright::COOKIE_BANNER_URL_PATTERNS.len()
         );
+    }
+
+    /// The link-local block is on whenever `allow_any_url` is off, even with no preset, and
+    /// then pauses every request so each can be checked (DNS included).
+    #[test]
+    fn gateway_blocks_link_local_hosts_unless_any_url_is_allowed() {
+        let policy = |allow_any_url| GatewayPolicy {
+            allow_any_url,
+            enforce_server_proxy: false,
+            resource_preset: Some(ResourcePreset::Scraping),
+            block_cookie_banners: true,
+            download_dir: PathBuf::new(),
+        };
+        assert!(!policy(true).blocker_config().block_link_local);
+        let guarded = policy(false);
+        assert!(guarded.has_blocker());
+        let patterns = guarded.blocker_config().fetch_patterns();
+        assert_eq!(
+            patterns,
+            vec![json!({ "urlPattern": "*", "requestStage": "Request" })]
+        );
+    }
+
+    /// With every request paused, each is failed only for the rule that blocks it: preset
+    /// type, cookie-banner URL, literal link-local host, or a name whose DNS answer is
+    /// link-local (seeded here, so no lookup runs).
+    #[tokio::test]
+    async fn paused_requests_fail_only_when_a_rule_blocks_them() {
+        let verdicts = netguard::Verdicts::default();
+        verdicts
+            .lock()
+            .unwrap()
+            .extend([("rebind.example".to_string(), true), ("ok.example".to_string(), false)]);
+        let all = BlockerConfig {
+            resource_preset: Some(ResourcePreset::Scraping),
+            block_cookie_banners: true,
+            block_link_local: true,
+        };
+        let fails = |url: &'static str, ty: &'static str| {
+            let verdicts = verdicts.clone();
+            async move { all.should_fail(url, ty, &verdicts).await }
+        };
+        assert!(!fails("https://ok.example/app.js", "Script").await);
+        assert!(!fails("http://127.0.0.1:8080/", "Document").await);
+        assert!(fails("https://ok.example/a.png", "Image").await);
+        assert!(fails("https://cdn.cookielaw.org/x.js", "Script").await);
+        assert!(fails("http://169.254.169.254/latest/meta-data/", "Document").await);
+        assert!(fails("http://user@[::ffff:a9fe:a9fe]/", "Document").await);
+        assert!(fails("http://metadata.google.internal/", "XHR").await);
+        assert!(fails("http://REBIND.example:8080/creds", "Fetch").await);
+
+        // Without link-local blocking only blocked requests pause, so each one fails.
+        let preset_only = BlockerConfig {
+            block_link_local: false,
+            ..all
+        };
+        assert!(preset_only.should_fail("https://ok.example/", "Document", &verdicts).await);
+    }
+
+    #[test]
+    fn fetch_url_patterns_match_like_chrome() {
+        assert!(fetch_url_pattern_matches("*cdn.cookielaw.org/*", "https://cdn.cookielaw.org/a.js"));
+        assert!(fetch_url_pattern_matches("*", ""));
+        assert!(fetch_url_pattern_matches("a?c*", "abcdef"));
+        assert!(fetch_url_pattern_matches("*b*b*", "abxxb"));
+        assert!(!fetch_url_pattern_matches("*cdn.cookielaw.org/*", "https://example.com/"));
+        assert!(!fetch_url_pattern_matches("*cmp.osano.com/*", "https://cmp.osano.com"));
+        assert!(!fetch_url_pattern_matches("a?c", "ac"));
     }
 }

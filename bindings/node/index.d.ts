@@ -135,7 +135,7 @@ export declare class Locator {
   getByAltText(text: string, options?: GetByTextOptions | undefined | null): Locator
   getByTitle(text: string, options?: GetByTextOptions | undefined | null): Locator
   getByTestId(testId: string): Locator
-  /** PNG or JPEG of the element, once it is visible and still. */
+  /** PNG, JPEG or WebP of the element, once it is visible and still. */
   screenshot(options?: ScreenshotOptions | undefined | null): Promise<Buffer>
   /** The element's box relative to the viewport, without scrolling; null when it is not visible. */
   boundingBox(): Promise<BoundingBox | null>
@@ -689,8 +689,8 @@ export interface ScreenshotOptions {
   /** The whole scrollable page (page screenshots only). */
   fullPage?: boolean
   /** Default "png". */
-  type?: 'png' | 'jpeg'
-  /** 0–100, JPEG only. */
+  type?: 'png' | 'jpeg' | 'webp'
+  /** 0–100, JPEG and WebP only. */
   quality?: number
   /** Relative to the viewport, or to the page with `fullPage` (page screenshots only). */
   clip?: BoundingBox

@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises')
 const { dirname } = require('node:path')
+const { isDeepStrictEqual } = require('node:util')
 const {
   decodePng,
   compareImages,
@@ -128,15 +129,17 @@ async function raceTimeout(promise, limitMs, label) {
   }
 }
 
-async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutMs, probe }) {
+async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutMs, probe, intervals = [POLL_INTERVAL_MS] }) {
   const unlimited = timeoutMs === 0
   const start = Date.now()
-  while (true) {
+  let lastKnownDesc = null
+  let lastErrDesc = null
+  for (let attempt = 0; ; attempt++) {
     const elapsed = Date.now() - start
     const remaining = unlimited ? Infinity : Math.max(0, timeoutMs - elapsed)
     let outcome
     try {
-      outcome = await probe(probeTimeout(remaining))
+      outcome = await probe(probeTimeout(remaining), remaining)
     } catch (err) {
       if (isFatalError(err)) throw err
       outcome = { kind: 'transient', message: String(err?.message ?? err) }
@@ -145,6 +148,18 @@ async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutM
     if (outcome.kind === 'value') {
       const ok = negated ? !outcome.matched : outcome.matched
       if (ok) return
+      lastKnownDesc = outcome.actual
+    } else if (outcome.kind === 'not-attached') {
+      lastKnownDesc = 'element not found (count: 0)'
+    } else if (outcome.kind === 'transient') {
+      lastErrDesc = `error: ${outcome.message}`
+    } else if (outcome.kind === 'deadline') {
+      const expectedText = negated ? `not ${expectedDesc}` : expectedDesc
+      throw new Error(
+        `${targetLabel}.${matcher}: Timed out ${timeoutMs}ms waiting for assertion.\n` +
+          `Expected: ${expectedText}\n` +
+          `Received: ${lastKnownDesc ?? lastErrDesc ?? outcome.message}`,
+      )
     }
 
     const actualDesc =
@@ -152,7 +167,7 @@ async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutM
         ? outcome.actual
         : outcome.kind === 'not-attached'
           ? 'element not found (count: 0)'
-          : `error: ${outcome.message}`
+          : (lastKnownDesc ?? lastErrDesc ?? `error: ${outcome.message}`)
 
     const totalElapsed = Date.now() - start
     if (!unlimited && totalElapsed >= timeoutMs) {
@@ -164,9 +179,8 @@ async function pollUntil({ targetLabel, matcher, expectedDesc, negated, timeoutM
       )
     }
 
-    const waitMs = unlimited
-      ? POLL_INTERVAL_MS
-      : Math.min(POLL_INTERVAL_MS, Math.max(0, timeoutMs - totalElapsed))
+    const interval = intervals[Math.min(attempt, intervals.length - 1)]
+    const waitMs = unlimited ? interval : Math.min(interval, Math.max(0, timeoutMs - totalElapsed))
     if (waitMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, waitMs))
     }
@@ -915,6 +929,220 @@ async function runToHaveScreenshot({
   }
 }
 
+const DEFAULT_POLL_INTERVALS_MS = [100, 250, 500, 1000]
+
+function formatValue(v) {
+  try {
+    if (v instanceof RegExp) return String(v)
+    if (typeof v === 'undefined') return 'undefined'
+    if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`
+    return JSON.stringify(v)
+  } catch {
+    return String(v)
+  }
+}
+
+const MAX_TIMER_MS = 2_147_483_647
+const POLL_TIMED_OUT = Symbol('poll-timed-out')
+
+async function callWithDeadline(fn, remaining) {
+  const result = fn()
+  if (!result || typeof result.then !== 'function') {
+    return { timedOut: false, value: result }
+  }
+  if (!Number.isFinite(remaining) || remaining > MAX_TIMER_MS) {
+    return { timedOut: false, value: await result }
+  }
+  const p = Promise.resolve(result)
+  p.catch(() => {})
+  let timer = null
+  try {
+    const settled = await Promise.race([
+      p,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(POLL_TIMED_OUT), remaining)
+      }),
+    ])
+    if (settled === POLL_TIMED_OUT) {
+      return { timedOut: true, value: undefined }
+    }
+    return { timedOut: false, value: settled }
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
+// Shared value matchers used by both fluxwright/test's ValueAssertions and expect.poll():
+// (...args) => { expected: string, match: (actual) => { pass: boolean, actualDesc?: string } }.
+const VALUE_MATCHERS = {
+  toBe: (e) => ({
+    expected: formatValue(e),
+    match: (v) => ({ pass: Object.is(v, e) }),
+  }),
+  toEqual: (e) => ({
+    expected: formatValue(e),
+    match: (v) => ({ pass: isDeepStrictEqual(v, e) }),
+  }),
+  toStrictEqual: (e) => ({
+    expected: formatValue(e),
+    match: (v) => ({ pass: isDeepStrictEqual(v, e) }),
+  }),
+  toContain: (e) => ({
+    expected: formatValue(e),
+    match: (v) => {
+      let pass = false
+      if (typeof v === 'string') {
+        pass = v.includes(String(e))
+      } else if (Array.isArray(v)) {
+        pass = v.includes(e)
+      } else if (v instanceof Set) {
+        pass = v.has(e)
+      } else if (v != null && typeof v[Symbol.iterator] === 'function') {
+        pass = [...v].includes(e)
+      }
+      return { pass }
+    },
+  }),
+  toMatch: (p) => ({
+    expected: formatValue(p),
+    match: (v) => ({
+      pass: p instanceof RegExp ? compileRegExp(p).test(String(v)) : String(v).includes(String(p)),
+    }),
+  }),
+  toBeTruthy: () => ({ expected: 'truthy', match: (v) => ({ pass: Boolean(v) }) }),
+  toBeFalsy: () => ({ expected: 'falsy', match: (v) => ({ pass: !v }) }),
+  toBeNull: () => ({ expected: 'null', match: (v) => ({ pass: v === null }) }),
+  toBeUndefined: () => ({ expected: 'undefined', match: (v) => ({ pass: v === undefined }) }),
+  toBeDefined: () => ({ expected: 'defined', match: (v) => ({ pass: v !== undefined }) }),
+  toBeGreaterThan: (n) => ({ expected: `> ${n}`, match: (v) => ({ pass: typeof v === 'number' && v > n }) }),
+  toBeGreaterThanOrEqual: (n) => ({ expected: `>= ${n}`, match: (v) => ({ pass: typeof v === 'number' && v >= n }) }),
+  toBeLessThan: (n) => ({ expected: `< ${n}`, match: (v) => ({ pass: typeof v === 'number' && v < n }) }),
+  toBeLessThanOrEqual: (n) => ({ expected: `<= ${n}`, match: (v) => ({ pass: typeof v === 'number' && v <= n }) }),
+  toBeCloseTo: (n, digits = 2) => ({
+    expected: `${n} (precision ${digits})`,
+    match: (v) => ({ pass: typeof v === 'number' && Math.abs(v - n) < 10 ** -digits / 2 }),
+  }),
+  toHaveLength: (len) => ({
+    expected: `length ${len}`,
+    match: (v) => {
+      const actualLen = v != null ? (v.length ?? v.size) : undefined
+      return { pass: actualLen === len, actualDesc: `length ${actualLen}` }
+    },
+  }),
+  toHaveProperty: (keyPath, ...rest) => {
+    const parts = Array.isArray(keyPath) ? keyPath : String(keyPath).split('.')
+    const hasExpected = rest.length >= 1
+    const expectedValue = rest[0]
+    return {
+      expected: hasExpected ? `${parts.join('.')} = ${formatValue(expectedValue)}` : parts.join('.'),
+      match: (v) => {
+        let cur = v
+        let exists = true
+        for (const part of parts) {
+          if (cur == null || (typeof cur !== 'object' && typeof cur !== 'function') || !(part in Object(cur))) {
+            exists = false
+            cur = undefined
+            break
+          }
+          cur = cur[part]
+        }
+        return { pass: exists && (!hasExpected || isDeepStrictEqual(cur, expectedValue)) }
+      },
+    }
+  },
+  toThrow: (expected) => ({
+    expected: expected === undefined ? 'error' : formatValue(expected),
+    match: (v) => {
+      if (typeof v !== 'function') {
+        throw new TypeError('expect(fn).toThrow: received value must be a function')
+      }
+      let threw = false
+      let caught
+      try {
+        v()
+      } catch (err) {
+        threw = true
+        caught = err
+      }
+      let pass = threw
+      if (pass && expected !== undefined) {
+        const msg = caught instanceof Error ? caught.message : String(caught)
+        if (expected instanceof RegExp) {
+          pass = compileRegExp(expected).test(msg)
+        } else if (typeof expected === 'string') {
+          pass = msg.includes(expected)
+        } else if (typeof expected === 'function') {
+          pass = caught instanceof expected
+        }
+      }
+      return { pass, actualDesc: threw ? String(caught) : 'did not throw' }
+    },
+  }),
+}
+
+// expect.poll(fn, options): calls fn (sync or async) until the chained matcher passes. Errors from
+// fn are retried like a locator probe's; fatal ones (closed page or browser) fail at once.
+function createPoll(defaultTimeout, onSoftError) {
+  return (fn, options) => {
+    if (typeof fn !== 'function') throw new TypeError('expect.poll: argument must be a function')
+    const opts = validateOptions('expect.poll', options, { intervals: true, message: true })
+    const intervals = opts.intervals ?? DEFAULT_POLL_INTERVALS_MS
+    if (
+      !Array.isArray(intervals) ||
+      !intervals.length ||
+      intervals.some((ms) => typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+    ) {
+      throw new TypeError('expect.poll: intervals must be a non-empty array of non-negative numbers')
+    }
+    if (opts.message != null && typeof opts.message !== 'string') {
+      throw new TypeError('expect.poll: message must be a string')
+    }
+    const targetLabel = opts.message ? `${opts.message}\nexpect.poll(fn)` : 'expect.poll(fn)'
+    const chain = (negated) => {
+      const assertions = {
+        get not() {
+          return chain(!negated)
+        },
+      }
+      for (const [matcher, build] of Object.entries(VALUE_MATCHERS)) {
+        assertions[matcher] = async (...args) => {
+          const { expected: expectedDesc, match } = build(...args)
+          try {
+            await pollUntil({
+              targetLabel,
+              matcher,
+              expectedDesc,
+              negated,
+              timeoutMs: opts.timeout ?? defaultTimeout,
+              intervals,
+              probe: async (_, remaining) => {
+                const call = await callWithDeadline(fn, remaining)
+                if (call.timedOut) {
+                  return { kind: 'deadline', message: 'no value in time' }
+                }
+                const { pass, actualDesc } = match(call.value)
+                return {
+                  kind: 'value',
+                  matched: pass,
+                  actual: actualDesc ?? formatValue(call.value),
+                }
+              },
+            })
+          } catch (err) {
+            if (onSoftError && !(err instanceof TypeError)) {
+              onSoftError(err)
+              return
+            }
+            throw err
+          }
+        }
+      }
+      return assertions
+    }
+    return chain(false)
+  }
+}
+
 let activeSoftErrorCollector = null
 
 function setSoftErrorCollector(fn) {
@@ -950,6 +1178,9 @@ function createExpect(PageClass, LocatorClass, defaultTimeout = DEFAULT_TIMEOUT_
     throw new TypeError('expect.soft: argument must be a Page or Locator')
   }
 
+  expect.poll = createPoll(defaultTimeout, null)
+  expect.soft.poll = createPoll(defaultTimeout, recordSoftError)
+
   expect.configure = (options) => {
     const opts = validateOptions('expect.configure', options)
     const nextTimeout = opts.timeout ?? defaultTimeout
@@ -964,6 +1195,8 @@ module.exports = {
   setSoftErrorCollector,
   LocatorAssertions,
   PageAssertions,
+  VALUE_MATCHERS,
+  formatValue,
   isFatalError,
   resolveUrl,
 }

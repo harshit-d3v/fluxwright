@@ -83,11 +83,50 @@ export interface PageAssertions {
   toHaveScreenshot(nameOrPath: string | Array<string>, options?: PageToHaveScreenshotOptions): Promise<void>
 }
 
+export interface PollOptions extends ExpectOptions {
+  /** Waits between calls in ms; the last one repeats. Default `[100, 250, 500, 1000]`. */
+  intervals?: number[]
+  /** Printed above the failure message. */
+  message?: string
+}
+
+/** Matchers of `expect.poll(fn)`: each calls `fn` again until it passes or the timeout ends. */
+export interface PollAssertions<T> {
+  readonly not: PollAssertions<T>
+  toBe(expected: T): Promise<void>
+  toEqual(expected: unknown): Promise<void>
+  toStrictEqual(expected: unknown): Promise<void>
+  toContain(expected: unknown): Promise<void>
+  toMatch(expected: string | RegExp): Promise<void>
+  toBeTruthy(): Promise<void>
+  toBeFalsy(): Promise<void>
+  toBeNull(): Promise<void>
+  toBeUndefined(): Promise<void>
+  toBeDefined(): Promise<void>
+  toBeGreaterThan(expected: number): Promise<void>
+  toBeGreaterThanOrEqual(expected: number): Promise<void>
+  toBeLessThan(expected: number): Promise<void>
+  toBeLessThanOrEqual(expected: number): Promise<void>
+  toBeCloseTo(expected: number, numDigits?: number): Promise<void>
+  toHaveLength(expected: number): Promise<void>
+  toHaveProperty(keyPath: string | Array<string>, value?: unknown): Promise<void>
+  toThrow(expected?: string | RegExp | (new (...args: any[]) => Error)): Promise<void>
+}
+
+/** Calls `fn` (sync or async) until the chained matcher passes; errors it throws are retried. */
+export type ExpectPoll = <T>(fn: () => T | Promise<T>, options?: PollOptions) => PollAssertions<Awaited<T>>
+
+export interface SoftExpect {
+  (page: Page): PageAssertions
+  (locator: Locator): LocatorAssertions
+  poll: ExpectPoll
+}
+
 export interface Expect {
   (page: Page): PageAssertions
   (locator: Locator): LocatorAssertions
-  soft(page: Page): PageAssertions
-  soft(locator: Locator): LocatorAssertions
+  readonly soft: SoftExpect
+  poll: ExpectPoll
   configure(options: ExpectOptions): Expect
 }
 
@@ -544,7 +583,7 @@ declare module './index' {
     readonly request: APIRequestContext
     /** Exceptions nothing caught so far, as `Error` objects. */
     pageErrors(): Promise<Error[]>
-    /** Also writes the image to `path`; without `type`, its extension picks PNG or JPEG. */
+    /** Also writes the image to `path`; without `type`, its extension picks PNG, JPEG or WebP. */
     screenshot(options?: Omit<ScreenshotOptions, 'mask'> & { path?: string; mask?: Array<string | Locator> }): Promise<Buffer>
     /** Changes CSS `media` and/or `prefers-color-scheme`; `null` resets either. */
     emulateMedia(options?: {
@@ -777,7 +816,7 @@ declare module './index' {
       arg?: Arg,
       options?: { timeout?: number },
     ): Promise<Awaited<R>>
-    /** Also writes the image to `path`; without `type`, its extension picks PNG or JPEG. */
+    /** Also writes the image to `path`; without `type`, its extension picks PNG, JPEG or WebP. */
     screenshot(options?: Omit<ScreenshotOptions, 'fullPage' | 'clip' | 'mask'> & { path?: string; mask?: Array<string | Locator> }): Promise<Buffer>
   }
 }

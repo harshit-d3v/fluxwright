@@ -383,7 +383,7 @@ class Page:
         *,
         path: _Path | None = None,
         full_page: bool | None = None,
-        type: Literal["png", "jpeg"] | None = None,
+        type: Literal["png", "jpeg", "webp"] | None = None,
         quality: int | None = None,
         clip: FloatRect | None = None,
         omit_background: bool | None = None,
@@ -394,7 +394,7 @@ class Page:
         caret: Literal["hide", "initial"] | None = None,
         timeout: float | None = None,
     ) -> Awaitable[bytes]:
-        """PNG or JPEG; with ``path``, also written there (extension picks type if omitted)."""
+        """PNG, JPEG or WebP; with ``path``, also written there (extension picks type if omitted)."""
     def pdf(
         self,
         *,
@@ -688,7 +688,7 @@ class Locator:
         self,
         *,
         path: _Path | None = None,
-        type: Literal["png", "jpeg"] | None = None,
+        type: Literal["png", "jpeg", "webp"] | None = None,
         quality: int | None = None,
         omit_background: bool | None = None,
         annotate: bool | None = None,
@@ -698,7 +698,7 @@ class Locator:
         caret: Literal["hide", "initial"] | None = None,
         timeout: float | None = None,
     ) -> Awaitable[bytes]:
-        """PNG or JPEG of the element, once it is visible and still; with ``path``, also written there."""
+        """PNG, JPEG or WebP of the element, once it is visible and still; with ``path``, also written there."""
     def bounding_box(self, *, timeout: float | None = None) -> Awaitable[FloatRect | None]:
         """``{x, y, width, height}`` relative to the viewport, without scrolling; ``None`` when
         the element is not visible."""

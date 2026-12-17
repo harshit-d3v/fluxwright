@@ -31,9 +31,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::cdp_gateway::{
-    compute_enforce_server_proxy, create_initial_page, detach_client_sessions,
-    ensure_preset_blocker, ensure_session_observer, host_base, percent_decode_str,
-    run_gateway_loop, spawn_fail_blocked_request, teardown_gateway_state, GatewayPolicy,
+    blocker_guards, compute_enforce_server_proxy, create_initial_page, detach_client_sessions,
+    ensure_preset_blocker, ensure_session_observer, guard_new_targets, host_base, percent_decode_str,
+    run_gateway_loop, spawn_answer_paused_request, teardown_gateway_state, GatewayPolicy,
     GatewayState,
 };
 use crate::job::{JobPriority, ServerResourcePreset};
@@ -708,6 +708,11 @@ impl SessionStoreState {
         self.inner.lock().unwrap().sessions.get(id).cloned()
     }
 
+    /// The tenant that owns the open managed session `id`.
+    pub(crate) fn tenant_of(&self, id: &str) -> Option<String> {
+        self.get(id).map(|s| s.tenant.clone())
+    }
+
     fn close_and_retain(
         &self,
         session: &ManagedSession,
@@ -1089,7 +1094,10 @@ pub(crate) async fn create_session(
         )
     })?;
 
-    let opts = req.job_options();
+    let mut opts = req.job_options();
+    if let Some(ns) = tenant.profile_namespace() {
+        opts = opts.profile_namespace(ns);
+    }
     let is_byob = validated_cdp_endpoint.is_some();
     let (byob_engine, active_engine) = if let Some(endpoint) = validated_cdp_endpoint {
         let mut builder = BrowserEngine::builder()
@@ -1143,8 +1151,18 @@ pub(crate) async fn create_session(
         (None, engine)
     };
 
-    let lease = match active_engine.acquire_context_with(&opts).await {
-        Ok(l) => Arc::new(l),
+    let lease = match active_engine.try_acquire_isolated_context_with(&opts).await {
+        Ok(Some(l)) => Arc::new(l),
+        Ok(None) => {
+            if let Some(ref byob) = byob_engine {
+                let _ = byob.shutdown(BYOB_SHUTDOWN_TIMEOUT).await;
+            }
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_browser",
+                "managed CDP sessions require isolated browser contexts, but this browser does not support Target.createBrowserContext",
+            ));
+        }
         Err(err) => {
             if let Some(ref byob) = byob_engine {
                 let _ = byob.shutdown(BYOB_SHUTDOWN_TIMEOUT).await;
@@ -1189,6 +1207,7 @@ pub(crate) async fn create_session(
         live_target,
         live_url.clone(),
     )));
+    guard_new_targets(&conn, &state, &lease, lease.context_id(), policy.blocker_config());
     // Subscribe before installing the page/blocker so no disconnect or Fetch.requestPaused is missed.
     let cdp_events = conn.subscribe_unbounded();
     let viewport = req.viewport.map(|v| (v.width, v.height));
@@ -1972,6 +1991,7 @@ fn spawn_session_reaper(
         let conn = session.lease.cdp_connection();
         let blocker = session.policy.blocker_config();
         let has_blocker = blocker.is_enabled();
+        let verdicts = netguard::Verdicts::default();
         let observer_sids: Arc<StdMutex<HashSet<String>>> =
             Arc::new(StdMutex::new(initial_observer.into_iter().collect()));
         let mut observed_targets: HashSet<String> = HashSet::from([initial_tid]);
@@ -2016,11 +2036,7 @@ fn spawn_session_reaper(
                         if has_blocker && ev.method == "Fetch.requestPaused"
                             && session.state.lock().await.is_blocker_session(sid)
                         {
-                            if let Some(req_id) =
-                                ev.params["requestId"].as_str().map(str::to_owned)
-                            {
-                                spawn_fail_blocked_request(&conn, sid, req_id);
-                            }
+                            spawn_answer_paused_request(&conn, sid, &ev.params, blocker, &verdicts);
                         }
                         if observer_sids.lock().unwrap().contains(sid) {
                             match ev.method.as_str() {
@@ -2148,7 +2164,7 @@ fn spawn_session_reaper(
                             "Target.targetCreated" => {
                                 let info = &ev.params["targetInfo"];
                                 let ty = info["type"].as_str().unwrap_or("");
-                                if ty == "page" || (ty == "iframe" && has_blocker) {
+                                if ty == "page" || (has_blocker && blocker_guards(ty)) {
                                     if let (Some(tid), Some(ctx_id)) = (
                                         info["targetId"].as_str(),
                                         info["browserContextId"].as_str(),
@@ -2214,7 +2230,11 @@ fn spawn_session_reaper(
         let _ = session.close_tx.send(true);
         if session.persist_profile {
             if let Some(profile_name) = session.profile.clone() {
-                persist_session_profile(&engine, &session.lease, profile_name).await;
+                let profile_namespace =
+                    crate::tenants::profile_namespace_for_tenant(&session.tenant)
+                        .map(str::to_string);
+                persist_session_profile(&engine, &session.lease, profile_namespace, profile_name)
+                    .await;
             }
         }
         teardown_gateway_state(&conn, &session.state, &session.lease, &session.policy).await;
@@ -2234,6 +2254,7 @@ fn spawn_session_reaper(
 async fn persist_session_profile(
     engine: &BrowserEngine,
     lease: &ContextLease,
+    profile_namespace: Option<String>,
     profile_name: String,
 ) {
     if engine.profiles().is_none() || lease.is_closed() {
@@ -2248,13 +2269,13 @@ async fn persist_session_profile(
             return;
         };
         let origins = store
-            .load(&profile_name)
+            .load_in(profile_namespace.as_deref(), &profile_name)
             .ok()
             .flatten()
             .map(|s| s.origins)
             .unwrap_or_default();
         let state = StorageState { cookies, origins };
-        let _ = store.save(&profile_name, &state);
+        let _ = store.save_in(profile_namespace.as_deref(), &profile_name, &state);
     })
     .await;
 }

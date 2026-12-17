@@ -12,6 +12,8 @@ pub struct MetricsSnapshot {
     pub browser_reuse_rate: f64,
     pub crash_count: u64,
     pub recycle_count: u64,
+    /// Job attempts run again after a browser died mid-job (see `JobOptions::retries`).
+    pub job_retry_count: u64,
     pub engine_rss_bytes: u64,
     pub browser_tree_rss_bytes: u64,
     /// Browser process-tree RSS divided by active leases. An estimate.

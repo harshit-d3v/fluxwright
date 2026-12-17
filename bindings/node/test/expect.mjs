@@ -82,6 +82,192 @@ for (const msg of [
   assert.ok(Date.now() - t2 < 1500, 'toHaveCount hung beyond bounded timeout')
 }
 
+// expect.poll retries a plain sync or async function; no browser needed.
+{
+  let calls = 0
+  await expect.poll(() => ++calls, { intervals: [10] }).toBe(3)
+  assert.equal(calls, 3, 'passes on the third call')
+
+  let ready = 0
+  await expect.poll(async () => (++ready < 3 ? 'loading' : 'ready'), { intervals: [10] }).not.toBe('loading')
+  await expect.poll(async () => ({ status: 200, items: [1, 2] })).toEqual({ status: 200, items: [1, 2] })
+  await expect.poll(() => 'fluxwright').toMatch(/^flux/)
+  await expect.poll(() => 7).toBeGreaterThan(5)
+
+  // Errors are retried like a locator probe's; the last one is reported.
+  let flaky = 0
+  await expect.poll(() => {
+    if (++flaky < 3) throw new Error('not up yet')
+    return 'up'
+  }, { intervals: [10] }).toBe('up')
+  await assert.rejects(
+    () => expect.poll(() => { throw new Error('boom') }, { timeout: 100, intervals: [20] }).toBe(1),
+    /Received: error: boom/,
+  )
+  await assert.rejects(() => expect.poll(() => { throw new Error('page is closed') }).toBe(1), /page is closed/)
+
+  await assert.rejects(
+    () => expect.poll(() => 1, { timeout: 150, intervals: [20], message: 'status check' }).toBe(2),
+    (err) => {
+      assert.match(err.message, /^status check\nexpect\.poll\(fn\)\.toBe: Timed out 150ms waiting for assertion\./)
+      assert.match(err.message, /Expected: 2\nReceived: 1/)
+      return true
+    },
+  )
+  await assert.rejects(() => expect.poll(() => 3, { timeout: 100, intervals: [20] }).not.toBe(3), /Expected: not 3/)
+  await assert.rejects(() => expect.configure({ timeout: 100 }).poll(() => 0, { intervals: [20] }).toBe(1), /Timed out 100ms/)
+
+  const softErrors = []
+  const prev = setSoftErrorCollector((err) => softErrors.push(err))
+  try {
+    await expect.soft.poll(() => 1, { timeout: 60, intervals: [20] }).toBe(2)
+  } finally {
+    setSoftErrorCollector(prev)
+  }
+  assert.equal(softErrors.length, 1)
+  assert.match(softErrors[0].message, /expect\.poll\(fn\)\.toBe: Timed out 60ms/)
+
+  assert.throws(() => expect.poll(1), TypeError)
+  assert.throws(() => expect.poll(() => 1, { intervals: [] }), TypeError)
+  assert.throws(() => expect.poll(() => 1, { intervals: [-1] }), TypeError)
+  assert.throws(() => expect.poll(() => 1, { bogus: true }), TypeError)
+  assert.throws(() => expect.soft.poll(() => 1, { message: 3 }), TypeError)
+
+  const { expect: runnerExpect } = require('../test_runner.js')
+  await runnerExpect.poll(async () => [1, 2]).toContain(2)
+  assert.equal(runnerExpect.soft.poll, expect.soft.poll)
+
+  // Shared value matchers: toHaveProperty and toThrow on expect.poll (VIR-47).
+  let propAttempt = 0
+  await expect.poll(() => (++propAttempt < 2 ? { a: {} } : { a: { b: 42 } }), { intervals: [10] }).toHaveProperty('a.b', 42)
+  await expect.poll(() => ({ a: { b: undefined } })).toHaveProperty(['a', 'b'], undefined)
+  await expect.poll(() => ({ a: {} })).not.toHaveProperty('a.b')
+  let throwAttempt = 0
+  await expect.poll(
+    () => {
+      const n = ++throwAttempt
+      return () => {
+        if (n >= 2) throw new RangeError('out of bounds')
+      }
+    },
+    { intervals: [10] },
+  ).toThrow(RangeError)
+  await expect.poll(() => () => { throw new Error('boom') }).toThrow(/boom/)
+  await expect.poll(() => () => 'ok').not.toThrow()
+  await assert.rejects(
+    () => expect.poll(() => () => 'ok', { timeout: 80, intervals: [20] }).toThrow('boom'),
+    /Received: did not throw/,
+  )
+
+  // Hung async callback is cut off at the timeout (VIR-47).
+  const tHang = Date.now()
+  await assert.rejects(
+    () => expect.poll(() => new Promise(() => {}), { timeout: 100, intervals: [10] }).toBe(1),
+    /Received: no value in time/,
+  )
+  assert.ok(Date.now() - tHang < 1000, 'expect.poll hung beyond timeout')
+
+  // Late rejection after a hung callback cuts off must not cause an unhandled rejection.
+  await assert.rejects(
+    () => expect.poll(() => new Promise((_, rej) => setTimeout(() => rej(new Error('late')), 180)), { timeout: 60 }).toBe(1),
+    /Received: no value in time/,
+  )
+
+  // Prior observed value is preserved when a later callback hangs.
+  let hangAfter = 0
+  await assert.rejects(
+    () => expect.poll(() => (++hangAfter === 1 ? Promise.resolve(1) : new Promise(() => {})), { timeout: 100, intervals: [10] }).toBe(2),
+    /Received: 1/,
+  )
+  assert.equal(hangAfter, 2)
+
+  // Prior transient error is preserved when a later callback hangs at the deadline.
+  let errThenHang = 0
+  await assert.rejects(
+    () =>
+      expect
+        .poll(
+          async () => {
+            if (++errThenHang === 1) throw new Error('service 503')
+            return new Promise(() => {})
+          },
+          { timeout: 100, intervals: [10] },
+        )
+        .toBe(200),
+    /Received: error: service 503/,
+  )
+  assert.equal(errThenHang, 2)
+
+  // timeout: 0 (unlimited) and > 2^31-1 ms (MAX_TIMER_MS) still await async callbacks beyond 1ms.
+  let unlimitedCalls = 0
+  await expect
+    .poll(() => new Promise((r) => setTimeout(() => r(++unlimitedCalls), 30)), { timeout: 0, intervals: [10] })
+    .toBe(2)
+  assert.equal(unlimitedCalls, 2)
+  await expect
+    .poll(() => new Promise((r) => setTimeout(() => r('overflow-safe'), 30)), { timeout: 2 ** 31 })
+    .toBe('overflow-safe')
+
+  // A callback throwing an error with message "no value in time" before deadline is still retried.
+  let sameMsgCalls = 0
+  await expect.poll(
+    async () => {
+      if (++sameMsgCalls === 1) throw new Error('no value in time')
+      return 'ok'
+    },
+    { timeout: 500, intervals: [10] },
+  ).toBe('ok')
+  assert.equal(sameMsgCalls, 2)
+
+  // Slow async callback exceeding MAX_PROBE_TIMEOUT_MS (500ms) still succeeds within timeout.
+  await expect.poll(() => new Promise((r) => setTimeout(() => r(42), 600)), { timeout: 2000, intervals: [10] }).toBe(42)
+}
+
+// Regression (VIR-55): transient timeout on a later probe does not clobber last observed state.
+{
+  let missingCalls = 0
+  class FlakyMissingLocator {
+    _frames() { return [] }
+    _query() { return '#missing' }
+    count() {
+      missingCalls++
+      return missingCalls === 1 ? Promise.resolve(0) : new Promise(() => {})
+    }
+  }
+  let titleCalls = 0
+  class FlakyTitlePage {
+    isClosed() { return false }
+    url() { return 'http://127.0.0.1/' }
+    title() {
+      titleCalls++
+      return titleCalls === 1 ? Promise.resolve('Old Title') : new Promise(() => {})
+    }
+  }
+  class AlwaysHangingPage {
+    isClosed() { return false }
+    url() { return 'http://127.0.0.1/' }
+    title() { return new Promise(() => {}) }
+  }
+  const flakyExpect = createExpect(FlakyTitlePage, FlakyMissingLocator, 5000)
+  await assert.rejects(
+    () => flakyExpect(new FlakyMissingLocator()).not.toHaveText('anything', { timeout: 150 }),
+    /Received: element not found \(count: 0\)/,
+  )
+  assert.ok(missingCalls >= 2, `expected at least 2 probes, got ${missingCalls}`)
+
+  await assert.rejects(
+    () => flakyExpect(new FlakyTitlePage()).toHaveTitle('New Title', { timeout: 150 }),
+    /Received: "Old Title"/,
+  )
+  assert.ok(titleCalls >= 2, `expected at least 2 probes, got ${titleCalls}`)
+
+  const hangingExpect = createExpect(AlwaysHangingPage, FlakyMissingLocator, 5000)
+  await assert.rejects(
+    () => hangingExpect(new AlwaysHangingPage()).toHaveTitle('New Title', { timeout: 150 }),
+    /Received: error: page\.title: timed out/,
+  )
+}
+
 const browser = await chromium.launch({ maxBrowsers: 1 })
 try {
   const page = await browser.newPage({ baseURL: base })

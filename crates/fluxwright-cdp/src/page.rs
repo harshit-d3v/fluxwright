@@ -207,6 +207,13 @@ const QUERY_JS: &str = include_str!("query.js");
 /// Compact DOM-to-Markdown serializer.
 const MARKDOWN_JS: &str = include_str!("markdown.js");
 
+/// Run in a cross-site iframe's isolated world before a click: notes whether a press arrives.
+const OOPIF_ARM_JS: &str =
+    "globalThis.__fwDown = false; addEventListener('pointerdown', () => { globalThis.__fwDown = true; }, { capture: true, once: true }); true";
+/// After two animation frames (at most 500 ms, since a hidden frame gets none): did it arrive?
+const OOPIF_CHECK_JS: &str = "new Promise((r) => { const done = () => r(globalThis.__fwDown === true); \
+    requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 500); })";
+
 /// What an element call acts on: `query`, inside zero or more iframes (`frames`: one CSS
 /// selector per iframe to enter, outermost first).
 ///
@@ -643,6 +650,9 @@ pub struct CdpPage {
     pub headless: bool,
     pub is_remote: bool,
     pub context_id: ContextId,
+    /// True when `Target.createBrowserContext` fell back to the browser's default context and
+    /// `context_id` is a synthetic `default-<uuid>` key that must not be sent as `browserContextId`.
+    pub(crate) is_fallback_context: bool,
     pub target_id: TargetId,
     pub opener_id: Option<TargetId>,
     pub session_id: SessionId,
@@ -673,6 +683,13 @@ pub struct CdpPage {
 impl CdpPage {
     fn sid(&self) -> &str {
         &self.session_id.0
+    }
+
+    fn cdp_context_params(&self, mut params: Value) -> Value {
+        if !self.is_fallback_context {
+            params["browserContextId"] = json!(self.context_id.0);
+        }
+        params
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1657,7 +1674,12 @@ impl CdpPage {
     }
 
     pub async fn evaluate(&self, expression: &str, timeout: Duration) -> Result<Value> {
+        // A script can change the URL (pushState, location.hash). Its event reaches us before the
+        // reply, but the shared URL is set by another task: read our own copy, so url() is current
+        // when evaluate returns, as in Playwright.
+        let mut events = self.browser.subscribe_session(self.sid());
         let res = self.eval_in(&self.main_scope(), expression, true, timeout).await?;
+        self.drain_url_events(&mut events.rx);
         Ok(res["value"].clone())
     }
 
@@ -2368,7 +2390,7 @@ impl CdpPage {
         self.browser
             .call(
                 "Browser.grantPermissions",
-                json!({ "permissions": permissions, "browserContextId": self.context_id.0 }),
+                self.cdp_context_params(json!({ "permissions": permissions })),
                 None,
                 timeout,
             )
@@ -2385,7 +2407,7 @@ impl CdpPage {
         self.browser
             .call(
                 "Storage.setCookies",
-                json!({ "cookies": cookies, "browserContextId": self.context_id.0 }),
+                self.cdp_context_params(json!({ "cookies": cookies })),
                 None,
                 timeout,
             )
@@ -2395,10 +2417,18 @@ impl CdpPage {
 
     /// Clears every cookie in this page's context.
     pub async fn clear_cookies(&self, timeout: Duration) -> Result<()> {
+        CdpBrowser::flush_context_cookies(
+            &self.browser,
+            &self.targets,
+            &self.context_id.0,
+            None,
+            timeout,
+        )
+        .await;
         self.browser
             .call(
                 "Storage.clearCookies",
-                json!({ "browserContextId": self.context_id.0 }),
+                self.cdp_context_params(json!({})),
                 None,
                 timeout,
             )
@@ -2408,11 +2438,19 @@ impl CdpPage {
 
     /// Returns cookies in this page's context matching `urls` (or all cookies when empty).
     pub async fn cookies_for_urls(&self, urls: &[String], timeout: Duration) -> Result<Vec<Cookie>> {
+        CdpBrowser::flush_context_cookies(
+            &self.browser,
+            &self.targets,
+            &self.context_id.0,
+            None,
+            timeout,
+        )
+        .await;
         let res = self
             .browser
             .call(
                 "Storage.getCookies",
-                json!({ "browserContextId": self.context_id.0 }),
+                self.cdp_context_params(json!({})),
                 None,
                 timeout,
             )
@@ -2808,11 +2846,9 @@ impl CdpPage {
 
     /// Every cookie in this page's context, plus localStorage (and IndexedDB when requested) of the current origin.
     pub async fn storage_state_with(&self, include_indexed_db: bool, timeout: Duration) -> Result<StorageState> {
-        let res = self
-            .browser
-            .call("Storage.getCookies", json!({ "browserContextId": self.context_id.0 }), None, timeout)
-            .await?;
-        let cookies = res["cookies"].as_array().map(|a| a.iter().filter_map(Cookie::from_cdp).collect()).unwrap_or_default();
+        // Collect page storage before reading context cookies: both scripts read `document.cookie`,
+        // flushing any prior async `document.cookie = ...` write through Blink's synchronous
+        // `GetCookiesString` IPC before `Storage.getCookies` queries the Network Service.
         let js = if include_indexed_db { STORAGE_WITH_INDEXED_DB_JS } else { LOCAL_STORAGE_JS };
         let mut local: Option<OriginStorage> = serde_json::from_value(self.evaluate(js, timeout).await?).unwrap_or(None);
         if let Some(ref mut orig) = local {
@@ -2824,6 +2860,26 @@ impl CdpPage {
             .into_iter()
             .filter(|o| !o.local_storage.is_empty() || o.indexed_db.as_ref().is_some_and(|d| !d.is_empty()))
             .collect();
+        // Flush any sibling tabs/popups/OOPIFs in the same context (this session was just flushed
+        // by LOCAL_STORAGE_JS / STORAGE_WITH_INDEXED_DB_JS).
+        CdpBrowser::flush_context_cookies(
+            &self.browser,
+            &self.targets,
+            &self.context_id.0,
+            Some(self.sid()),
+            timeout,
+        )
+        .await;
+        let res = self
+            .browser
+            .call(
+                "Storage.getCookies",
+                self.cdp_context_params(json!({})),
+                None,
+                timeout,
+            )
+            .await?;
+        let cookies = res["cookies"].as_array().map(|a| a.iter().filter_map(Cookie::from_cdp).collect()).unwrap_or_default();
         Ok(StorageState { cookies, origins })
     }
 
@@ -2962,7 +3018,7 @@ impl CdpPage {
         let watch = crate::log::Watch {
             session: self.session_id.0.clone(),
             main_frame: self.target_id.0.clone(),
-            context: self.context_id.0.clone(),
+            context: (!self.is_fallback_context).then(|| self.context_id.0.clone()),
             download_dir: download_dir.to_path_buf(),
         };
         let events = self
@@ -3026,12 +3082,11 @@ impl CdpPage {
 
     /// Lets this page's context download files into `dir`, named by download id.
     pub async fn allow_downloads(&self, dir: &Path, timeout: Duration) -> Result<()> {
-        let params = json!({
+        let params = self.cdp_context_params(json!({
             "behavior": "allowAndName",
-            "browserContextId": self.context_id.0,
             "downloadPath": dir.to_string_lossy(),
             "eventsEnabled": true
-        });
+        }));
         self.browser.call("Browser.setDownloadBehavior", params, None, timeout).await?;
         Ok(())
     }
@@ -3641,7 +3696,23 @@ impl CdpPage {
         }
         let x = pt["x"].as_f64().unwrap_or(0.0);
         let y = pt["y"].as_f64().unwrap_or(0.0);
-        self.dispatch_mouse_click(x, y, opts, timeout).await?;
+        // Chrome routes input to a cross-site iframe by its compositor hit-test data, which can lag
+        // a just-loaded frame: the press then lands on the <iframe> element and is dropped, though
+        // the DOM checks passed. So such a frame is clicked again if no pointerdown reached it.
+        let oopif = scope.session != self.sid() && !opts.force;
+        for attempt in 0..3 {
+            let armed = oopif && self.eval_in(&scope, OOPIF_ARM_JS, true, timeout).await.is_ok();
+            self.dispatch_mouse_click(x, y, opts, timeout).await?;
+            // Input is handled before animation frames, so after two of them a delivered press has run.
+            if !armed || attempt == 2 {
+                break;
+            }
+            match self.eval_in(&scope, OOPIF_CHECK_JS, true, timeout).await {
+                Ok(v) if v["value"] == false => tracing::debug!(attempt, "press did not reach the cross-site iframe; clicking again"),
+                // Arrived, or the click navigated the frame away.
+                _ => break,
+            }
+        }
         Ok(scope)
     }
 
@@ -4292,6 +4363,7 @@ mod tests {
             headless: true,
             is_remote: false,
             context_id: ContextId("ctx".into()),
+            is_fallback_context: false,
             target_id: TargetId("main".into()),
             opener_id: None,
             session_id: SessionId("sid".into()),
@@ -4531,5 +4603,107 @@ mod tests {
             nav_err.contains("element ref @e1 is from stale snapshot rev=2 (current rev=3); take a new snapshot"),
             "{nav_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_context_omits_browser_context_id_on_page_cdp_calls() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+
+        let _server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let params = req["params"].clone();
+                let _ = seen_tx.send((method.to_string(), params));
+                let reply = match method {
+                    "Runtime.evaluate" => {
+                        json!({ "id": id, "result": { "result": { "type": "object", "value": null } } })
+                    }
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let conn = Connection::connect(&format!("ws://{addr}")).await.unwrap();
+        let cookie = Cookie {
+            name: "sid".into(),
+            value: "1".into(),
+            domain: "127.0.0.1".into(),
+            path: "/".into(),
+            expires: -1.0,
+            http_only: false,
+            secure: false,
+            same_site: "Lax".into(),
+            partition_key: None,
+            cross_site_ancestor: None,
+        };
+        let timeout = Duration::from_secs(5);
+
+        let mut fallback_page = mock_page(conn.clone());
+        fallback_page.context_id = ContextId("default-synthetic".into());
+        fallback_page.is_fallback_context = true;
+        fallback_page.grant_permissions(&["geolocation".into()], timeout).await.unwrap();
+        fallback_page.add_cookies(std::slice::from_ref(&cookie), timeout).await.unwrap();
+        fallback_page.cookies_for_urls(&[], timeout).await.unwrap();
+        fallback_page.clear_cookies(timeout).await.unwrap();
+        fallback_page.storage_state(timeout).await.unwrap();
+        fallback_page.allow_downloads(Path::new("/tmp/fw-dl"), timeout).await.unwrap();
+
+        let mut fallback_calls = Vec::new();
+        while let Ok((method, params)) = seen_rx.try_recv() {
+            if method != "Runtime.evaluate" {
+                assert!(
+                    params.get("browserContextId").is_none(),
+                    "fallback {method} must omit browserContextId, got {params}"
+                );
+                fallback_calls.push(method);
+            }
+        }
+        assert_eq!(
+            fallback_calls,
+            vec![
+                "Browser.grantPermissions",
+                "Storage.setCookies",
+                "Storage.getCookies",
+                "Storage.clearCookies",
+                "Storage.getCookies",
+                "Browser.setDownloadBehavior",
+            ]
+        );
+
+        let mut normal_page = mock_page(conn);
+        normal_page.context_id = ContextId("ctx-real".into());
+        normal_page.is_fallback_context = false;
+        normal_page.grant_permissions(&["geolocation".into()], timeout).await.unwrap();
+        normal_page.add_cookies(&[cookie], timeout).await.unwrap();
+        normal_page.cookies_for_urls(&[], timeout).await.unwrap();
+        normal_page.clear_cookies(timeout).await.unwrap();
+        normal_page.storage_state(timeout).await.unwrap();
+        normal_page.allow_downloads(Path::new("/tmp/fw-dl"), timeout).await.unwrap();
+
+        let mut normal_calls = Vec::new();
+        while let Ok((method, params)) = seen_rx.try_recv() {
+            if method != "Runtime.evaluate" {
+                assert_eq!(
+                    params.get("browserContextId").and_then(Value::as_str),
+                    Some("ctx-real"),
+                    "normal {method} must pass browserContextId, got {params}"
+                );
+                normal_calls.push(method);
+            }
+        }
+        assert_eq!(normal_calls.len(), 6);
     }
 }

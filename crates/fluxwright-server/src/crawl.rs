@@ -512,6 +512,7 @@ pub(crate) async fn start_crawl(
         error: None,
     };
 
+    let profile_namespace = tenant.profile_namespace().map(str::to_string);
     inner.crawls.admit(snapshot.clone(), tenant.id)?;
 
     let cfg = CrawlRunConfig {
@@ -532,6 +533,7 @@ pub(crate) async fn start_crawl(
         resource_preset: req.resource_preset.or(Some(ServerResourcePreset::Scraping)),
         block_cookie_banners: req.block_cookie_banners,
         profile: req.profile,
+        profile_namespace,
         proxy_session: req.proxy_session,
     };
 
@@ -608,6 +610,7 @@ struct CrawlRunConfig {
     resource_preset: Option<ServerResourcePreset>,
     block_cookie_banners: bool,
     profile: Option<String>,
+    profile_namespace: Option<String>,
     proxy_session: Option<String>,
 }
 
@@ -936,6 +939,9 @@ async fn crawl_one_page(
         JobTraceContext::from_headers(None),
         0,
         progress,
+        Duration::ZERO,
+        cfg.profile_namespace,
+        false,
     )
     .await
     {

@@ -1,6 +1,6 @@
 {
   "name": "fluxwright",
-  "version": "0.15.0",
+  "version": "0.16.3",
   "description": "Run hundreds of headless Chrome jobs on one machine: pooling, queueing, recycling and crash recovery, with a Playwright-style API.",
   "main": "addon.js",
   "types": "addon.d.ts",
@@ -56,6 +56,7 @@
     "cli_test.js",
     "expect.js",
     "html_report.js",
+    "junit_report.js",
     "tracing.js",
     "video.js",
     "visual.js",
@@ -70,7 +71,7 @@
   ],
   "scripts": {
     "build": "napi build --platform --release",
-    "test": "node --expose-gc test/smoke.mjs && node test/expect.mjs && node test/tracing.mjs && node test/video_visual.mjs && node test/runner.mjs && node test/client.mjs && node test/api_gaps.mjs",
+    "test": "node --expose-gc test/smoke.mjs && node test/expect.mjs && node test/tracing.mjs && node test/video_visual.mjs && node test/runner.mjs && node test/client.mjs && node test/api_gaps.mjs && node test/network_options.mjs",
     "test:types": "tsc -p test",
     "build:debug": "napi build --platform",
     "artifacts": "napi artifacts",
@@ -95,10 +96,10 @@
     "typescript": "^7.0.2"
   },
   "optionalDependencies": {
-    "fluxwright-darwin-arm64": "0.15.0",
-    "fluxwright-darwin-x64": "0.15.0",
-    "fluxwright-linux-arm64-gnu": "0.15.0",
-    "fluxwright-linux-x64-gnu": "0.15.0",
-    "fluxwright-win32-x64-msvc": "0.15.0"
+    "fluxwright-darwin-arm64": "0.16.3",
+    "fluxwright-darwin-x64": "0.16.3",
+    "fluxwright-linux-arm64-gnu": "0.16.3",
+    "fluxwright-linux-x64-gnu": "0.16.3",
+    "fluxwright-win32-x64-msvc": "0.16.3"
   }
 }

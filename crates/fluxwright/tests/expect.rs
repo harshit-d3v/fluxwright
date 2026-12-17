@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use axum::{response::Html, routing::get, Router};
-use fluxwright::{expect_locator, expect_page, BrowserEngine, JobOptions};
+use fluxwright::{expect_locator, expect_page, expect_poll, BrowserEngine, JobOptions};
 
 async fn engine() -> BrowserEngine {
     BrowserEngine::builder()
@@ -286,4 +286,22 @@ async fn closed_page_locator_expect_fast_fails_and_relative_url_resolution() {
     drop(page);
     eng.shutdown(Duration::from_secs(5)).await.unwrap();
     srv.abort();
+}
+
+#[tokio::test]
+async fn expect_poll_retries_a_plain_closure() {
+    let mut calls = 0u32;
+    expect_poll(
+        "2",
+        Duration::from_secs(5),
+        &[Duration::from_millis(5)],
+        || {
+            calls += 1;
+            std::future::ready(Ok::<u32, fluxwright::Error>(calls))
+        },
+        |n: &u32| *n == 2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 2);
 }

@@ -112,6 +112,11 @@ const DEFAULT_LEASE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_RESULT_TTL_SECS: u64 = 3_600;
 const DEFAULT_OTLP_SERVICE_NAME: &str = "fluxwright-server";
 const DEFAULT_EMBED_FRAME_ANCESTORS: &str = "*";
+/// Time a running submitted job may take past its deadline to record failure evidence
+/// (screenshot and logs), which matters most when it timed out. The steps keep the whole
+/// deadline, and a job still queued at its deadline gets none. Scrape, map and crawl discard
+/// evidence, so they get no grace. A screenshot took over 450 ms on macOS runners.
+const EVIDENCE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -586,9 +591,9 @@ impl Inner {
 }
 
 impl Inner {
-    fn store_submitted(&self, job: &Job, request: &Value) {
+    fn store_submitted(&self, job: &Job, tenant: &str, request: &Value) {
         if let Some(store) = &self.store {
-            store.submitted(job, request);
+            store.submitted(job, tenant, request);
         }
     }
 
@@ -766,7 +771,7 @@ impl HttpServer {
                                 failure_evidence: None,
                             },
                         };
-                        valid_pending.push((job, request, trace_ctx));
+                        valid_pending.push((item.tenant, job, request, trace_ctx));
                     }
                     // Written by a version with other rules: it cannot run, so it is over.
                     _ => invalid_ids.push(item.id),
@@ -794,7 +799,7 @@ impl HttpServer {
                 let submitted_ns = telemetry::ms_to_unix_nano(item.job.submitted_at);
                 let started_ns = item.job.started_at.map(telemetry::ms_to_unix_nano);
                 registry.jobs.push_back(Record {
-                    tenant: tenants::DEFAULT_TENANT.to_string(),
+                    tenant: item.tenant,
                     job: item.job,
                     request,
                     trace_ctx,
@@ -805,12 +810,12 @@ impl HttpServer {
                     lease_until: None,
                 });
             }
-            for (job, request, trace_ctx) in valid_pending {
+            for (tenant, job, request, trace_ctx) in valid_pending {
                 tracing::info!(job_id = %job.id, "queued again from the durable store");
                 enqueue_job(
                     &inner,
                     &mut registry,
-                    tenants::DEFAULT_TENANT.to_string(),
+                    tenant,
                     job,
                     request,
                     trace_ctx,
@@ -1192,7 +1197,7 @@ async fn submit(
         let id = Uuid::new_v4();
         let job = new_queued_job(id, &trace_ctx);
         // Before the worker starts, so a job is never running without being on file.
-        inner.store_submitted(&job, &raw);
+        inner.store_submitted(&job, &tenant.id, &raw);
         enqueue_job(&inner, registry, tenant.id, job.clone(), request, trace_ctx);
         Ok(job)
     }) {
@@ -1266,6 +1271,8 @@ fn enqueue_job(
         let worker_state = weak.clone();
         let req_clone = request.clone();
         let task_trace_ctx = trace_ctx.clone();
+        let profile_namespace =
+            tenants::profile_namespace_for_tenant(&tenant).map(str::to_string);
         let task = tokio::spawn(async move {
             let progress = Arc::new(Mutex::new(ExecutionProgress::default()));
             execute_job(
@@ -1276,6 +1283,9 @@ fn enqueue_job(
                 task_trace_ctx,
                 0,
                 progress,
+                EVIDENCE_GRACE,
+                profile_namespace,
+                false,
             )
             .await
         });
@@ -1373,6 +1383,7 @@ pub(crate) fn remaining_retries(requested: u32, initial_attempts: u32) -> u32 {
     requested.saturating_sub(initial_attempts.saturating_sub(1))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_job(
     engine: BrowserEngine,
     request: JobRequest,
@@ -1381,6 +1392,10 @@ pub(crate) async fn execute_job(
     trace_ctx: JobTraceContext,
     initial_attempts: u32,
     progress: Arc<Mutex<ExecutionProgress>>,
+    // EVIDENCE_GRACE where the failure evidence is kept (submitted jobs), else zero.
+    evidence_grace: Duration,
+    profile_namespace: Option<String>,
+    require_isolated_context: bool,
 ) -> fluxwright::Result<Vec<Value>> {
     let timeout = Duration::from_millis(request.timeout_ms);
     let priority_label = match request.priority {
@@ -1388,8 +1403,27 @@ pub(crate) async fn execute_job(
         JobPriority::Normal => "normal",
         JobPriority::High => "high",
     };
-    let mut options = request.options();
+    // An attempt may run the evidence grace past the deadline, which run_with_evidence_grace
+    // allows only once a page took the job; the engine's per-attempt timeout must not end it first.
+    let mut options = request
+        .options()
+        .timeout(timeout.saturating_add(evidence_grace));
     options.retries = remaining_retries(request.retries, initial_attempts);
+    let has_profile_namespace = profile_namespace.is_some();
+    if let Some(ns) = profile_namespace {
+        options = options.profile_namespace(ns);
+    }
+    let multi_tenant = inner
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .is_some_and(|inn| inn.tenants.has_tenants());
+    if require_isolated_context
+        || multi_tenant
+        || has_profile_namespace
+        || request.profile.is_some()
+    {
+        options = options.require_isolated_context(true);
+    }
     let steps = Arc::new(request.steps);
     let attempt_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
@@ -1407,15 +1441,27 @@ pub(crate) async fn execute_job(
 
     let execution = async {
         let start_instant = tokio::time::Instant::now();
-        tokio::time::timeout(
+        // Set once a page takes the job: only then may it run past the deadline, for evidence.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_in_run = started.clone();
+        run_with_evidence_grace(
+            start_instant,
             timeout,
+            evidence_grace,
+            &started,
             engine.run(options, move |page| {
+                started_in_run.store(true, Ordering::Relaxed);
                 let steps = steps.clone();
                 let inner = inner.clone();
                 let progress = progress.clone();
                 let attempt_count = attempt_count.clone();
                 let trace_id = trace_ctx.trace_id.clone();
                 async move {
+                    // A retry (after a browser crash) that starts in the grace would replace the
+                    // failed attempt's evidence with a blank page's: end it instead.
+                    if start_instant.elapsed() >= timeout {
+                        return Err(fluxwright::Error::JobTimeout);
+                    }
                     let n = attempt_count.fetch_add(1, Ordering::Relaxed);
                     let total_attempts = if n == 0 && initial_attempts > 0 {
                         initial_attempts
@@ -1501,11 +1547,8 @@ pub(crate) async fn execute_job(
                             break;
                         }
 
-                        // 500 ms of the deadline stay for failure evidence, unless that is all left.
-                        let step_budget = match remaining.saturating_sub(Duration::from_millis(500)) {
-                            d if d.is_zero() => remaining,
-                            d => d,
-                        };
+                        // The steps keep the whole deadline: failure evidence gets the grace after it.
+                        let step_budget = remaining;
                         if *pause_rx.borrow() {
                             if let Err(err) = wait_while_paused(
                                 &mut pause_rx,
@@ -1612,10 +1655,11 @@ pub(crate) async fn execute_job(
                     }
 
                     if run_error.is_some() {
-                        // Finish before the job deadline: the outer timeout would cancel this
-                        // block and drop the logs below along with the screenshot. Everything
-                        // after the screenshot is synchronous, so a small margin is enough.
+                        // Finish within the evidence grace: past it the job is cancelled, and the
+                        // logs below would go with the screenshot. Everything after the
+                        // screenshot is synchronous, so a small margin is enough.
                         let screenshot_budget = timeout
+                            .saturating_add(evidence_grace)
                             .saturating_sub(start_instant.elapsed())
                             .saturating_sub(Duration::from_millis(50))
                             .min(Duration::from_secs(5));
@@ -1649,7 +1693,9 @@ pub(crate) async fn execute_job(
                             run_error = Some(err);
                         }
                     }
-                    if run_error.is_some() {
+                    // Only browser, network and proxy failures count against fleet health; one
+                    // tenant's broken script must not shrink the fleet or cool down shared proxies.
+                    if run_error.as_ref().is_some_and(|e| e.is_infrastructure()) {
                         page.mark_failed();
                     }
 
@@ -1668,10 +1714,33 @@ pub(crate) async fn execute_job(
             }),
         )
         .await
-        .map_err(|_| fluxwright::Error::JobTimeout)?
     };
 
     execution.instrument(job_span).await
+}
+
+/// Runs a job until `deadline` after `start`, or until `deadline + grace` once `started` is set
+/// (a page took the job), so its failure evidence is recorded. A job still queued at its
+/// deadline fails then: queue time counts toward the deadline.
+async fn run_with_evidence_grace<T>(
+    start: tokio::time::Instant,
+    deadline: Duration,
+    grace: Duration,
+    started: &std::sync::atomic::AtomicBool,
+    run: impl std::future::Future<Output = fluxwright::Result<T>>,
+) -> fluxwright::Result<T> {
+    tokio::pin!(run);
+    tokio::select! {
+        res = &mut run => res,
+        () = tokio::time::sleep_until(start + deadline) => {
+            if !started.load(Ordering::Relaxed) {
+                return Err(fluxwright::Error::JobTimeout);
+            }
+            tokio::time::timeout(grace, run)
+                .await
+                .unwrap_or(Err(fluxwright::Error::JobTimeout))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1973,7 +2042,10 @@ async fn stats(State(inner): State<Arc<Inner>>) -> Json<Value> {
     Json(val)
 }
 
-async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, ApiError> {
+async fn list_profiles(
+    State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
     let engine = inner
         .engine
         .as_ref()
@@ -1986,11 +2058,12 @@ async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, A
                 "named profiles directory is not configured",
             )
         })?;
+    let namespace = tenant.profile_namespace().map(str::to_string);
     let profiles = tokio::task::spawn_blocking(move || {
         engine
             .profiles()
             .expect("profiles store checked")
-            .list()
+            .list_in(namespace.as_deref())
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "profile_error", e.to_string()))?
@@ -2000,6 +2073,7 @@ async fn list_profiles(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, A
 
 async fn delete_profile(
     State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     validate_profile_name(&name).map_err(|e| {
@@ -2021,12 +2095,13 @@ async fn delete_profile(
                 "named profiles directory is not configured",
             )
         })?;
+    let namespace = tenant.profile_namespace().map(str::to_string);
     let target = name.clone();
     let removed = tokio::task::spawn_blocking(move || {
         engine
             .profiles()
             .expect("profiles store checked")
-            .delete(&target)
+            .delete_in(namespace.as_deref(), &target)
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "profile_error", e.to_string()))?
@@ -2041,7 +2116,11 @@ async fn delete_profile(
     Ok(Json(json!({ "deleted": true, "name": name })))
 }
 
-async fn list_proxies(State(inner): State<Arc<Inner>>) -> Result<Json<Value>, ApiError> {
+async fn list_proxies(
+    State(inner): State<Arc<Inner>>,
+    tenant: tenants::TenantIdentity,
+) -> Result<Json<Value>, ApiError> {
+    tenant.require_admin()?;
     let Some(pool) = inner.engine.as_ref().and_then(|e| e.proxy_pool()) else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -2102,6 +2181,11 @@ pub(crate) fn map_sync_job_error(err: fluxwright::Error, failed_code: &'static s
         fluxwright::Error::JobTimeout => {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", err.to_string())
         }
+        fluxwright::Error::IsolatedContextUnsupported => ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_browser",
+            err.to_string(),
+        ),
         other => {
             let msg = other.to_string();
             if msg.contains("profiles_dir") {

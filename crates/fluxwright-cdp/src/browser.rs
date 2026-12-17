@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +15,10 @@ use uuid::Uuid;
 use crate::connection::{CdpEvent, Connection};
 use crate::context::{
     filter_cookies, permission_types, Cookie, CookieFilter, Emulation, StorageState,
+    FLUSH_DOCUMENT_COOKIE_JS,
 };
 use crate::error::{Error, LaunchOptions, Result};
-use crate::har::{HarRecorder, RecordHarOptions};
+use crate::har::{HarContextScope, HarRecorder, RecordHarOptions};
 use crate::http_client::{
     send_context_request, ApiRequestOptions, ApiResponse, HttpContextDefaults,
 };
@@ -489,6 +492,11 @@ pub(crate) fn frame_url(frame: &Value) -> String {
     }
 }
 
+/// `(target_id, target_type)` -> work to finish before a new target of an external context
+/// is let run. See [`CdpBrowser::set_external_target_hook`].
+pub type ExternalTargetHook =
+    Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct CdpBrowser {
     pub id: BrowserId,
     pub pid: u32,
@@ -514,8 +522,14 @@ pub struct CdpBrowser {
     default_context_only: AtomicBool,
     fallback_create_lock: Arc<Mutex<()>>,
     pending_fallback_context: Arc<std::sync::Mutex<Option<String>>>,
+    /// Maps target_id -> Fluxwright synthetic `default-<uuid>` context id for fallback browsers,
+    /// so context-scoped HAR recorders only capture targets belonging to their own lease.
+    fallback_target_contexts: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Browser contexts delegated to external CDP gateway clients (not prepared by `CdpBrowser`).
     external_contexts: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Per external context: what the gateway must do to a new target (install its request
+    /// blocker) before the paused target is let run.
+    external_target_hooks: Arc<std::sync::Mutex<HashMap<String, ExternalTargetHook>>>,
     /// Sessions owned by external CDP gateway clients (child targets belong to those clients).
     external_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Dedicated worker session_id -> (worker target_id, owning page worker registry).
@@ -546,7 +560,7 @@ impl CdpBrowser {
         };
         // Over a pipe nothing has waited for Chrome to start yet. A first, cold start on a busy CI
         // machine has taken over 20 s.
-        let version = call_cdp(
+        let version = match call_cdp(
             &conn,
             "Browser.getVersion",
             json!({}),
@@ -554,11 +568,22 @@ impl CdpBrowser {
             Duration::from_secs(60),
         )
         .await
-        .map_err(|e| {
-            Error::Launch(format!(
-                "chromium did not answer on its DevTools connection: {e}"
-            ))
-        })?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // Say how Chrome ended (an OOM kill, a crash, an exit code), if it did: the pipe
+                // closing only shows that it is gone.
+                let mut child = launched.child;
+                let ended = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+                {
+                    Ok(Ok(status)) => format!(" (chrome {status})"),
+                    _ => String::new(),
+                };
+                return Err(Error::Launch(format!(
+                    "chromium did not answer on its DevTools connection: {e}{ended}"
+                )));
+            }
+        };
         let mut capabilities = CdpCapabilities::from_version(&version);
         if capabilities.product.is_empty() {
             capabilities.is_chromium = true;
@@ -580,7 +605,9 @@ impl CdpBrowser {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         });
@@ -696,7 +723,9 @@ impl CdpBrowser {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         });
@@ -787,6 +816,18 @@ impl CdpBrowser {
 
     pub fn unmark_external_context(&self, ctx_id: &str) {
         self.external_contexts.lock().unwrap().remove(ctx_id);
+        self.external_target_hooks.lock().unwrap().remove(ctx_id);
+    }
+
+    /// Runs `hook(target_id, target_type)` for each new target of external context `ctx_id`
+    /// while Chrome still holds it paused, before it is let run. The gateway installs its request
+    /// blocker there, so a popup's first request is checked too. Removed with
+    /// [`Self::unmark_external_context`].
+    pub fn set_external_target_hook(&self, ctx_id: &str, hook: ExternalTargetHook) {
+        self.external_target_hooks
+            .lock()
+            .unwrap()
+            .insert(ctx_id.to_string(), hook);
     }
 
     pub fn mark_external_session(&self, session_id: &str) {
@@ -829,7 +870,18 @@ impl CdpBrowser {
                 {
                     if waiting {
                         let conn = self.conn.clone();
+                        let hook = ctx
+                            .as_deref()
+                            .and_then(|c| self.external_target_hooks.lock().unwrap().get(c).cloned());
                         tokio::spawn(async move {
+                            if let Some(hook) = hook {
+                                // Fails open after 10 s, as a blocker that cannot attach does.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    hook(target_id, ty),
+                                )
+                                .await;
+                            }
                             let t = Duration::from_secs(5);
                             let _ = conn
                                 .call("Runtime.runIfWaitingForDebugger", json!({}), Some(&session_id), t)
@@ -933,6 +985,11 @@ impl CdpBrowser {
                         });
                         let pending_ctx = self.pending_fallback_context.lock().unwrap().clone();
                         if let Some(fb) = opener_ctx.or(pending_ctx) {
+                            self.fallback_target_contexts
+                                .lock()
+                                .unwrap()
+                                .entry(target_id.clone())
+                                .or_insert_with(|| fb.clone());
                             effective_ctx = Some(fb);
                         }
                     }
@@ -1144,6 +1201,7 @@ impl CdpBrowser {
                                         .get(&opener)
                                         .and_then(|p| p.popups.clone());
                                     if let Some(tx) = popup_tx {
+                                        let is_fallback_context = me.is_fallback_context(&ctx_id).await;
                                         let page = CdpPage {
                                             browser: me.conn.clone(),
                                             browser_pid: me.pid,
@@ -1151,6 +1209,7 @@ impl CdpBrowser {
                                             headless: me.headless,
                                             is_remote: me.is_remote(),
                                             context_id: ContextId(ctx_id),
+                                            is_fallback_context,
                                             target_id: TargetId(target_id),
                                             opener_id: Some(TargetId(opener)),
                                             session_id: SessionId(session_id),
@@ -1230,6 +1289,7 @@ impl CdpBrowser {
             }
             "Target.targetDestroyed" => {
                 if let Some(id) = ev.params["targetId"].as_str() {
+                    self.fallback_target_contexts.lock().unwrap().remove(id);
                     if let Some(t) = self.targets.lock().await.remove(id) {
                         t.closed.store(true, Ordering::SeqCst);
                         if t.r#type == "worker" {
@@ -1324,11 +1384,15 @@ impl CdpBrowser {
                             .as_ref()
                             .map(|s| s.http_defaults(None))
                             .unwrap_or_else(HttpContextDefaults::default);
+                        let cdp_ctx = match ctx {
+                            Some(id) if !self.is_fallback_context(&id).await => id,
+                            _ => String::new(),
+                        };
                         if let Some(req) = InterceptedRequest::from_paused(
                             &ev.params,
                             self.conn.clone(),
                             sid.clone(),
-                            ctx.unwrap_or_default(),
+                            cdp_ctx,
                             defaults,
                         ) {
                             let _ = routes.send(req);
@@ -1714,7 +1778,7 @@ impl CdpBrowser {
         }
     }
 
-    async fn is_fallback_context(&self, id: &str) -> bool {
+    pub async fn is_fallback_context(&self, id: &str) -> bool {
         self.fallback_contexts.lock().await.contains(id)
     }
 
@@ -1782,6 +1846,12 @@ impl CdpBrowser {
     pub async fn dispose_context(&self, id: &ContextId) -> Result<()> {
         self.contexts.lock().await.remove(&id.0);
         let is_fallback = self.fallback_contexts.lock().await.remove(&id.0);
+        if is_fallback {
+            self.fallback_target_contexts
+                .lock()
+                .unwrap()
+                .retain(|_, ctx| ctx != &id.0);
+        }
         self.external_contexts.lock().unwrap().remove(&id.0);
         self.setups.lock().await.remove(&id.0);
         let mut page_targets_to_close = Vec::new();
@@ -1841,6 +1911,10 @@ impl CdpBrowser {
     }
 
     pub async fn close_target(&self, target_id: &TargetId) -> Result<()> {
+        self.fallback_target_contexts
+            .lock()
+            .unwrap()
+            .remove(&target_id.0);
         if let Some(t) = self.targets.lock().await.remove(&target_id.0) {
             t.closed.store(true, Ordering::SeqCst);
             if t.r#type == "page" {
@@ -1887,6 +1961,12 @@ impl CdpBrowser {
             .as_str()
             .ok_or_else(|| Error::Other("createTarget: no targetId".into()))?
             .to_string();
+        if is_fallback {
+            self.fallback_target_contexts
+                .lock()
+                .unwrap()
+                .insert(target_id.clone(), ctx.0.clone());
+        }
 
         // Auto-attach prepares the session before announcing it; see on_event.
         let session_id = self.wait_for_session(&target_id, timeout).await?;
@@ -1932,6 +2012,7 @@ impl CdpBrowser {
             headless: self.headless,
             is_remote: self.is_remote(),
             context_id: ctx.clone(),
+            is_fallback_context: is_fallback,
             target_id: TargetId(target_id),
             opener_id,
             session_id: SessionId(session_id),
@@ -2102,10 +2183,31 @@ impl CdpBrowser {
             Some(pid) => Self::sessions_for_page(&self.targets, pid).await,
             None => Self::sessions_in_context(&self.targets, &ctx.0).await,
         };
+        let initial_targets = match scope_page_target_id.as_deref() {
+            Some(pid) => vec![pid.to_string()],
+            None => self
+                .targets
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, t)| t.browser_context_id.as_deref() == Some(ctx.0.as_str()))
+                .map(|(tid, _)| tid.clone())
+                .collect(),
+        };
+        let scope = if self.is_fallback_context(&ctx.0).await {
+            HarContextScope::Fallback {
+                context_id: ctx.0.clone(),
+                pending: self.pending_fallback_context.clone(),
+                targets: self.fallback_target_contexts.clone(),
+            }
+        } else {
+            HarContextScope::Isolated(ctx.0.clone())
+        };
         HarRecorder::start(
             self.conn.clone(),
-            ctx.0.clone(),
+            scope,
             initial_sessions,
+            initial_targets,
             scope_page_target_id,
             opts,
         )
@@ -2158,7 +2260,53 @@ impl CdpBrowser {
         }
     }
 
+    /// Best-effort, tightly bounded flush of Chromium's async `document.cookie` Mojo pipes across
+    /// live page and iframe sessions in `context` before browser-level `Storage.getCookies` or
+    /// `Storage.clearCookies`. Skips `exclude_session` when already flushed (e.g. `storage_state_with`).
+    pub(crate) async fn flush_context_cookies(
+        conn: &Connection,
+        targets: &Mutex<HashMap<String, TargetState>>,
+        context: &str,
+        exclude_session: Option<&str>,
+        timeout: Duration,
+    ) {
+        if conn.is_dead() {
+            return;
+        }
+        let flush_timeout = timeout.min(Duration::from_millis(250));
+        if flush_timeout.is_zero() {
+            return;
+        }
+        let sessions: Vec<String> = {
+            let map = targets.lock().await;
+            map.values()
+                .filter(|t| {
+                    t.browser_context_id.as_deref() == Some(context)
+                        && matches!(t.r#type.as_str(), "page" | "iframe")
+                        && !t.closed.load(Ordering::SeqCst)
+                })
+                .filter_map(|t| t.session_id.clone())
+                .filter(|sid| exclude_session != Some(sid.as_str()))
+                .collect()
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        let params = json!({
+            "expression": FLUSH_DOCUMENT_COOKIE_JS,
+            "returnByValue": true,
+        });
+        let _ = futures_util::future::join_all(sessions.into_iter().map(|sid| {
+            let p = params.clone();
+            async move {
+                let _ = call_cdp(conn, "Runtime.evaluate", p, Some(&sid), flush_timeout).await;
+            }
+        }))
+        .await;
+    }
+
     pub async fn context_cookies(&self, ctx: &ContextId, timeout: Duration) -> Result<Vec<Cookie>> {
+        Self::flush_context_cookies(&self.conn, &self.targets, &ctx.0, None, timeout).await;
         let params = if self.is_fallback_context(&ctx.0).await {
             json!({})
         } else {
@@ -2198,6 +2346,7 @@ impl CdpBrowser {
     }
 
     pub async fn context_clear_cookies(&self, ctx: &ContextId, timeout: Duration) -> Result<()> {
+        Self::flush_context_cookies(&self.conn, &self.targets, &ctx.0, None, timeout).await;
         let params = if self.is_fallback_context(&ctx.0).await {
             json!({})
         } else {
@@ -2250,7 +2399,14 @@ impl CdpBrowser {
         url: &str,
         opts: &ApiRequestOptions,
     ) -> Result<ApiResponse> {
-        send_context_request(&self.conn, &ctx.0, defaults, url, opts, None).await
+        let flush_budget = opts.timeout.unwrap_or(Duration::from_secs(10));
+        Self::flush_context_cookies(&self.conn, &self.targets, &ctx.0, None, flush_budget).await;
+        let cdp_ctx = if self.is_fallback_context(&ctx.0).await {
+            ""
+        } else {
+            ctx.0.as_str()
+        };
+        send_context_request(&self.conn, cdp_ctx, defaults, url, opts, None).await
     }
 
     pub async fn context_set_http_credentials(
@@ -2304,11 +2460,19 @@ impl CdpBrowser {
         };
         let sessions = self.context_session_details(&ctx.0).await;
         if !sessions.is_empty() {
-            let ps = self.page_setups.lock().await;
-            for (sid, page_id, _) in sessions {
-                if let Some(params) = fetch_params_combined(Some(&ctx_setup), ps.get(&page_id)) {
-                    let _ = self.call("Fetch.enable", params, Some(&sid), timeout).await;
-                }
+            // Read the page setups, then let the lock go: the event loop takes it too, so it
+            // must not be held across the Fetch.enable calls below.
+            let calls: Vec<_> = {
+                let ps = self.page_setups.lock().await;
+                sessions
+                    .into_iter()
+                    .filter_map(|(sid, page_id, _)| {
+                        fetch_params_combined(Some(&ctx_setup), ps.get(&page_id)).map(|p| (sid, p))
+                    })
+                    .collect()
+            };
+            for (sid, params) in calls {
+                let _ = self.call("Fetch.enable", params, Some(&sid), timeout).await;
             }
         }
         Ok(())
@@ -2812,6 +2976,21 @@ fn check_prepare_results_with(
 mod tests {
     use super::*;
 
+    /// A "Chrome" that exits at once is reported with its exit status, not only as a closed pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_failure_reports_how_chrome_ended() {
+        let opts = LaunchOptions {
+            executable: Some("/usr/bin/false".into()),
+            ..LaunchOptions::default()
+        };
+        let err = match CdpBrowser::launch(opts).await {
+            Ok(_) => panic!("/usr/bin/false cannot answer CDP"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("chrome exit status: 1"), "{err}");
+    }
+
     /// A closed browser is freed: its tasks end and its profile folder goes. Its own event loop
     /// used to keep it alive until the process exited.
     #[tokio::test(flavor = "multi_thread")]
@@ -3020,7 +3199,9 @@ mod tests {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         };
@@ -3124,7 +3305,9 @@ mod tests {
             default_context_only: AtomicBool::new(false),
             fallback_create_lock: Default::default(),
             pending_fallback_context: Default::default(),
+            fallback_target_contexts: Default::default(),
             external_contexts: Default::default(),
+            external_target_hooks: Default::default(),
             external_sessions: Default::default(),
             worker_sessions: Default::default(),
         });
@@ -3388,6 +3571,11 @@ mod tests {
                         ws.send(Message::Text(ev.to_string().into())).await.unwrap();
                         json!({ "id": id, "result": { "targetId": "T-LIGHT-1" } })
                     }
+                    "Runtime.evaluate" => json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "value": null } }
+                    }),
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
                     _ => json!({ "id": id, "result": {} }),
                 };
                 if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
@@ -3428,6 +3616,36 @@ mod tests {
             .await
             .expect("create_page in fallback default context");
         assert_eq!(page.target_id.0, "T-LIGHT-1");
+        assert!(page.is_fallback_context);
+        page.cookies_for_urls(&[], Duration::from_secs(2)).await.unwrap();
+        page.storage_state(Duration::from_secs(2)).await.unwrap();
+        page.clear_cookies(Duration::from_secs(2)).await.unwrap();
+
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: fw=1; Path=/\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let resp = browser
+            .context_api_fetch(
+                &ctx,
+                &HttpContextDefaults::default(),
+                &format!("http://{http_addr}/"),
+                &ApiRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let _ = http_srv.await;
 
         browser.dispose_context(&ctx).await.unwrap();
         browser.close().await.unwrap();
@@ -3435,16 +3653,129 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 
         let mut methods = Vec::new();
-        let mut create_target_had_ctx = false;
         while let Ok(msg) = seen_rx.try_recv() {
             let m = msg["method"].as_str().unwrap_or_default().to_string();
-            if m == "Target.createTarget" {
-                create_target_had_ctx = msg["params"].get("browserContextId").is_some();
-            }
+            assert!(
+                msg["params"].get("browserContextId").is_none(),
+                "fallback {m} must omit browserContextId: {msg}"
+            );
             methods.push(m);
         }
-        assert!(!create_target_had_ctx, "fallback Target.createTarget must omit browserContextId");
+        assert!(methods.iter().any(|m| m == "Target.createTarget"));
+        assert!(methods.iter().any(|m| m == "Storage.getCookies"));
+        assert!(methods.iter().any(|m| m == "Storage.setCookies"));
+        assert!(methods.iter().any(|m| m == "Storage.clearCookies"));
         assert!(methods.iter().any(|m| m == "Target.closeTarget"));
         assert!(!methods.iter().any(|m| m == "Target.disposeBrowserContext"));
+    }
+
+    #[tokio::test]
+    async fn context_cookie_calls_flush_live_page_and_iframe_sessions_bounded() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
+        let stall_eval = Arc::new(AtomicBool::new(false));
+        let stall_srv = Arc::clone(&stall_eval);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let sid = req["sessionId"].as_str().map(str::to_owned);
+                let _ = seen_tx.send((method.to_string(), sid.clone()));
+                if method == "Runtime.evaluate"
+                    && sid.as_deref() == Some("s-page")
+                    && stall_srv.load(Ordering::SeqCst)
+                {
+                    // Simulate a tab blocked on a JS dialog/infinite loop: never reply.
+                    continue;
+                }
+                let reply = match method {
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [] } }),
+                    "Runtime.evaluate" => {
+                        json!({ "id": id, "result": { "result": { "type": "undefined" } } })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let conn = Connection::connect(&format!("ws://{addr}")).await.unwrap();
+        let targets = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = targets.lock().await;
+            let mut mk = |tid: &str, ty: &str, ctx: &str, sid: &str, closed: bool| {
+                let mut t = TargetState::new(
+                    tid,
+                    ty.into(),
+                    String::new(),
+                    Some(ctx.into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                t.session_id = Some(sid.into());
+                t.closed.store(closed, Ordering::SeqCst);
+                map.insert(tid.to_string(), t);
+            };
+            mk("t-page", "page", "ctx-1", "s-page", false);
+            mk("t-iframe", "iframe", "ctx-1", "s-iframe", false);
+            mk("t-worker", "worker", "ctx-1", "s-worker", false);
+            mk("t-closed", "page", "ctx-1", "s-closed", true);
+            mk("t-other", "page", "ctx-2", "s-other", false);
+        }
+
+        // 1. Flush sends Runtime.evaluate to live page + iframe in ctx-1 only, skipping worker/closed/other-ctx.
+        CdpBrowser::flush_context_cookies(&conn, &targets, "ctx-1", None, Duration::from_secs(5))
+            .await;
+        let mut flushed_sids = Vec::new();
+        while let Ok((method, sid)) = seen_rx.try_recv() {
+            assert_eq!(method, "Runtime.evaluate");
+            flushed_sids.push(sid.unwrap());
+        }
+        flushed_sids.sort();
+        assert_eq!(flushed_sids, vec!["s-iframe", "s-page"]);
+
+        // 2. exclude_session skips the already-flushed session (e.g. CdpPage::storage_state_with).
+        CdpBrowser::flush_context_cookies(
+            &conn,
+            &targets,
+            "ctx-1",
+            Some("s-page"),
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut excl_sids = Vec::new();
+        while let Ok((method, sid)) = seen_rx.try_recv() {
+            assert_eq!(method, "Runtime.evaluate");
+            excl_sids.push(sid.unwrap());
+        }
+        assert_eq!(excl_sids, vec!["s-iframe"]);
+
+        // 3. A hung tab in ctx-1 bounds flush delay to ~250ms and never stalls or errors callers.
+        stall_eval.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        CdpBrowser::flush_context_cookies(&conn, &targets, "ctx-1", None, Duration::from_secs(10))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung flush must stay tightly bounded, took {elapsed:?}"
+        );
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

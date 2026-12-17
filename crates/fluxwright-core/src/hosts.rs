@@ -156,6 +156,33 @@ mod tests {
         assert!(after.elapsed() < Duration::from_millis(100), "after={:?}", after.elapsed());
     }
 
+    /// A wait given up by a timeout (as `goto` does after its navigation timeout) takes no
+    /// place, so the next lease still gets on once the host frees up.
+    #[tokio::test]
+    async fn a_timed_out_wait_takes_no_place() {
+        let limits = HostLimits::new(Some(1), None);
+        let first = HostSlot::default();
+        limits.enter("https://a.example/", &first).await;
+
+        let gave_up = HostSlot::default();
+        let waited = tokio::time::timeout(
+            Duration::from_millis(50),
+            limits.enter("https://a.example/", &gave_up),
+        )
+        .await;
+        assert!(waited.is_err(), "a second page got onto a host limited to one");
+        assert!(gave_up.lock().unwrap().is_none());
+
+        limits.enter("about:blank", &first).await;
+        let next = HostSlot::default();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            limits.enter("https://a.example/", &next),
+        )
+        .await
+        .expect("the freed place was lost to the timed-out wait");
+    }
+
     #[tokio::test]
     async fn no_limits_and_zero_limits_never_wait() {
         for limits in [HostLimits::new(None, None), HostLimits::new(Some(0), Some(Duration::ZERO))] {

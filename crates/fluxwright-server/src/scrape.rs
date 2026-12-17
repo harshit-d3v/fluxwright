@@ -106,6 +106,7 @@ fn dedup_formats(raw: &[ScrapeFormat]) -> Result<Vec<ScrapeFormat>, String> {
 
 pub(crate) async fn scrape_handler(
     State(inner): State<Arc<Inner>>,
+    tenant: crate::tenants::TenantIdentity,
     headers: HeaderMap,
     payload: Result<Json<ScrapeRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -415,6 +416,9 @@ pub(crate) async fn scrape_handler(
         trace_ctx,
         0,
         progress,
+        Duration::ZERO,
+        tenant.profile_namespace().map(str::to_string),
+        false,
     )
     .await
     .map_err(map_scrape_error)?;
@@ -546,6 +550,11 @@ pub(crate) fn map_scrape_error(err: fluxwright::Error) -> ApiError {
         fluxwright::Error::JobTimeout => {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", err.to_string())
         }
+        fluxwright::Error::IsolatedContextUnsupported => ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_browser",
+            err.to_string(),
+        ),
         other => {
             let msg = other.to_string();
             if msg.contains("profiles_dir") {

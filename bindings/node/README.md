@@ -56,7 +56,7 @@ await browser.close();
 | `page.frames()` / `mainFrame()` / `frame(nameOrFilter)` | Imperative `Frame` handles (same-origin and cross-origin OOPIF): `url()`, `name()`, `page()`, `isDetached()`, `parentFrame()`, `childFrames()`, `goto()`, `evaluate()`, `title()`, `content()`, locators |
 | `page.on('popup', handler)` / `waitForPopup` / `opener` / `bringToFront` | Capture `window.open()` and `target="_blank"` popups sharing the page's context |
 | `page.evaluate(fn, arg?)` / `page.evaluate(expression)` | Runs a function with a JSON-serializable `arg`, or a string expression, in the page. Awaits promises and returns JSON. As in Playwright, the function is sent as source text, so it can't use variables from Node. A thrown JS error rejects with its message and stack |
-| `page.screenshot({ fullPage?, type?, quality?, clip?, omitBackground?, path? })` | PNG or JPEG `Buffer` (inferred from `path` extension when `type` is omitted); `clip` crops `{ x, y, width, height }`, `omitBackground` clears the default white background, also written to `path` |
+| `page.screenshot({ fullPage?, type?, quality?, clip?, omitBackground?, path? })` | PNG, JPEG or WebP `Buffer` (inferred from `path` extension when `type` is omitted); `clip` crops `{ x, y, width, height }`, `omitBackground` clears the default white background, also written to `path` |
 | `page.pdf(options?)` | Render to PDF `Buffer` (headless only): `format` (`Letter`–`A6`), `width`/`height` (`px`, `in`, `cm`, `mm` or px number), `margin`, `landscape`, `printBackground`, `scale` (0.1–2), `pageRanges`, `preferCSSPageSize`, `displayHeaderFooter`, `headerTemplate`, `footerTemplate`, `outline`, `tagged`, `path` |
 | `page.route(url, handler)` / `page.unroute(url, handler?)` | Playwright's request interception: `url` is a glob (`**/api/*`), a RegExp or a function of the URL; the handler gets `(route, request)` and answers with `route.fulfill({ status, headers, body, json, path, response })`, `route.fetch(options?)`, `route.continue({ url, method, headers, postData })`, `route.abort(code?)` or `route.fallback()`. The handler added last runs first. Requests of popups and iframes too; blocked resource types never reach it. Answer before the handler returns (await or return the answer): a request it leaves unanswered continues, and a later answer is ignored with a warning |
 | `page.on('console' \| 'pageerror', handler)` / `once` / `off` | Console messages (`{ type, text }`, properties rather than Playwright's methods) and uncaught errors (`Error`) as they happen. A listener that throws or rejects is logged, and the others still run |
@@ -72,6 +72,7 @@ await browser.close();
 | `page.waitForSelector(selector, { state?, timeout? })` | Waits until `state`: `visible` (the default), `attached`, `hidden` or `detached`, as in Playwright |
 | `page.ariaSnapshot(options?)` / `page.markdown(options?)` | Compact ARIA accessibility tree with short `@eN` interactive refs (`{ tree, refs, truncated }`; pass `@eN` to `click` / `fill` / `locator`) and clean HTML-to-Markdown extraction (`selector`, `mainContentOnly`, `includeLinks`, `includeImages`) |
 | `expect(page \| locator)` | Auto-retrying web-first assertions (`toBeVisible`, `toBeHidden`, `toBeAttached`, `toBeEnabled`, `toBeDisabled`, `toBeChecked`, `toBeEditable`, `toHaveText`, `toContainText`, `toHaveValue`, `toHaveAttribute`, `toHaveClass`, `toHaveCount`, `toHaveTitle`, `toHaveURL`, `toHaveScreenshot`, `.not`, `expect.configure({ timeout })`) |
+| `expect.poll(fn, { timeout, intervals, message })` | Calls `fn` (sync or async) until the chained value matcher passes: `await expect.poll(async () => (await fetch(url)).status).toBe(200)`. Value matchers: `toBe`, `toEqual`, `toStrictEqual`, `toContain`, `toMatch`, `toBeTruthy`, `toBeFalsy`, `toBeNull`, `toBeUndefined`, `toBeDefined`, `toBeGreaterThan(OrEqual)`, `toBeLessThan(OrEqual)`, `toBeCloseTo`, `toHaveLength`, `toHaveProperty`, `toThrow`, `.not`. `intervals` defaults to `[100, 250, 500, 1000]` ms (the last repeats); errors `fn` throws are retried and hung async callbacks are cut off at the timeout. `expect.soft.poll` records a soft failure |
 | `context.tracing` | Playwright Trace Viewer-compatible `.zip` tracing (`start({ name?, title?, screenshots?, snapshots? })`, `startChunk()`, `stopChunk({ path? })`, `stop({ path? })`) |
 | `page.video()` | Handle for per-page video recording enabled via `recordVideo: { dir, size? }` (`path()`, `saveAs(path)`, `delete()`; WebM via `ffmpeg` or MJPEG-in-AVI fallback) |
 | `page.close()` / `browser.close()` | Dispose context / shut down. `page.close()` does not wait for calls still running on the page: they reject with `page closed` |
@@ -119,6 +120,31 @@ test("homepage renders", async ({ page }) => {
   await expect(page.getByRole("heading")).toHaveText("Example Domain");
 });
 ```
+
+For CI, `--reporter=list,junit` also writes JUnit XML to `test-results/junit.xml`. Change the path with `--junit-output=<path>`, the `FLUXWRIGHT_JUNIT_OUTPUT_FILE` environment variable, or `reporter: [['junit', { outputFile: 'results.xml' }]]` in `fluxwright.config.mjs`, in that order of precedence.
+
+Add your own fixtures with `test.extend()`, as in Playwright. A fixture is set up only when a test, hook, or another fixture asks for it by name. The code after `await use(value)` is its teardown, which runs in reverse setup order even when the test fails:
+
+```ts
+import { test as base, expect } from "fluxwright/test";
+
+export const test = base.extend<{ todoPage: TodoPage; apiURL: string }>({
+  apiURL: "http://localhost:3000/api",                  // plain values work too
+  todoPage: async ({ page, apiURL }, use) => {          // depends on built-in and custom fixtures
+    const todoPage = await TodoPage.open(page, apiURL);
+    await use(todoPage);
+    await todoPage.cleanup();                           // teardown
+  },
+  page: async ({ page }, use) => {                      // override a built-in; `page` here is the original
+    await page.goto("/");
+    await use(page);
+  },
+});
+
+test("adds a todo", async ({ todoPage }) => { /* ... */ });
+```
+
+Chain with `test.extend(a).extend(b)`. Only test-scoped fixtures are supported: `[fn, { scope: "worker" }]` throws, and `beforeAll`/`afterAll` still receive only `{ browser }`. Hooks get the fixtures of the test they run around. Overriding `context` or `browser` changes what tests receive, not the context the built-in `page` is opened in. In TypeScript, name new fixtures in the generic (`base.extend<{ todoPage: TodoPage }>(...)`); overrides of existing fixtures need no generic.
 
 Use `createFluxwrightFixtures()` from `fluxwright/test` to reuse the same pooled browser fixtures inside `node:test` or Vitest.
 

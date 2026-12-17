@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use fluxwright_cdp::InterceptedRequest;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::pool::PageLease;
+use crate::pool::{ContextLease, PageLease};
 use crate::Result;
 
 /// Whether `url` may be navigated to or fetched at all: web pages only, and never a
@@ -53,8 +53,21 @@ pub async fn guard_requests(page: &PageLease) -> Result<()> {
     Ok(())
 }
 
-/// Per-host DNS verdicts, kept for the life of the page.
-type Verdicts = Arc<Mutex<HashMap<String, bool>>>;
+/// The same guard for every page of `ctx`, popups included. Context-wide interception is set
+/// up on each new target before Chrome lets it run, so a popup's first request is checked too,
+/// which a per-page guard attached after the popup opens cannot promise. It takes the context's
+/// request channel: do not combine it with `ContextLease::route` on the same context.
+pub async fn guard_context(ctx: &ContextLease) -> Result<()> {
+    let requests = ctx.intercept().await?;
+    tokio::spawn(serve_guarded(requests));
+    Ok(())
+}
+
+/// How long a request waits on the guard's own DNS lookup before it is let through.
+const DNS_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Per-host DNS verdicts, kept for the life of the page (or gateway connection).
+pub type Verdicts = Arc<Mutex<HashMap<String, bool>>>;
 
 async fn serve_guarded(mut requests: UnboundedReceiver<InterceptedRequest>) {
     let verdicts = Verdicts::default();
@@ -87,7 +100,7 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
 /// `request_blocked`'s literal check misses; a DNS answer can still change between this check
 /// and Chrome's own connect (rebinding), so deployments should also block these ranges at the
 /// network level — see docs/SERVER.md.
-async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
+pub async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
     let Some(scheme) = url.split("://").next() else {
         return false;
     };
@@ -101,10 +114,12 @@ async fn resolves_to_blocked(url: &str, verdicts: &Verdicts) -> bool {
         return blocked;
     }
     // Unresolvable here does not mean unreachable for Chrome; only a proven bad answer blocks.
-    // A failed lookup is not cached: the next request for the host asks again.
-    let blocked = match tokio::net::lookup_host((host.as_str(), 80)).await {
-        Ok(mut addrs) => addrs.any(|addr| addr_is_blocked(addr.ip())),
-        Err(_) => return false,
+    // A failed or slow lookup is not cached: the next request for the host asks again. The
+    // timeout keeps a dead resolver from holding every paused request for the OS's full wait.
+    let lookup = tokio::net::lookup_host((host.as_str(), 80));
+    let blocked = match tokio::time::timeout(DNS_CHECK_TIMEOUT, lookup).await {
+        Ok(Ok(mut addrs)) => addrs.any(|addr| addr_is_blocked(addr.ip())),
+        Ok(Err(_)) | Err(_) => return false,
     };
     verdicts.lock().unwrap().insert(host, blocked);
     blocked
@@ -131,11 +146,7 @@ fn host_blocked(after_scheme: &str) -> bool {
         .split(['/', '?', '#', '\\'])
         .next()
         .unwrap_or("");
-    let host = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let host = browser_host(authority.rsplit('@').next().unwrap_or(""));
     let host = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => host.split(':').next().unwrap_or(""),
@@ -148,6 +159,42 @@ fn host_blocked(after_scheme: &str) -> bool {
         Ok(v6) => addr_is_blocked(v6.into()),
         Err(_) => ipv4_host(host).is_some_and(|v4| addr_is_blocked(v4.into())),
     }
+}
+
+/// The host as a browser reads it before the checks above: `%xx` escapes decoded, fullwidth
+/// forms (`U+FF01..=U+FF5E`) and the ideographic full stops folded to ASCII as IDNA does, then
+/// lower-cased. So `%31%36%39.254.169.254` and `１６９．２５４．１６９．２５４` both read as
+/// 169.254.169.254.
+fn browser_host(host: &str) -> String {
+    let bytes = host.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match escaped {
+            Some(b) => {
+                decoded.push(b);
+                i += 3;
+            }
+            None => {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded)
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3002}' | '\u{FF61}' => '.',
+            c => c,
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// A host read as IPv4 the way browsers do: 1 to 4 dot-separated numbers in decimal, hex (0x)
@@ -198,6 +245,11 @@ mod tests {
             "http://[fe80::1]/",
             "http://metadata.google.internal/",
             "https://example.com@169.254.169.254/",
+            // Forms a browser decodes before reading the host.
+            "http://%31%36%39.254.169.254/latest/",
+            "http://\u{FF11}\u{FF16}\u{FF19}\u{FF0E}\u{FF12}\u{FF15}\u{FF14}\u{FF0E}\u{FF11}\u{FF16}\u{FF19}\u{FF0E}\u{FF12}\u{FF15}\u{FF14}/",
+            "http://169\u{3002}254\u{3002}169\u{3002}254/",
+            "http://%6d%65%74%61%64%61%74%61/",
             "file:///etc/passwd",
         ] {
             assert!(request_blocked(url), "{url}");

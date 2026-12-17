@@ -89,7 +89,13 @@ process-tree RSS reaches `<mb>` MiB, allowing active jobs to finish before closi
 `http://`) for pluggable external light-CDP backends such as Moli, Obscura, or Lightpanda without
 bundling AGPL code. Optional Chrome-only CDP calls (`Target.createBrowserContext`,
 `Emulation.setDeviceMetricsOverride`, and optional `Fetch.enable`) degrade gracefully on `-32601`
-Method Not Found errors so lightweight CDP engines stay compatible alongside Chromium.
+Method Not Found errors so lightweight CDP engines stay compatible alongside Chromium. Because the
+`/cdp` gateway, managed `POST /v1/sessions`, multi-tenant (`--tenants-file`) jobs, and named
+`profile` jobs rely on real isolated browser contexts to prevent cookie and storage leakage,
+`/cdp`, `POST /v1/sessions`, `/v1/scrape`, and `/v1/map` return `501 unsupported_browser` (and
+async `/v1/jobs` / `/v1/crawl` tasks fail without applying profile cookies) when backed by a
+browser that does not support `Target.createBrowserContext`; in multi-tenant mode,
+`--fast-cdp-endpoint` also skips fallback browsers and escalates to the main isolated pool.
 
 Without `--max-browsers` or `--memory-ceiling-mb`, the engine sizes itself to the machine.
 
@@ -301,17 +307,17 @@ or live contexts are shared between jobs. All steps in one job run on the same p
 | GET | `/metrics` | Bearer token | Prometheus scrape endpoint (text format v0.0.4) |
 | GET | `/dashboard` | None | Live HTML fleet dashboard |
 | GET | `/` | None | Live HTML fleet dashboard (alias for `/dashboard`) |
-| GET | `/v1/events` | Bearer token | Server-Sent Events (SSE) stream of fleet and job snapshots |
-| GET | `/v1/live` | Bearer token | List active live browser sessions (jobs and `/cdp` gateway sessions) (standalone only) |
+| GET | `/v1/events` | Admin bearer token | Server-Sent Events (SSE) stream of fleet and job snapshots |
+| GET | `/v1/live` | Bearer token | List active live browser sessions (jobs and `/cdp` gateway sessions; a tenant sees only its own jobs and managed sessions) (standalone only) |
 | POST | `/v1/live/{id}/ticket` | Bearer token | Mint a single-use 30-second WebSocket ticket bound to `{id}` (standalone only) |
 | POST | `/v1/live/{id}/embed` | Bearer token | Mint an embeddable signed live viewer URL & WebSocket token (`read_only` or `interactive`, `10..=3600`s TTL) (standalone only) |
 | GET | `/embed/live/{token}` | Signed `{token}` | Minimal standalone HTML live viewer (`Referrer-Policy: no-referrer`, SHA-256 CSP, configurable `frame-ancestors`) |
 | GET (WS) | `/v1/live/{id}/ws` | Bearer token, `?ticket=`, or `?embed=` | Live JPEG screencast stream + HITL mouse/keyboard/navigate/pause forwarding (`?embed=` enforces token mode) (standalone only) |
 | POST | `/v1/jobs/{id}/pause` | Bearer token | Pause a running live job before its next step (standalone only) |
 | POST | `/v1/jobs/{id}/resume` | Bearer token | Resume a paused live job (standalone only) |
-| GET | `/v1/profiles` | Bearer token | List saved named profiles (metadata only; requires `--profiles-dir`) |
-| DELETE | `/v1/profiles/{name}` | Bearer token | Delete a saved named profile (requires `--profiles-dir`) |
-| GET | `/v1/proxies` | Bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
+| GET | `/v1/profiles` | Bearer token | List saved named profiles scoped to the caller's tenant (metadata only; requires `--profiles-dir`) |
+| DELETE | `/v1/profiles/{name}` | Bearer token | Delete a saved named profile in the caller's tenant scope (requires `--profiles-dir`) |
+| GET | `/v1/proxies` | Admin bearer token | Inspect sanitized proxy pool health/cooldown stats (requires `--proxy`) |
 | GET | `/json/version` | Bearer (or `?token=` with `--allow-query-token`) | Standard DevTools discovery JSON pointing at `ws(s)://<host>/cdp` (standalone only) |
 | GET (WS) | `/cdp` | Bearer (or `?token=` with `--allow-query-token`) | Pooled, context-isolated Chrome DevTools Protocol WebSocket gateway (standalone only) |
 | POST | `/v1/sessions` | Bearer token | Mint a persistent managed cloud session (standalone) or assign a sticky worker session (coordinator) |
@@ -381,7 +387,8 @@ Pass `--tenants-file <path>` (or set `FLUXWRIGHT_TENANTS_FILE`) with a JSON arra
 ```
 
 - Tenant tokens authenticate alongside the primary admin `FLUXWRIGHT_SERVER_TOKEN` using constant-time comparison.
-- Non-admin tenants can only access their own jobs (`/v1/jobs/{id}`), crawls (`/v1/crawl/{id}`), and sessions (`/v1/sessions*`); other tenants' resources return `404`.
+- Non-admin tenants can only access their own jobs (`/v1/jobs/{id}`, including `/pause` and `/resume`), crawls (`/v1/crawl/{id}`), sessions (`/v1/sessions*`), and live views of those jobs and sessions (`/v1/live`, `/v1/live/{id}/ticket`, `/v1/live/{id}/embed`); other tenants' resources return `404`. `/cdp` gateway live views and the `/v1/events` stream are admin-only.
+- Named profiles (`profile` on jobs, sessions, scrape, map and crawl, and `/v1/profiles*`) are isolated per tenant under `<profiles-dir>/tenants/<tenant-id>/` (the admin token uses `<profiles-dir>/`), so one tenant cannot read, overwrite, or delete another tenant's saved sessions. Tenant IDs must be unique ignoring case and exclude reserved Windows device names, and cluster workers advertise `X-Fluxwright-Capabilities: tenant-profiles` on lease requests (upgrade workers before the coordinator during rolling cluster upgrades).
 - Exceeding `rate_limit_per_min` returns `429` (`rate_limit_exceeded`) with `Retry-After`; exceeding `max_concurrent_jobs` returns `429` (`tenant_quota_exceeded`).
 - When tenants are configured, `/metrics` emits `fluxwright_tenant_requests_total`, `fluxwright_tenant_rate_limited_total`, and `fluxwright_tenant_active_jobs` labeled by `tenant`.
 
@@ -488,6 +495,7 @@ Responses include `Cache-Control: no-store`; there is no cross-origin browser ac
 By default, `netguard` blocks **link-local / cloud metadata** destinations and non-web schemes:
 - **Blocked:** IPv4 link-local (`169.254.0.0/16`, including integer/hex/octal host forms and cloud metadata `169.254.169.254`), IPv6 link-local (`fe80::/10`), AWS IPv6 metadata (`fd00:ec2::254`), IPv4-mapped link-local (`::ffff:169.254.0.0/112`), `metadata.google.internal` / `metadata`, and `file:` URLs.
 - **Checked on submission and runtime:** `goto` (and `add_script_tag` / `add_style_tag`) URLs are validated at job submission, and `netguard::guard_requests` intercepts every request the page makes — including redirects, script-initiated navigations, WebSockets, and subresources — aborting any literal match or DNS answer that resolves to a blocked address.
+- **`/cdp` and managed-session CDP clients:** `Page.navigate` and `Target.createTarget` URLs are checked, and a Fetch blocker on each page, iframe, shared worker and service worker (installed while Chrome still holds a new target, and a client's own `Runtime.runIfWaitingForDebugger` on a child waits for it, so a popup's or worker's first request is covered) checks every request they make, redirects, script requests and dedicated workers' requests included. A client's own `proxyServer` in `Target.createBrowserContext` is refused when any proxy host is link-local or a metadata name (same literal and DNS checks), or is not a plain `host[:port]`. It fails a request whose host, as Chrome writes it, is a blocked literal address or metadata name, or a name whose DNS answer is link-local (answers are cached per connection; a lookup that fails or takes over 2 s lets the request through). Every such request makes one round trip through the server; `FLUXWRIGHT_SERVER_ANY_URL=1` turns it off. The DNS check catches names that always answer link-local, not a hostile DNS zone (rebinding, below), so block link-local at the network level when untrusted clients use `/cdp`.
 - **Allowed by default:** Loopback (`127.0.0.1`, `::1`, `localhost`) and private RFC 1918 / ULA intranet ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) remain reachable so local fixtures and intranet pages work out of the box.
 - **Opt-out:** Set `FLUXWRIGHT_SERVER_ANY_URL=1` to disable the runtime page-request guard and HITL live-navigation URL check for trusted workloads (explicit `goto` step submission still validates non-link-local `http://`, `https://`, or `about:blank` URLs).
 

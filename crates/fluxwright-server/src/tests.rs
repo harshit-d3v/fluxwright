@@ -673,6 +673,51 @@ async fn query_tokens_are_refused_everywhere() {
     srv.shutdown(Duration::ZERO).await.unwrap();
 }
 
+/// Worker management and the proxy pool are fleet-wide: a tenant token gets 404 there, so it
+/// cannot drain or remove the workers every tenant shares.
+#[tokio::test]
+async fn fleet_routes_are_admin_only_with_tenants() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let coordinator = HttpServer::coordinator(cfg).unwrap();
+    // A real worker, so a 404 below comes from the admin check, not from "worker not found".
+    let lease = call(&coordinator, "POST", "/v1/workers/w1/lease", r#"{"max_jobs":1}"#).await;
+    assert_eq!(lease.status(), StatusCode::OK);
+
+    for (method, path) in [
+        ("GET", "/v1/workers"),
+        ("POST", "/v1/workers/w1/drain"),
+        ("DELETE", "/v1/workers/w1"),
+    ] {
+        let response = call_with_token(&coordinator, ACME_TOKEN, method, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    // The worker is still there and not draining.
+    let listed = call(&coordinator, "GET", "/v1/workers", Body::empty()).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = body(listed).await;
+    let w1 = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker"] == "w1")
+        .unwrap_or_else(|| panic!("w1 was removed: {listed}"));
+    assert_eq!(w1["draining"], false, "{listed}");
+    coordinator.shutdown(Duration::ZERO).await.unwrap();
+}
+
 fn counts(server: &HttpServer) -> (u64, u64, u64) {
     let reg = server.inner.registry.lock().unwrap();
     (reg.succeeded_jobs, reg.failed_jobs, reg.cancelled_jobs)
@@ -830,6 +875,68 @@ fn eviction_keeps_active_jobs() {
     // Only active jobs left: no room, and none of them evicted.
     assert!(!registry.make_room(3));
     assert_eq!(registry.jobs.len(), 3);
+}
+
+/// A tenant's queued job still belongs to that tenant after a restart from `--store`: the owner
+/// can read it and another tenant gets 404.
+#[tokio::test]
+async fn stored_jobs_keep_their_tenant_across_a_restart() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dir = std::env::temp_dir();
+    let db_path = dir.join(format!("fluxwright-tenant-store-{}.sqlite", Uuid::new_v4()));
+    let tenants_path = dir.join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    // A coordinator runs nothing itself, so the job stays queued across the restart.
+    let start = || {
+        let mut cfg = ServerConfig::new(TOKEN.into())
+            .unwrap()
+            .with_tenants_file(&tenants_path)
+            .unwrap();
+        cfg.store = Some(db_path.clone());
+        HttpServer::coordinator(cfg).unwrap()
+    };
+
+    let first = start();
+    let submitted = call_with_token(
+        &first,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    drop(first);
+
+    let second = start();
+    let path = format!("/v1/jobs/{}", job.id);
+    assert_eq!(
+        call_with_token(&second, ACME_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_with_token(&second, BETA_TOKEN, "GET", &path, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    drop(second);
+
+    let _ = std::fs::remove_file(&tenants_path);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = db_path.as_os_str().to_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(std::path::Path::new(&file));
+    }
 }
 
 /// Jobs still open when the server stops are queued again, under their ids, by the next one. A
@@ -5036,6 +5143,381 @@ async fn call_with_token(
         .unwrap()
 }
 
+/// Named profiles are isolated per tenant under `<profiles-dir>/tenants/<tenant-id>/`
+/// (and `<profiles-dir>/` for the admin token), so each tenant can read, run, and delete only its own profiles.
+#[tokio::test]
+async fn per_tenant_named_profiles_are_isolated_and_allowed() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([
+            { "id": "acme", "token": ACME_TOKEN },
+            { "id": "beta", "token": BETA_TOKEN }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let cfg_unconfigured = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let unconfigured = HttpServer::new(idle_engine().await, cfg_unconfigured).unwrap();
+    let unconf_resp =
+        call_with_token(&unconfigured, ACME_TOKEN, "GET", "/v1/profiles", Body::empty()).await;
+    assert_eq!(unconf_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body(unconf_resp).await["error"]["code"],
+        "profiles_not_configured"
+    );
+    unconfigured.shutdown(Duration::ZERO).await.unwrap();
+
+    let profiles_dir =
+        std::env::temp_dir().join(format!("fluxwright-tenant-prof-{}", Uuid::new_v4()));
+    let make_cookies = |n: usize| -> fluxwright::StorageState {
+        let cookies = (0..n)
+            .map(|i| fluxwright::Cookie {
+                name: format!("c{i}"),
+                value: format!("v{i}"),
+                domain: "example.com".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: false,
+                secure: false,
+                same_site: "Lax".into(),
+                partition_key: None,
+                cross_site_ancestor: None,
+            })
+            .collect();
+        fluxwright::StorageState {
+            cookies,
+            origins: Vec::new(),
+        }
+    };
+    let store = fluxwright::ProfileStore::new(&profiles_dir);
+    store.save_in(None, "shop", &make_cookies(1)).unwrap();
+    store
+        .save_in(Some("acme"), "shop", &make_cookies(2))
+        .unwrap();
+    store
+        .save_in(Some("acme"), "acme_only", &make_cookies(1))
+        .unwrap();
+    store
+        .save_in(Some("beta"), "shop", &make_cookies(3))
+        .unwrap();
+    store
+        .save_in(Some("beta"), "beta_only", &make_cookies(1))
+        .unwrap();
+
+    let engine = BrowserEngine::builder()
+        .source(Arc::new(NeverStarts))
+        .acquire_timeout(Duration::from_millis(25))
+        .profiles_dir(&profiles_dir)
+        .build()
+        .await
+        .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(engine, cfg).unwrap();
+
+    let list_for = |tok: &'static str| {
+        let srv = &srv;
+        async move {
+            let resp = call_with_token(srv, tok, "GET", "/v1/profiles", Body::empty()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body(resp).await["profiles"].as_array().unwrap().clone()
+        }
+    };
+
+    let acme_list = list_for(ACME_TOKEN).await;
+    assert_eq!(acme_list.len(), 2, "{acme_list:?}");
+    let acme_shop = acme_list.iter().find(|p| p["name"] == "shop").unwrap();
+    assert_eq!(acme_shop["cookies"], 2);
+    assert!(acme_list.iter().any(|p| p["name"] == "acme_only"));
+
+    let beta_list = list_for(BETA_TOKEN).await;
+    assert_eq!(beta_list.len(), 2, "{beta_list:?}");
+    let beta_shop = beta_list.iter().find(|p| p["name"] == "shop").unwrap();
+    assert_eq!(beta_shop["cookies"], 3);
+    assert!(beta_list.iter().any(|p| p["name"] == "beta_only"));
+
+    let admin_list = list_for(TOKEN).await;
+    assert_eq!(admin_list.len(), 1, "{admin_list:?}");
+    assert_eq!(admin_list[0]["name"], "shop");
+    assert_eq!(admin_list[0]["cookies"], 1);
+
+    // Tenant cannot delete another tenant's profile.
+    let cross_del =
+        call_with_token(&srv, ACME_TOKEN, "DELETE", "/v1/profiles/beta_only", Body::empty()).await;
+    assert_eq!(cross_del.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(cross_del).await["error"]["code"], "profile_not_found");
+
+    // Deleting acme's "shop" leaves beta's and admin's "shop" intact.
+    let acme_del =
+        call_with_token(&srv, ACME_TOKEN, "DELETE", "/v1/profiles/shop", Body::empty()).await;
+    assert_eq!(acme_del.status(), StatusCode::OK);
+    assert_eq!(body(acme_del).await["deleted"], true);
+
+    let acme_after = list_for(ACME_TOKEN).await;
+    assert_eq!(acme_after.len(), 1);
+    assert_eq!(acme_after[0]["name"], "acme_only");
+    assert_eq!(
+        list_for(BETA_TOKEN)
+            .await
+            .iter()
+            .find(|p| p["name"] == "shop")
+            .unwrap()["cookies"],
+        3
+    );
+    assert_eq!(list_for(TOKEN).await[0]["cookies"], 1);
+
+    // Tenant requests with a named profile are accepted/routed (no longer 403 profiles_admin_only)
+    // across jobs, sessions, scrape, map, and crawl.
+    let with_profile = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(with_profile.status(), StatusCode::ACCEPTED);
+
+    let crawl_with_profile = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/crawl",
+        r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25}"#,
+    )
+    .await;
+    assert_eq!(crawl_with_profile.status(), StatusCode::ACCEPTED);
+
+    for (path, payload) in [
+        ("/v1/sessions", r#"{"profile":"shop"}"#),
+        (
+            "/v1/scrape",
+            r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25}"#,
+        ),
+        (
+            "/v1/map",
+            r#"{"url":"https://example.com/","profile":"shop","timeout_ms":25,"include_sitemap":false}"#,
+        ),
+    ] {
+        let resp = call_with_token(&srv, ACME_TOKEN, "POST", path, payload).await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "tenant profile must not be forbidden on {path}"
+        );
+        assert_ne!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "tenant profile payload must be valid on {path}"
+        );
+    }
+
+    srv.shutdown(Duration::ZERO).await.unwrap();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+}
+
+#[tokio::test]
+async fn coordinator_lease_carries_tenant_for_profile_isolation() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }]).to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let coord = HttpServer::coordinator(cfg).unwrap();
+
+    let acme_prof_sub = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(acme_prof_sub.status(), StatusCode::ACCEPTED);
+    let acme_prof_id = body(acme_prof_sub).await["id"].as_str().unwrap().to_string();
+
+    let acme_plain_sub = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(acme_plain_sub.status(), StatusCode::ACCEPTED);
+    let acme_plain_id = body(acme_plain_sub).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let admin_prof_sub = call(
+        &coord,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop"}"#,
+    )
+    .await;
+    assert_eq!(admin_prof_sub.status(), StatusCode::ACCEPTED);
+    let admin_prof_id = body(admin_prof_sub).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Legacy worker without X-Fluxwright-Capabilities: tenant-profiles cannot lease a
+    // non-default tenant's profile job (preventing fallback to the admin namespace), but
+    // still leases plain tenant jobs and admin profile jobs.
+    let old_lease_resp =
+        call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_lease_resp.status(), StatusCode::OK);
+    let old_jobs = body(old_lease_resp).await["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(old_jobs.len(), 2, "{old_jobs:?}");
+    let acme_plain_leased = old_jobs.iter().find(|j| j["id"] == acme_plain_id).unwrap();
+    assert_eq!(acme_plain_leased["tenant"], "acme");
+    let admin_prof_leased = old_jobs.iter().find(|j| j["id"] == admin_prof_id).unwrap();
+    assert!(
+        admin_prof_leased.get("tenant").is_none(),
+        "{admin_prof_leased}"
+    );
+
+    let old_retry = call(&coord, "POST", "/v1/workers/w_old2/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_retry.status(), StatusCode::OK);
+    assert!(body(old_retry).await["jobs"].as_array().unwrap().is_empty());
+
+    // Capable worker with X-Fluxwright-Capabilities: tenant-profiles leases the tenant profile job.
+    let cap_lease_resp = coord
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workers/w_new/lease")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    cluster::CAPABILITIES_HEADER,
+                    cluster::CAP_TENANT_PROFILES,
+                )
+                .body(Body::from(r#"{"max_jobs":3}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap_lease_resp.status(), StatusCode::OK);
+    let cap_jobs = body(cap_lease_resp).await["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(cap_jobs.len(), 1, "{cap_jobs:?}");
+    assert_eq!(cap_jobs[0]["id"], acme_prof_id);
+    assert_eq!(cap_jobs[0]["tenant"], "acme");
+
+    // Sticky affinity pinned to a legacy worker must not stall a subsequent tenant profile job:
+    // capable workers fail over past the incapable pin, and once re-pinned to a capable online
+    // worker, other capable workers continue to honour the sticky pin.
+    let lease_capable = |worker_id: &str| {
+        let router = coord.router();
+        let uri = format!("/v1/workers/{worker_id}/lease");
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(cluster::CAPABILITIES_HEADER, cluster::CAP_TENANT_PROFILES)
+                        .body(Body::from(r#"{"max_jobs":3}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body(resp).await["jobs"].as_array().unwrap().clone()
+        }
+    };
+
+    let aff_plain = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_plain.status(), StatusCode::ACCEPTED);
+    let aff_plain_id = body(aff_plain).await["id"].as_str().unwrap().to_string();
+
+    let pin_old = call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(pin_old.status(), StatusCode::OK);
+    let pin_old_jobs = body(pin_old).await["jobs"].as_array().unwrap().clone();
+    assert_eq!(pin_old_jobs.len(), 1, "{pin_old_jobs:?}");
+    assert_eq!(pin_old_jobs[0]["id"], aff_plain_id);
+
+    let aff_prof = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop","affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_prof.status(), StatusCode::ACCEPTED);
+    let aff_prof_id = body(aff_prof).await["id"].as_str().unwrap().to_string();
+
+    let old_cannot = call(&coord, "POST", "/v1/workers/w_old/lease", r#"{"max_jobs":3}"#).await;
+    assert_eq!(old_cannot.status(), StatusCode::OK);
+    assert!(body(old_cannot).await["jobs"].as_array().unwrap().is_empty());
+
+    let failover_jobs = lease_capable("w_new").await;
+    assert_eq!(failover_jobs.len(), 1, "{failover_jobs:?}");
+    assert_eq!(failover_jobs[0]["id"], aff_prof_id);
+    assert_eq!(failover_jobs[0]["tenant"], "acme");
+
+    let aff_prof_next = call_with_token(
+        &coord,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}],"profile":"shop","affinity_key":"acct-1"}"#,
+    )
+    .await;
+    assert_eq!(aff_prof_next.status(), StatusCode::ACCEPTED);
+    let aff_prof_next_id = body(aff_prof_next).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // w_new2 respects the pin now that online w_new supports tenant profiles.
+    assert!(lease_capable("w_new2").await.is_empty());
+    let pinned_jobs = lease_capable("w_new").await;
+    assert_eq!(pinned_jobs.len(), 1, "{pinned_jobs:?}");
+    assert_eq!(pinned_jobs[0]["id"], aff_prof_next_id);
+    assert_eq!(pinned_jobs[0]["tenant"], "acme");
+
+    coord.shutdown(Duration::ZERO).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn multi_tenant_auth_quotas_rate_limits_and_isolation() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -5247,6 +5729,103 @@ async fn multi_tenant_auth_quotas_rate_limits_and_isolation() {
 
     srv.shutdown(Duration::ZERO).await.unwrap();
     site_task.abort();
+}
+
+/// Live view, its tickets and embeds, and pause/resume reach a job only for the tenant that
+/// submitted it (or the admin); another tenant gets the same 404 as for a missing id.
+#[tokio::test]
+async fn live_routes_are_scoped_to_the_owning_tenant() {
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tenants_path =
+        std::env::temp_dir().join(format!("fluxwright-tenants-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tenants_path,
+        json!([{ "id": "acme", "token": ACME_TOKEN }, { "id": "beta", "token": BETA_TOKEN }])
+            .to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants_file(&tenants_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&tenants_path);
+    let srv = HttpServer::new(idle_engine().await, cfg).unwrap();
+
+    // The engine never starts a browser, so acme's job stays queued and owned by acme.
+    let submitted = call_with_token(
+        &srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        r#"{"steps":[{"action":"title"}]}"#,
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let job: Job = serde_json::from_value(body(submitted).await).unwrap();
+    let id = job.id.to_string();
+
+    let (cdp_addr, _cmds, cdp_task) = spawn_mock_cdp_server().await;
+    let conn = fluxwright_cdp::Connection::connect(&format!("ws://{cdp_addr}"))
+        .await
+        .unwrap();
+    let (pause_tx, _pause_rx) = tokio::sync::watch::channel(false);
+    let guard = srv.inner.live.register_job(
+        id.clone(),
+        conn,
+        "target-1".into(),
+        "https://example.com".into(),
+        now_ms(),
+        pause_tx,
+        Arc::new(Mutex::new(None)),
+    );
+
+    let callers = [
+        ("beta", BETA_TOKEN, false),
+        ("acme", ACME_TOKEN, true),
+        ("admin", TOKEN, true),
+    ];
+    for (who, token, allowed) in callers {
+        let list = body(call_with_token(&srv, token, "GET", "/v1/live", Body::empty()).await).await;
+        let listed = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str());
+        assert_eq!(listed, allowed, "{who}: {list}");
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        for path in [
+            format!("/v1/live/{id}/ticket"),
+            format!("/v1/live/{id}/embed"),
+            format!("/v1/jobs/{id}/pause"),
+            format!("/v1/jobs/{id}/resume"),
+        ] {
+            let status = call_with_token(&srv, token, "POST", &path, Body::empty())
+                .await
+                .status();
+            assert_eq!(status, expected, "{who}: POST {path}");
+        }
+    }
+
+    // The fleet-wide event stream lists every tenant's jobs, so only the admin gets it.
+    assert_eq!(
+        call_with_token(&srv, BETA_TOKEN, "GET", "/v1/events", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&srv, "GET", "/v1/events", Body::empty()).await.status(),
+        StatusCode::OK
+    );
+
+    drop(guard);
+    srv.shutdown(Duration::ZERO).await.unwrap();
+    cdp_task.abort();
 }
 
 #[tokio::test]
@@ -5867,4 +6446,635 @@ async fn cancellation_and_shutdown_audit() {
     .expect("Inner should drop promptly once HttpServer is dropped");
 
     slow_task.abort();
+}
+
+#[test]
+fn otlp_service_name_flag_trims_and_ignores_invalid_names() {
+    let base = || ServerConfig::new(TOKEN.into()).unwrap();
+    assert_eq!(base().otlp_service_name, "fluxwright-server");
+    assert_eq!(
+        base().with_otlp_service_name("  fw-svc  ".into()).otlp_service_name,
+        "fw-svc"
+    );
+    assert_eq!(
+        base().with_otlp_service_name("a".repeat(256)).otlp_service_name.len(),
+        256
+    );
+    for bad in [String::new(), "   ".into(), "a".repeat(257), "fw\nsvc".into()] {
+        assert_eq!(
+            base().with_otlp_service_name(bad.clone()).otlp_service_name,
+            "fluxwright-server",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn otlp_endpoint_flag_validates_and_derives_traces_path() {
+    for (raw, traces_path) in [
+        ("http://127.0.0.1:4318/", "/v1/traces"),
+        ("https://otlp.example.com", "/v1/traces"),
+        ("https://otlp.example.com/base/", "/base/v1/traces"),
+        ("http://127.0.0.1:4318/v1/traces/", "/v1/traces"),
+        ("http://127.0.0.1:4318/otlp?tenant=a", "/otlp/v1/traces?tenant=a"),
+        ("http://[::1]:4318", "/v1/traces"),
+    ] {
+        assert_eq!(otlp::parse_otlp_endpoint(raw).unwrap().1, traces_path, "{raw}");
+        let cfg = ServerConfig::new(TOKEN.into())
+            .unwrap()
+            .with_otlp_endpoint(raw.into())
+            .unwrap();
+        assert_eq!(cfg.otlp_endpoint.as_deref(), Some(raw));
+    }
+    for bad in [
+        "",
+        "127.0.0.1:4318",
+        "grpc://127.0.0.1:4317",
+        "http://user:pw@127.0.0.1:4318",
+        "http://127.0.0.1:4318/a b",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:notaport",
+        "http://[::1",
+        r"http://127.0.0.1:4318\v1",
+    ] {
+        assert!(
+            matches!(
+                ServerConfig::new(TOKEN.into())
+                    .unwrap()
+                    .with_otlp_endpoint(bad.into()),
+                Err(ConfigError::InvalidOtlpEndpoint(_))
+            ),
+            "{bad:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn session_extensions_reject_missing_or_non_directory_extensions_dir() {
+    let missing = std::env::temp_dir().join(format!("fluxwright-ext-missing-{}", Uuid::new_v4()));
+    let file = std::env::temp_dir().join(format!("fluxwright-ext-file-{}", Uuid::new_v4()));
+    std::fs::write(&file, b"not a directory").unwrap();
+    for (dir, message) in [
+        (missing.as_path(), "does not exist"),
+        (file.as_path(), "is not a directory"),
+    ] {
+        let err = sessions::resolve_session_extensions(Some(dir), &["my-ext".into()]).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "extensions_not_configured");
+        assert!(err.message.contains(message), "{}", err.message);
+    }
+    // A session that asks for no extensions never touches the directory.
+    assert!(sessions::resolve_session_extensions(Some(missing.as_path()), &[])
+        .unwrap()
+        .is_empty());
+    let _ = std::fs::remove_file(&file);
+}
+
+/// A job may run EVIDENCE_GRACE past its deadline to record failure evidence, but only once a
+/// page took it: a job still queued at its deadline fails then.
+#[tokio::test]
+async fn evidence_grace_applies_only_once_a_job_started() {
+    use std::sync::atomic::AtomicBool;
+    let deadline = Duration::from_millis(100);
+    let finishes_in_grace = || async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok::<_, fluxwright::Error>(())
+    };
+
+    let queued = AtomicBool::new(false);
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &queued, finishes_in_grace()).await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "a queued job gets no grace");
+
+    let started = AtomicBool::new(true);
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &started, finishes_in_grace()).await;
+    assert!(res.is_ok(), "a started job may finish during the grace");
+
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, Duration::ZERO, &started, finishes_in_grace()).await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "no grace (scrape, map, crawl) ends at the deadline");
+
+    let res = run_with_evidence_grace(tokio::time::Instant::now(), deadline, EVIDENCE_GRACE, &started, async {
+        tokio::time::sleep(deadline + EVIDENCE_GRACE + Duration::from_millis(200)).await;
+        Ok::<_, fluxwright::Error>(())
+    })
+    .await;
+    assert!(matches!(res, Err(fluxwright::Error::JobTimeout)), "but not past it");
+}
+
+#[tokio::test]
+async fn cdp_gateway_and_sessions_reject_fallback_browsers() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    // Mock lightweight CDP browser (like Lightpanda) where Target.createBrowserContext returns -32601.
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_addr = cdp_listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cdp_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = cdp_listener.accept().await else {
+                break;
+            };
+            let tx = seen_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let _ = tx.send(method.to_string());
+                    let reply = match method {
+                        "Browser.getVersion" => json!({
+                            "id": id,
+                            "result": { "product": "Lightpanda/0.1.0", "protocolVersion": "1.3" }
+                        }),
+                        "Target.createBrowserContext" | "Target.disposeBrowserContext" => json!({
+                            "id": id,
+                            "error": { "code": -32601, "message": "unsupported command" }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let profiles_dir = std::env::temp_dir().join(format!("fluxwright-fallback-prof-{}", Uuid::new_v4()));
+    let cdp_url = format!("ws://{cdp_addr}");
+    let engine = BrowserEngine::builder()
+        .connect_over_cdp(cdp_url.clone())
+        .profiles_dir(&profiles_dir)
+        .max_browsers(1)
+        .max_contexts_per_browser(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    engine
+        .profiles()
+        .unwrap()
+        .save(
+            "acct_1",
+            &fluxwright::StorageState {
+                cookies: vec![fluxwright::Cookie {
+                    name: "leak".into(),
+                    value: "1".into(),
+                    domain: "127.0.0.1".into(),
+                    path: "/".into(),
+                    expires: -1.0,
+                    http_only: false,
+                    secure: false,
+                    same_site: "Lax".into(),
+                    partition_key: None,
+                    cross_site_ancestor: None,
+                }],
+                origins: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut cfg = ServerConfig::new(TOKEN.into()).unwrap();
+    cfg.allow_any_url = true;
+    cfg.allow_session_cdp_endpoint = true;
+    let srv = HttpServer::new(engine.clone(), cfg).unwrap();
+
+    // 1. POST /v1/sessions on a fallback-context RemoteCdp pool returns 501 without creating targets or leaking profile cookies.
+    let resp = call(&srv, "POST", "/v1/sessions", r#"{"profile":"acct_1"}"#).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let err_body = body(resp).await;
+    assert_eq!(err_body["error"]["code"], "unsupported_browser");
+
+    // Pool slot must be freed so a second request also gets 501 immediately instead of timing out.
+    let resp2 = call(&srv, "POST", "/v1/sessions", "{}").await;
+    assert_eq!(resp2.status(), StatusCode::NOT_IMPLEMENTED);
+
+    // 2. GET /cdp WebSocket upgrade on a fallback-context RemoteCdp pool returns HTTP 501 before upgrading.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let router = srv.router();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, router).await;
+    });
+
+    let mut ws_req = format!("ws://{http_addr}/cdp").into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    match tokio_tungstenite::connect_async(ws_req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(http_resp)) => {
+            assert_eq!(http_resp.status().as_u16(), 501);
+            let raw = String::from_utf8_lossy(http_resp.body().as_deref().unwrap_or_default());
+            if !raw.is_empty() {
+                assert!(raw.contains("unsupported_browser"), "{raw}");
+            }
+        }
+        other => panic!("expected HTTP 501 rejection on /cdp, got {other:?}"),
+    }
+
+    // 3. BYOB POST /v1/sessions with cdp_endpoint pointing at a fallback browser returns 501 too.
+    let mut byob_cfg = ServerConfig::new(TOKEN.into()).unwrap();
+    byob_cfg.allow_any_url = true;
+    byob_cfg.allow_session_cdp_endpoint = true;
+    let byob_srv = HttpServer::new(idle_engine().await, byob_cfg).unwrap();
+    let byob_resp = call(
+        &byob_srv,
+        "POST",
+        "/v1/sessions",
+        json!({ "cdp_endpoint": cdp_url }).to_string(),
+    )
+    .await;
+    assert_eq!(byob_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let byob_body = body(byob_resp).await;
+    assert_eq!(byob_body["error"]["code"], "unsupported_browser");
+
+    http_task.abort();
+    let _ = engine.shutdown(Duration::from_secs(2)).await;
+    cdp_task.abort();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
+
+    let mut seen = Vec::new();
+    while let Ok(m) = seen_rx.try_recv() {
+        seen.push(m);
+    }
+    assert!(seen.iter().any(|m| m == "Target.createBrowserContext"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|m| m == "Target.createTarget"),
+        "fallback rejection must never create a target: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|m| m == "Storage.setCookies"),
+        "fallback rejection must happen before applying storage_state: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_tenant_and_profile_jobs_reject_fallback_browsers() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    const ACME_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Tiny SPA HTTP fixture so mode="auto" triggers Tier 2 fast-CDP escalation and crawl/map have a valid URL.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{http_port}");
+    let http_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let html = "<!doctype html><title>Shell</title><body><div id='root'></div><script>hydrate()</script></body>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // Mock lightweight CDP browser where Target.createBrowserContext returns -32601.
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_addr = cdp_listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let target_seq = Arc::new(AtomicU64::new(0));
+    let cdp_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = cdp_listener.accept().await else {
+                break;
+            };
+            let tx = seen_tx.clone();
+            let seq = Arc::clone(&target_seq);
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let _ = tx.send(method.to_string());
+                    let reply = match method {
+                        "Browser.getVersion" => json!({
+                            "id": id,
+                            "result": { "product": "Lightpanda/0.1.0", "protocolVersion": "1.3" }
+                        }),
+                        "Target.createBrowserContext" | "Target.disposeBrowserContext" => json!({
+                            "id": id,
+                            "error": { "code": -32601, "message": "unsupported command" }
+                        }),
+                        "Target.createTarget" => {
+                            let n = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let tid = format!("T-FB-{n}");
+                            let sid = format!("S-FB-{n}");
+                            let ev = json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": sid,
+                                    "waitingForDebugger": false,
+                                    "targetInfo": {
+                                        "targetId": tid,
+                                        "type": "page",
+                                        "url": "about:blank"
+                                    }
+                                }
+                            });
+                            if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                break;
+                            }
+                            json!({ "id": id, "result": { "targetId": tid } })
+                        }
+                        "Runtime.evaluate" => json!({
+                            "id": id,
+                            "result": { "result": { "type": "string", "value": "ok" } }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let profiles_dir =
+        std::env::temp_dir().join(format!("fluxwright-vir63-prof-{}", Uuid::new_v4()));
+    let cdp_url = format!("ws://{cdp_addr}");
+    let engine = BrowserEngine::builder()
+        .connect_over_cdp(cdp_url.clone())
+        .profiles_dir(&profiles_dir)
+        .max_browsers(1)
+        .max_contexts_per_browser(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .await
+        .unwrap();
+    let sample_state = fluxwright::StorageState {
+        cookies: vec![fluxwright::Cookie {
+            name: "leak".into(),
+            value: "1".into(),
+            domain: "127.0.0.1".into(),
+            path: "/".into(),
+            expires: -1.0,
+            http_only: false,
+            secure: false,
+            same_site: "Lax".into(),
+            partition_key: None,
+            cross_site_ancestor: None,
+        }],
+        origins: Vec::new(),
+    };
+    engine
+        .profiles()
+        .unwrap()
+        .save_in(Some("acme"), "acct_1", &sample_state)
+        .unwrap();
+    engine
+        .profiles()
+        .unwrap()
+        .save("root_prof", &sample_state)
+        .unwrap();
+
+    // 1. Multi-tenant server on a fallback RemoteCdp pool (+ fallback fast-CDP endpoint) rejects
+    // /v1/scrape, /v1/map, /v1/jobs, and /v1/crawl for both tenant and admin tokens without
+    // creating targets or applying profile cookies.
+    let mut mt_cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants(vec![TenantConfig {
+            id: "acme".into(),
+            token: ACME_TOKEN.into(),
+            max_concurrent_jobs: None,
+            rate_limit_per_min: None,
+        }])
+        .unwrap()
+        .with_fast_cdp_endpoint(cdp_url.clone())
+        .unwrap();
+    mt_cfg.allow_any_url = true;
+    let mt_srv = HttpServer::new(engine.clone(), mt_cfg).unwrap();
+
+    // /v1/scrape (mode=auto escalates past SPA shell, skips fallback fast-CDP, then main pool rejects 501).
+    let scrape_tenant = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/scrape",
+        json!({ "url": format!("{base}/"), "mode": "auto" }).to_string(),
+    )
+    .await;
+    assert_eq!(scrape_tenant.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(scrape_tenant).await["error"]["code"], "unsupported_browser");
+
+    // Admin token shares the same multi-tenant pool, so it must also require isolated contexts.
+    let scrape_admin = call(
+        &mt_srv,
+        "POST",
+        "/v1/scrape",
+        json!({ "url": format!("{base}/"), "mode": "browser" }).to_string(),
+    )
+    .await;
+    assert_eq!(scrape_admin.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(scrape_admin).await["error"]["code"], "unsupported_browser");
+
+    // /v1/map returns 501 unsupported_browser too.
+    let map_resp = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/map",
+        json!({ "url": format!("{base}/"), "mode": "browser" }).to_string(),
+    )
+    .await;
+    assert_eq!(map_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(map_resp).await["error"]["code"], "unsupported_browser");
+
+    // /v1/jobs with tenant profile fails cleanly without retrying or setting cookies.
+    let job_submit = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/jobs",
+        json!({
+            "profile": "acct_1",
+            "steps": [{ "action": "evaluate", "expression": "'ok'" }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(job_submit.status(), StatusCode::ACCEPTED);
+    let job_id = body(job_submit).await["id"].as_str().unwrap().to_string();
+    let mut final_job = Value::Null;
+    for _ in 0..80 {
+        let poll = call_with_token(
+            &mt_srv,
+            ACME_TOKEN,
+            "GET",
+            &format!("/v1/jobs/{job_id}"),
+            Body::empty(),
+        )
+        .await;
+        let snap = body(poll).await;
+        if snap["status"] == "failed" || snap["status"] == "succeeded" {
+            final_job = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_job["status"], "failed", "{final_job}");
+    assert!(
+        final_job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("isolated browser contexts"),
+        "{final_job}"
+    );
+
+    // /v1/crawl in browser mode records page failure without creating targets.
+    let crawl_start = call_with_token(
+        &mt_srv,
+        ACME_TOKEN,
+        "POST",
+        "/v1/crawl",
+        json!({
+            "url": format!("{base}/"),
+            "mode": "browser",
+            "max_pages": 1
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(crawl_start.status(), StatusCode::ACCEPTED);
+    let crawl_id = body(crawl_start).await["id"].as_str().unwrap().to_string();
+    let mut final_crawl = Value::Null;
+    for _ in 0..80 {
+        let poll = call_with_token(
+            &mt_srv,
+            ACME_TOKEN,
+            "GET",
+            &format!("/v1/crawl/{crawl_id}"),
+            Body::empty(),
+        )
+        .await;
+        let snap = body(poll).await;
+        if snap["status"] == "completed" || snap["status"] == "failed" {
+            final_crawl = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_crawl["failed"], 1, "{final_crawl}");
+    assert!(
+        final_crawl["pages"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("isolated browser contexts"),
+        "{final_crawl}"
+    );
+
+    // 2. Multi-tenant coordinator marks leased jobs (including admin jobs) require_isolated_context=true.
+    let coord_cfg = ServerConfig::new(TOKEN.into())
+        .unwrap()
+        .with_tenants(vec![TenantConfig {
+            id: "acme".into(),
+            token: ACME_TOKEN.into(),
+            max_concurrent_jobs: None,
+            rate_limit_per_min: None,
+        }])
+        .unwrap();
+    let coord = HttpServer::coordinator(coord_cfg).unwrap();
+    let sub_admin = call(
+        &coord,
+        "POST",
+        "/v1/jobs",
+        json!({ "steps": [{ "action": "evaluate", "expression": "'ok'" }] }).to_string(),
+    )
+    .await;
+    assert_eq!(sub_admin.status(), StatusCode::ACCEPTED);
+    let lease_resp = call(
+        &coord,
+        "POST",
+        "/v1/workers/w1/lease",
+        json!({ "max_jobs": 1 }).to_string(),
+    )
+    .await;
+    assert_eq!(lease_resp.status(), StatusCode::OK);
+    let leased = body(lease_resp).await;
+    assert_eq!(leased["jobs"][0]["require_isolated_context"], true, "{leased}");
+
+    // 3. Single-tenant server on fallback RemoteCdp rejects profile-backed requests (501) without
+    // leaking profile cookies, while still allowing stateless single-tenant jobs.
+    let mut st_cfg = ServerConfig::new(TOKEN.into()).unwrap();
+    st_cfg.allow_any_url = true;
+    let st_srv = HttpServer::new(engine.clone(), st_cfg).unwrap();
+
+    let prof_scrape = call(
+        &st_srv,
+        "POST",
+        "/v1/scrape",
+        json!({
+            "url": format!("{base}/"),
+            "mode": "browser",
+            "profile": "root_prof"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(prof_scrape.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body(prof_scrape).await["error"]["code"], "unsupported_browser");
+
+    // Verify none of the rejected multi-tenant / profile calls created targets or set cookies.
+    let mut rejected_seen = Vec::new();
+    while let Ok(m) = seen_rx.try_recv() {
+        rejected_seen.push(m);
+    }
+    assert!(
+        rejected_seen.iter().any(|m| m == "Target.createBrowserContext"),
+        "{rejected_seen:?}"
+    );
+    assert!(
+        !rejected_seen.iter().any(|m| m == "Target.createTarget"),
+        "rejected fallback jobs must not create targets: {rejected_seen:?}"
+    );
+    assert!(
+        !rejected_seen.iter().any(|m| m == "Storage.setCookies"),
+        "rejected fallback jobs must not apply profile cookies: {rejected_seen:?}"
+    );
+
+    // Stateless single-tenant job on the fallback pool still works.
+    let ok_submit = call(
+        &st_srv,
+        "POST",
+        "/v1/jobs",
+        json!({ "steps": [{ "action": "evaluate", "expression": "'ok'" }] }).to_string(),
+    )
+    .await;
+    assert_eq!(ok_submit.status(), StatusCode::ACCEPTED);
+    let ok_id = body(ok_submit).await["id"].as_str().unwrap().to_string();
+    let mut ok_job = Value::Null;
+    for _ in 0..80 {
+        let poll = call(&st_srv, "GET", &format!("/v1/jobs/{ok_id}"), Body::empty()).await;
+        let snap = body(poll).await;
+        if snap["status"] == "succeeded" || snap["status"] == "failed" {
+            ok_job = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ok_job["status"], "succeeded", "{ok_job}");
+    assert_eq!(ok_job["results"][0], "ok");
+
+    mt_srv.shutdown(Duration::from_secs(2)).await.unwrap();
+    st_srv.shutdown(Duration::from_secs(2)).await.unwrap();
+    coord.shutdown(Duration::ZERO).await.unwrap();
+    let _ = engine.shutdown(Duration::from_secs(2)).await;
+    cdp_task.abort();
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(&profiles_dir);
 }

@@ -1100,9 +1100,10 @@ fn shot_options(
             Some(match ext.as_str() {
                 "png" => "png",
                 "jpg" | "jpeg" => "jpeg",
+                "webp" => "webp",
                 _ => {
                     return Err(PyValueError::new_err(format!(
-                        "screenshot: {}: only .png, .jpg and .jpeg are supported",
+                        "screenshot: {}: only .png, .jpg, .jpeg and .webp are supported",
                         p.display()
                     )))
                 }
@@ -1113,10 +1114,11 @@ fn shot_options(
     let format = match kind {
         None | Some("png") => fluxwright::ImageFormat::Png,
         Some("jpeg") => fluxwright::ImageFormat::Jpeg,
-        Some(k) => return Err(PyValueError::new_err(format!("screenshot: type {k:?} is not png or jpeg"))),
+        Some("webp") => fluxwright::ImageFormat::Webp,
+        Some(k) => return Err(PyValueError::new_err(format!("screenshot: type {k:?} is not png, jpeg or webp"))),
     };
     if format == fluxwright::ImageFormat::Png && quality.is_some() {
-        return Err(PyValueError::new_err("screenshot: quality is for JPEG only"));
+        return Err(PyValueError::new_err("screenshot: quality is for JPEG and WebP only"));
     }
     let animations = match animations {
         None => None,
@@ -2676,7 +2678,7 @@ impl Page {
         })
     }
 
-    /// PNG or JPEG bytes; with `path`, also written there (its extension picks the type when
+    /// PNG, JPEG or WebP bytes; with `path`, also written there (its extension picks the type when
     /// `type` is not given). `clip` is `{x, y, width, height}` relative to the viewport, or to
     /// the page with `full_page`.
     #[pyo3(signature = (*, path=None, full_page=None, r#type=None, quality=None, clip=None, omit_background=None,
@@ -3894,7 +3896,7 @@ impl Locator {
         run_in(py, &self.lease, timeout, move |p| Box::pin(async move { p.is_editable(&sel).await }))
     }
 
-    /// PNG or JPEG of the element, once it is visible and still; with `path`, also written
+    /// PNG, JPEG or WebP of the element, once it is visible and still; with `path`, also written
     /// there (its extension picks the type when `type` is not given).
     #[pyo3(signature = (*, path=None, r#type=None, quality=None, omit_background=None,
         annotate=None, mask=None, mask_color=None, animations=None, caret=None, timeout=None))]

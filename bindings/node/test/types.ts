@@ -10,6 +10,7 @@ import fluxwright, {
   type ManagedSession,
   type MapResponse,
   type PageAssertions,
+  type PollAssertions,
   type RecordVideoOptions,
   type ScrapeResponse,
   type StorageState,
@@ -47,6 +48,8 @@ export async function typed(): Promise<void> {
   const wrong: string = await page.evaluate(() => 1)
   const png: Buffer = await page.screenshot({ fullPage: true })
   const jpeg: Buffer = await page.screenshot({ type: 'jpeg', quality: 80, clip: { x: 0, y: 0, width: 10, height: 10 } })
+  const webp: Buffer = await page.screenshot({ type: 'webp', quality: 80 })
+  const webpEl: Buffer = await page.locator('p').screenshot({ type: 'webp', quality: 80 })
   const pdf: Buffer = await page.pdf({ format: 'A4', margin: { top: '1cm', left: 20 }, printBackground: true, path: 'p.pdf' })
   const snap = await page.ariaSnapshot()
   const snapInteractive = await page.ariaSnapshot({ interactiveOnly: true, compact: true, maxDepth: 4, maxNodes: 500, diff: true })
@@ -78,10 +81,10 @@ export async function typed(): Promise<void> {
   await page.screenshot({ mask: [123] })
   const md1: string = await page.markdown()
   const md2: string = await page.markdown({ selector: 'main', mainContentOnly: true, includeLinks: false, includeImages: true })
-  // @ts-expect-error webp is not a screenshot type
-  await page.screenshot({ type: 'webp' })
+  // @ts-expect-error gif is not a screenshot type
+  await page.screenshot({ type: 'gif' })
   await fluxwright.chromium.launch()
-  void [title, sum, upper, expression, wrong, png, jpeg, somShot, locMaskedShot, pdf, snapCheck, md1, md2]
+  void [title, sum, upper, expression, wrong, png, jpeg, webp, webpEl, somShot, locMaskedShot, pdf, snapCheck, md1, md2]
 
   const state: StorageState = await page.storageState({ path: 'state.json' })
   await browser.newPage({ storageState: state, locale: 'de-DE', colorScheme: 'dark', permissions: ['geolocation'] })
@@ -330,6 +333,19 @@ export async function typed(): Promise<void> {
   await expect.soft(page).toHaveTitle('Home')
   await expect.soft(item).toBeVisible()
   await softExpect.soft(page).toHaveURL(/example\.com/)
+  const polled: PollAssertions<number> = expect.poll(async () => 200, { timeout: 1_000, intervals: [50, 100], message: 'status' })
+  await polled.toBe(200)
+  await polled.not.toBeGreaterThan(500)
+  await expect.soft.poll(() => 'ok').toEqual('ok')
+  await softExpect.poll(() => [1, 2]).toContain(2)
+  await expect.poll(() => ({ a: { b: 1 } })).toHaveProperty('a.b', 1)
+  await expect.poll(() => ({ a: { b: 1 } })).toHaveProperty(['a', 'b'])
+  await expect.poll(() => () => { throw new Error('boom') }).toThrow(/boom/)
+  await expect.poll(() => () => { throw new TypeError('bad') }).toThrow(TypeError)
+  // @ts-expect-error toBe takes the polled value's type
+  await expect.poll(() => 200).toBe('200')
+  // @ts-expect-error intervals are numbers of ms
+  expect.poll(() => 1, { intervals: ['100'] })
   // @ts-expect-error toBeVisible is only on LocatorAssertions, not PageAssertions
   await expect(page).toBeVisible()
   // @ts-expect-error toHaveURL is only on PageAssertions, not LocatorAssertions
@@ -395,6 +411,8 @@ export function typedRunner(): void {
     use: { baseURL: 'https://example.com', screenshot: 'only-on-failure' },
   })
   void cfg
+  const junitCfg = defineConfig({ reporter: ['list', ['junit', { outputFile: 'results/junit.xml' }]] })
+  void junitCfg
 
   test.use({
     baseURL: 'https://example.com',
@@ -430,6 +448,9 @@ export function typedRunner(): void {
       runnerExpect.soft(1 + 1).toBe(2)
       runnerExpect(1 + 1).toBe(2)
       runnerExpect(['a', 'b']).toContain('a')
+      await runnerExpect.poll(async () => page.url()).toMatch(/example/)
+      await runnerExpect.soft.poll(() => ['a']).toHaveLength(1)
+      await runnerExpect.configure({ timeout: 500 }).poll(() => 1).not.toBe(2)
       await runnerExpect.configure({ timeout: 500 })(page).toHaveURL(/example/)
       // @ts-expect-error toBeVisible is only on LocatorAssertions, not PageAssertions
       await runnerExpect(page).toBeVisible()
@@ -445,6 +466,54 @@ export function typedRunner(): void {
 
   test.describe.only('only suite', () => {})
   test.describe.skip('skipped suite', () => {})
+
+  // test.extend(): custom fixtures keep built-in autocomplete and add the new ones.
+  const todoTest = test.extend<{ todo: { title: string }; apiURL: string }>({
+    apiURL: 'https://api.example.com',
+    todo: async ({ page, apiURL }, use, info: TestInfo) => {
+      await page.goto(apiURL)
+      await use({ title: info.title })
+    },
+  })
+  todoTest.beforeEach(async ({ todo, context }) => {
+    void [todo.title, context.pages()]
+  })
+  todoTest('uses custom fixtures', async ({ todo, page, baseURL, apiURL }) => {
+    const title: string = todo.title
+    void [title, baseURL, apiURL]
+    await page.goto('/')
+  })
+  todoTest.only('focused custom test', async ({ todo }) => {
+    void todo
+  })
+  const countTest = todoTest.extend<{ count: number }>({
+    count: [
+      async ({ todo }, use) => {
+        await use(todo.title.length)
+      },
+      { scope: 'test' },
+    ],
+  })
+  countTest('chained fixtures', async ({ count, todo, browser }) => {
+    const n: number = count
+    void [n, todo.title, browser]
+  })
+  const navigatedTest = test.extend({
+    page: async ({ page }, use) => {
+      await page.goto('/')
+      await use(page)
+    },
+  })
+  navigatedTest('built-in override', async ({ page, context }) => {
+    await page.goto('/next')
+    void context
+  })
+  // @ts-expect-error use() must receive the declared fixture type
+  test.extend<{ n: number }>({ n: async ({}, use) => use('not a number') })
+  // @ts-expect-error worker-scoped fixtures are not supported
+  test.extend<{ w: number }>({ w: [async ({}, use) => use(1), { scope: 'worker' }] })
+  // @ts-expect-error unknown fixture name
+  todoTest('unknown fixture', async ({ nope }) => void nope)
 
   const fx: FluxwrightFixtures = createFluxwrightFixtures({ maxBrowsers: 2, baseURL: 'https://example.com' })
   void fx.vitest

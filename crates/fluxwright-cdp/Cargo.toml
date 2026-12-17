@@ -16,6 +16,7 @@ readme = "../../README.md"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 rustls.workspace = true
+tokio-rustls.workspace = true
 webpki-roots.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -28,7 +29,7 @@ base64.workspace = true
 sysinfo.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

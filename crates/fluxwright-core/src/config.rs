@@ -219,10 +219,14 @@ pub struct JobOptions {
     pub record_video: Option<RecordVideoOptions>,
     /// Named persistent profile (loads `storageState` on acquire, saves on clean completion).
     pub profile: Option<String>,
+    /// Optional namespace isolating named profiles on disk (for example a tenant ID).
+    pub profile_namespace: Option<String>,
     /// Persist updated `storageState` back to `profile` on clean completion (default `true`).
     pub persist_profile: bool,
     /// Sticky session affinity key for `EngineConfig::proxy_pool`.
     pub proxy_session: Option<String>,
+    /// Reject browsers that fall back to a shared default context (no `Target.createBrowserContext`).
+    pub require_isolated_context: bool,
 }
 
 impl Default for JobOptions {
@@ -247,8 +251,10 @@ impl Default for JobOptions {
             record_har: None,
             record_video: None,
             profile: None,
+            profile_namespace: None,
             persist_profile: true,
             proxy_session: None,
+            require_isolated_context: false,
         }
     }
 }
@@ -402,6 +408,11 @@ impl JobOptions {
         self
     }
 
+    pub fn profile_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.profile_namespace = Some(namespace.into());
+        self
+    }
+
     pub fn persist_profile(mut self, persist: bool) -> Self {
         self.persist_profile = persist;
         self
@@ -409,6 +420,13 @@ impl JobOptions {
 
     pub fn proxy_session(mut self, session: impl Into<String>) -> Self {
         self.proxy_session = Some(session.into());
+        self
+    }
+
+    /// Fails with [`crate::Error::IsolatedContextUnsupported`] if the browser falls back to its
+    /// shared default context instead of creating an isolated browser context.
+    pub fn require_isolated_context(mut self, require: bool) -> Self {
+        self.require_isolated_context = require;
         self
     }
 }

@@ -9,11 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::Html;
 use futures_util::stream::Stream;
 
-use crate::Inner;
+use crate::tenants::TenantIdentity;
+use crate::{ApiError, Inner};
 
 /// Serves the standalone HTML/CSS/JS fleet dashboard.
 pub async fn dashboard_html() -> Html<&'static str> {
@@ -25,7 +27,16 @@ pub async fn dashboard_html() -> Html<&'static str> {
 /// that never ended kept `fluxwright serve` from exiting while a dashboard was open.
 pub(crate) async fn dashboard_events(
     State(inner): State<Arc<Inner>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    tenant: TenantIdentity,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // The snapshot lists every tenant's jobs and sessions.
+    if !tenant.is_admin {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "endpoint not found",
+        ));
+    }
     let stream = futures_util::stream::unfold((inner, true), |(inner, first)| async move {
         // The wait comes first, so each snapshot is fresh when it is sent.
         if !first {
@@ -42,7 +53,7 @@ pub(crate) async fn dashboard_events(
         ))
     });
 
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>

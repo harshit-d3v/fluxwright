@@ -26,7 +26,7 @@ Fluxwright is an Apache-2.0 3-tier hybrid browser fleet engine written in Rust (
 - **Capture & AI Extraction:** `screenshot` (PNG/JPEG/WebP, `fullPage`, `clip`, `omitBackground`, `mask`, `annotations`, Set-of-Marks `annotate: true`), `locator.screenshot`, `pdf` (A4/margin/printBackground), `ariaSnapshot` / `snapshot({ diff: true })` with `@eN@rK` revision guardrails, `markdown()`
 
 ### Built-in End-to-End Testing (`v0.10.0+`)
-- **Web-first Assertions:** `expect(page | locator)` with auto-retrying matchers (`toBeVisible`, `toHaveText`, `toContainText`, `toHaveValue`, `toHaveAttribute`, `toHaveClass`, `toHaveCount`, `toHaveTitle`, `toHaveURL`, `.not`, `expect.soft`, `expect.configure`) across Rust, Node, and Python.
+- **Web-first Assertions:** `expect(page | locator)` with auto-retrying matchers (`toBeVisible`, `toHaveText`, `toContainText`, `toHaveValue`, `toHaveAttribute`, `toHaveClass`, `toHaveCount`, `toHaveTitle`, `toHaveURL`, `.not`, `expect.soft`, `expect.configure`) across Rust, Node, and Python, plus `expect.poll(fn)` (Rust `expect_poll`) to retry any sync or async function until a matcher passes.
 - **Tracing & Media:** `context.tracing` (`start`, `startChunk`, `stopChunk`, `stop`) writing Playwright Trace Viewer-compatible `.zip` archives (`npx playwright show-trace trace.zip`), per-page `recordVideo` + `page.video()` (WebM via `ffmpeg` or pure-Rust MJPEG-in-AVI fallback), and visual regression `expect(...).toHaveScreenshot()` with animation freezing and `FLUXWRIGHT_UPDATE_SNAPSHOTS=1`.
 - **Runners:** Node `fluxwright/test` + `fluxwright-test` CLI (`--workers`, `--shard`, `--retries`, `--grep`, HTML/JSON/list reporters, `createFluxwrightFixtures` for `node:test`/Vitest) and auto-loaded `pytest` plugin (`pytest11`).
 

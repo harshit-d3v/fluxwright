@@ -313,6 +313,7 @@ mod tests {
                 browser_reuse_rate: 0.75,
                 crash_count: 0,
                 recycle_count: 1,
+                job_retry_count: 0,
                 engine_rss_bytes: 52_428_800,
                 browser_tree_rss_bytes: 314_572_800,
                 memory_per_job_bytes_estimate: 157_286_400,

@@ -2,24 +2,30 @@ import type {
   Browser,
   BrowserContext,
   ExpectOptions,
+  ExpectPoll,
   LaunchOptions,
   Locator,
   LocatorAssertions,
   NewPageOptions,
   Page,
   PageAssertions,
+  PollAssertions,
+  PollOptions,
 } from './addon'
 
 export type {
   Browser,
   BrowserContext,
   ExpectOptions,
+  ExpectPoll,
   LaunchOptions,
   Locator,
   LocatorAssertions,
   NewPageOptions,
   Page,
   PageAssertions,
+  PollAssertions,
+  PollOptions,
 }
 
 export type ScreenshotMode = 'off' | 'on' | 'only-on-failure'
@@ -73,8 +79,26 @@ export interface TestInfo {
   ): Promise<void>
 }
 
-export type TestFn = (fixtures: TestFixtures, testInfo: TestInfo) => unknown
+export type TestFn<F = TestFixtures> = (fixtures: F, testInfo: TestInfo) => unknown
 export type SuiteHookFn = (fixtures: { browser: Browser | null }) => unknown
+
+type KeyValue = { [key: string]: any }
+
+/** Only test-scoped fixtures are supported; `scope: 'worker'` throws. */
+export interface FixtureOptions {
+  scope?: 'test'
+}
+
+/** `async ({ page, ...deps }, use, testInfo) => { setup; await use(value); teardown }` */
+export type TestFixture<R, Args> = (fixtures: Args, use: (value: R) => Promise<void>, testInfo: TestInfo) => unknown
+/** A fixture function, or a plain (non-function) value. */
+export type TestFixtureValue<R, Args> = Exclude<R, Function> | TestFixture<R, Args>
+
+export type Fixtures<T extends KeyValue = {}, PT extends KeyValue = {}> = {
+  [K in keyof PT]?: TestFixtureValue<PT[K], T & PT> | [TestFixtureValue<PT[K], T & PT>, FixtureOptions]
+} & {
+  [K in keyof T]?: TestFixtureValue<T[K], T & PT> | [TestFixtureValue<T[K], T & PT>, FixtureOptions]
+}
 
 export interface DescribeFn {
   (title: string, fn: () => void): void
@@ -82,19 +106,22 @@ export interface DescribeFn {
   skip(title: string, fn: () => void): void
 }
 
-export interface TestType {
-  (title: string, fn: TestFn): void
-  only(title: string, fn: TestFn): void
-  skip(title: string, fn?: TestFn): void
+export interface TestType<F extends KeyValue = TestFixtures> {
+  (title: string, fn: TestFn<F>): void
+  only(title: string, fn: TestFn<F>): void
+  skip(title: string, fn?: TestFn<F>): void
   skip(condition?: boolean, reason?: string): void
   describe: DescribeFn
-  beforeEach(fn: TestFn): void
-  afterEach(fn: TestFn): void
+  beforeEach(fn: TestFn<F>): void
+  afterEach(fn: TestFn<F>): void
   beforeAll(fn: SuiteHookFn): void
   afterAll(fn: SuiteHookFn): void
   use(options: TestUseOptions): void
   info(): TestInfo
   readonly expect: Expect
+  /** New test function with extra (or overridden) test-scoped fixtures. */
+  extend(fixtures: Fixtures<{}, F>): TestType<F>
+  extend<T extends KeyValue>(fixtures: Fixtures<T, F>): TestType<F & T>
 }
 
 export interface ValueAssertions<T> {
@@ -123,9 +150,13 @@ export interface Expect {
   (page: Page): PageAssertions
   (locator: Locator): LocatorAssertions
   <T>(actual: T): ValueAssertions<T>
-  soft(page: Page): PageAssertions
-  soft(locator: Locator): LocatorAssertions
-  soft<T>(actual: T): ValueAssertions<T>
+  readonly soft: {
+    (page: Page): PageAssertions
+    (locator: Locator): LocatorAssertions
+    <T>(actual: T): ValueAssertions<T>
+    poll: ExpectPoll
+  }
+  poll: ExpectPoll
   configure(options: ExpectOptions): Expect
 }
 
@@ -175,6 +206,13 @@ export interface FluxwrightFixtures {
   getLaunchCount(): number
 }
 
+export type ReporterName = 'list' | 'html' | 'json' | 'junit'
+
+export interface ReporterOptions {
+  /** JUnit XML destination for the `junit` reporter, relative to the config file. */
+  outputFile?: string
+}
+
 export interface FluxwrightTestConfig {
   testDir?: string
   workers?: number
@@ -182,7 +220,8 @@ export interface FluxwrightTestConfig {
   timeout?: number
   outputDir?: string
   reportDir?: string
-  reporter?: Array<'list' | 'html' | 'json'> | string
+  /** Reporter names, or Playwright-style `['junit', { outputFile }]` entries. */
+  reporter?: Array<ReporterName | [ReporterName, ReporterOptions?]> | string
   use?: TestUseOptions
 }
 

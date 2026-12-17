@@ -1,12 +1,11 @@
 //! Async HTTP/1.1 + HTTPS client for `APIRequestContext` and `route.fetch()`, sharing cookies with the browser context.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::ClientConfig;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -240,8 +239,18 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
+/// Whether `target` starts with `scheme://`. Containing `://` is not enough: a relative URL
+/// such as `/login?next=https://app/` carries one in its query.
+fn has_scheme(target: &str) -> bool {
+    target.split_once("://").is_some_and(|(scheme, _)| {
+        let mut chars = scheme.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 pub(crate) fn resolve_url(base_url: Option<&str>, target: &str) -> Result<String> {
-    if target.contains("://") {
+    if has_scheme(target) {
         return Ok(ParsedUrl::parse(target)?.canonical());
     }
     let base_raw = base_url.ok_or_else(|| {
@@ -335,147 +344,40 @@ fn tls_client_config() -> &'static Arc<ClientConfig> {
 
 enum HttpStream {
     Plain(TcpStream),
-    Tls(AsyncTlsStream),
-}
-
-struct AsyncTlsStream {
-    stream: TcpStream,
-    tls: ClientConnection,
-    /// Ciphertext read from the socket that rustls has not taken yet: it takes no more while
-    /// it holds plaintext the caller has not read.
-    pending: Vec<u8>,
-}
-
-impl AsyncTlsStream {
-    async fn connect_on(stream: TcpStream, host: &str) -> Result<Self> {
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| Error::Other(format!("invalid TLS server name `{host}`")))?;
-        let tls = ClientConnection::new(tls_client_config().clone(), server_name)
-            .map_err(|e| Error::Other(format!("TLS init failed for `{host}`: {e}")))?;
-        let mut conn = Self {
-            stream,
-            tls,
-            pending: Vec::new(),
-        };
-        conn.handshake().await?;
-        Ok(conn)
-    }
-
-    async fn flush_tls(&mut self) -> Result<()> {
-        while self.tls.wants_write() {
-            let mut buf = Vec::new();
-            let n = self.tls.write_tls(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            self.stream.write_all(&buf).await?;
-        }
-        Ok(())
-    }
-
-    /// Feeds rustls ciphertext: what is left from the last step, else a socket read. Returns 0
-    /// at EOF. Feeding the whole read regardless failed large HTTPS bodies with "received
-    /// plaintext buffer full" once a decrypted record was waiting to be read.
-    async fn read_tls_step(&mut self) -> Result<usize> {
-        if self.pending.is_empty() {
-            let mut buf = [0u8; 16 * 1024];
-            let n = self.stream.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(0);
-            }
-            self.pending.extend_from_slice(&buf[..n]);
-        }
-        let fed = self.pending.len();
-        let mut cursor = std::io::Cursor::new(&self.pending[..]);
-        while (cursor.position() as usize) < fed && self.tls.wants_read() {
-            let m = self.tls.read_tls(&mut cursor)?;
-            self.tls
-                .process_new_packets()
-                .map_err(|e| Error::Other(format!("TLS error: {e}")))?;
-            if m == 0 {
-                break;
-            }
-        }
-        let used = cursor.position() as usize;
-        self.pending.drain(..used);
-        if used == 0 && !self.tls.wants_read() && !self.tls.wants_write() {
-            // close_notify: rustls takes no more input, so report EOF instead of spinning.
-            return Ok(0);
-        }
-        Ok(fed)
-    }
-
-    async fn handshake(&mut self) -> Result<()> {
-        while self.tls.is_handshaking() {
-            self.flush_tls().await?;
-            if self.tls.is_handshaking() {
-                let n = self.read_tls_step().await?;
-                self.flush_tls().await?;
-                if n == 0 && self.tls.is_handshaking() {
-                    return Err(Error::Other("TLS connection closed during handshake".into()));
-                }
-            }
-        }
-        self.flush_tls().await?;
-        Ok(())
-    }
-
-    async fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
-        while !data.is_empty() {
-            let n = self.tls.writer().write(data)?;
-            if n == 0 {
-                self.flush_tls().await?;
-                continue;
-            }
-            data = &data[n..];
-            self.flush_tls().await?;
-        }
-        Ok(())
-    }
-
-    async fn read(&mut self, out: &mut [u8]) -> Result<usize> {
-        loop {
-            match self.tls.reader().read(out) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let n = self.read_tls_step().await?;
-                    self.flush_tls().await?;
-                    if n == 0 {
-                        // Server closed TCP without close_notify; return 0 and let HTTP framing verify completeness.
-                        return match self.tls.reader().read(out) {
-                            Ok(m) => Ok(m),
-                            Err(err)
-                                if matches!(
-                                    err.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::UnexpectedEof
-                                ) =>
-                            {
-                                Ok(0)
-                            }
-                            Err(err) => Err(err.into()),
-                        };
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl HttpStream {
+    /// TLS over `tcp` (direct, or a proxy's CONNECT tunnel) to `host`.
+    async fn tls(tcp: TcpStream, host: &str) -> Result<Self> {
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| Error::Other(format!("invalid TLS server name `{host}`")))?;
+        let tls = tokio_rustls::TlsConnector::from(tls_client_config().clone())
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| Error::Other(format!("TLS handshake failed for `{host}`: {e}")))?;
+        Ok(HttpStream::Tls(Box::new(tls)))
+    }
+
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
         match self {
             HttpStream::Plain(s) => Ok(s.write_all(data).await?),
-            HttpStream::Tls(s) => s.write_all(data).await,
+            HttpStream::Tls(s) => {
+                s.write_all(data).await?;
+                Ok(s.flush().await?)
+            }
         }
     }
 
     async fn read(&mut self, out: &mut [u8]) -> Result<usize> {
         match self {
             HttpStream::Plain(s) => Ok(s.read(out).await?),
-            HttpStream::Tls(s) => s.read(out).await,
+            HttpStream::Tls(s) => match s.read(out).await {
+                // A server closing TCP without close_notify: report EOF and let the HTTP
+                // framing check the body is complete.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+                other => Ok(other?),
+            },
         }
     }
 }
@@ -745,8 +647,13 @@ async fn read_http_response(
     });
     if is_chunked {
         loop {
-            if let Some(decoded) = try_decode_chunked_complete(&leftover) {
-                return Ok((status, status_text, headers, decoded?));
+            // Decode only when the buffer can end with the terminator (`0\r\n\r\n`, or trailers
+            // and a blank line): decoding from the start after every 8 KiB read made a large
+            // body quadratic.
+            if leftover.ends_with(b"\r\n\r\n") {
+                if let Some(decoded) = try_decode_chunked_complete(&leftover) {
+                    return Ok((status, status_text, headers, decoded?));
+                }
             }
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
@@ -851,7 +758,7 @@ async fn open_and_send_hop(
                     "proxy CONNECT failed: {code} {reason}"
                 )));
             }
-            HttpStream::Tls(AsyncTlsStream::connect_on(tcp, &target_host).await?)
+            HttpStream::tls(tcp, &target_host).await?
         } else {
             absolute_form = true;
             HttpStream::Plain(tcp)
@@ -859,7 +766,7 @@ async fn open_and_send_hop(
     } else {
         let tcp = TcpStream::connect((target_host.as_str(), target_port)).await?;
         if target.scheme == "https" {
-            HttpStream::Tls(AsyncTlsStream::connect_on(tcp, &target_host).await?)
+            HttpStream::tls(tcp, &target_host).await?
         } else {
             HttpStream::Plain(tcp)
         }
@@ -1591,6 +1498,15 @@ mod tests {
             resolve_url(Some("https://example.com/v1"), "https://other.test:443/x").unwrap(),
             "https://other.test/x"
         );
+        // A `://` inside the query or path of a relative URL does not make it absolute.
+        assert_eq!(
+            resolve_url(Some("https://app.test/a"), "/login?next=https://app.test/").unwrap(),
+            "https://app.test/login?next=https://app.test/"
+        );
+        assert_eq!(
+            resolve_url(Some("https://app.test/a"), "//cdn.test/x?u=http://y").unwrap(),
+            "https://cdn.test/x?u=http://y"
+        );
         assert_eq!(
             append_query_params(
                 "http://example.com/search?q=1",
@@ -1633,6 +1549,37 @@ mod tests {
         assert_eq!(decode_chunked_body(raw).unwrap(), b"hello world");
         assert!(decode_chunked_body(b"5\r\nhel").is_err());
         assert!(validate_token_clean("header", "ok\r\nInjected: 1").is_err());
+    }
+
+    /// A chunked body written one small chunk at a time, so it arrives over many reads.
+    #[tokio::test]
+    async fn chunked_body_over_many_reads_is_read_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let chunk = vec![b'x'; 1000];
+            for _ in 0..500 {
+                sock.write_all(b"3e8\r\n").await.unwrap();
+                sock.write_all(&chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let target = ParsedUrl::parse(&format!("http://{addr}/big")).unwrap();
+        let (status, _, _, body) = send_single_hop(&target, "GET", Vec::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 500_000);
+        assert!(body.iter().all(|b| *b == b'x'));
+        srv.await.unwrap();
     }
 
     #[tokio::test]

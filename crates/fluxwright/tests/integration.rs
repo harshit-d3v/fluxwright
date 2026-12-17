@@ -361,6 +361,15 @@ async fn per_host_limits_gate_goto() {
     first.goto(&srv.base_url).await.unwrap();
     assert!(start.elapsed() >= Duration::from_millis(300), "{:?}", start.elapsed());
 
+    // The wait for the place counts against the navigation timeout, so it fails instead of
+    // hanging while the host stays full.
+    second.set_default_navigation_timeout(Duration::from_millis(300));
+    let gave_up = std::time::Instant::now();
+    let err = second.goto(&srv.base_url).await.unwrap_err();
+    assert!(err.is_timeout(), "{err}");
+    assert!(gave_up.elapsed() < Duration::from_secs(5), "{:?}", gave_up.elapsed());
+    second.set_default_navigation_timeout(Duration::from_secs(30));
+
     let url = srv.base_url.clone();
     let waiting = tokio::spawn(async move {
         second.goto(&url).await.unwrap();
@@ -884,6 +893,7 @@ async fn kill_browser_mid_job_retries() {
         })
         .await;
     assert!(result.is_ok(), "{result:?}");
+    assert_eq!(eng.metrics().await.job_retry_count, 1);
     eng.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
@@ -2481,7 +2491,7 @@ async fn multi_tab_popups_and_frames() {
             get(|| async {
                 Html(
                     r#"<!doctype html><title>CrossTitle</title>
-                    <button id="cb" onclick="this.textContent='clicked-cross'">CrossBtn</button>"#,
+                    <button id="cb" onclick="this.dataset.n = (+this.dataset.n || 0) + 1; this.textContent='clicked-cross'">CrossBtn</button>"#,
                 )
             }),
         );
@@ -2607,6 +2617,8 @@ async fn multi_tab_popups_and_frames() {
 
     cross.locator("#cb").click().await.unwrap();
     assert_eq!(cross.locator("#cb").inner_text().await.unwrap(), "clicked-cross");
+    // The cross-site click is re-sent only when no press reached the frame: never twice.
+    assert_eq!(cross.locator("#cb").get_attribute("data-n").await.unwrap().as_deref(), Some("1"));
     assert_eq!(cross.title().await.unwrap(), "CrossTitle");
 
     same.goto(&format!("{base}/same-next")).await.unwrap();
@@ -3246,6 +3258,40 @@ async fn persistent_profile_reuses_cookies_and_localstorage_across_jobs() {
     let p3 = eng.acquire_job(&JobOptions::default().profile("acct_1")).await.unwrap();
     p3.goto(&format!("{base}/")).await.unwrap();
     assert_eq!(p3.evaluate("localStorage.getItem('fw_theme')").await.unwrap(), "dark");
+    // Rapid document.cookie mutations immediately before storage_state() must not race
+    // Chromium's async SetCookieFromString IPC, including after warming CookieJar's cache.
+    let _ = p3.evaluate("document.cookie").await.unwrap();
+    for i in 0..10 {
+        let expected = format!("v{i}");
+        p3.evaluate(&format!("document.cookie = 'fw_iter={expected}; Path=/'"))
+            .await
+            .unwrap();
+        let state = p3.storage_state().await.unwrap();
+        let seen = state
+            .cookies
+            .iter()
+            .find(|c| c.name == "fw_iter")
+            .map(|c| c.value.as_str());
+        assert_eq!(seen, Some(expected.as_str()), "iteration {i}: {state:?}");
+    }
+    // Rapid document.cookie mutation followed immediately by ApiRequestContext::storage_state()
+    // (context_cookies) and clear_cookies() must flush Chromium's async SetCookieFromString IPC (VIR-60).
+    p3.evaluate("document.cookie = 'fw_clear=before; Path=/'")
+        .await
+        .unwrap();
+    let api_state = p3.request().storage_state().await.unwrap();
+    assert!(
+        api_state
+            .cookies
+            .iter()
+            .any(|c| c.name == "fw_clear" && c.value == "before"),
+        "{api_state:?}"
+    );
+    p3.evaluate("document.cookie = 'fw_clear=after; Path=/'")
+        .await
+        .unwrap();
+    p3.clear_cookies().await.unwrap();
+    assert!(p3.request().storage_state().await.unwrap().cookies.is_empty());
     drop(p3);
 
     let _ = std::fs::remove_dir_all(&profiles_dir);
@@ -3958,4 +4004,20 @@ async fn snapshot_revision_guardrails_and_cookie_banner_blocking() {
 
     eng.shutdown(Duration::from_secs(5)).await.unwrap();
     srv.abort();
+}
+
+/// `pages` counts open page leases, not contexts: one context with two tabs is two pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_count_pages_not_contexts() {
+    let eng = engine(1, 1).await;
+    let ctx = eng.acquire_context().await.unwrap();
+    let first = ctx.new_page().await.unwrap();
+    let second = ctx.new_page().await.unwrap();
+    let m = eng.metrics().await;
+    assert_eq!((m.contexts, m.pages), (1, 2));
+    drop(second);
+    assert_eq!(eng.metrics().await.pages, 1);
+    drop(first);
+    drop(ctx);
+    eng.shutdown(Duration::from_secs(5)).await.unwrap();
 }

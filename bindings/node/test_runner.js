@@ -5,9 +5,8 @@ const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { isDeepStrictEqual } = require('node:util')
 const fluxwright = require('./addon.js')
-const { setSoftErrorCollector } = require('./expect.js')
+const { setSoftErrorCollector, VALUE_MATCHERS, formatValue } = require('./expect.js')
 
 const DEFAULT_TEST_TIMEOUT_MS = 30_000
 
@@ -59,17 +58,6 @@ class SkipSignal extends Error {
   }
 }
 
-function formatVal(v) {
-  try {
-    if (v instanceof RegExp) return String(v)
-    if (typeof v === 'undefined') return 'undefined'
-    if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`
-    return JSON.stringify(v)
-  } catch {
-    return String(v)
-  }
-}
-
 class ValueAssertions {
   #actual
   #negated
@@ -85,14 +73,16 @@ class ValueAssertions {
     return new ValueAssertions(this.#actual, !this.#negated, this.#onSoftError)
   }
 
-  #assert(pass, matcher, expectedDesc, actualDesc = formatVal(this.#actual)) {
+  #run(matcher, args) {
+    const { expected, match } = VALUE_MATCHERS[matcher](...args)
+    const { pass, actualDesc } = match(this.#actual)
     const ok = this.#negated ? !pass : pass
     if (ok) return
     const prefix = this.#negated ? 'not ' : ''
     const err = new assert.AssertionError({
-      message: `expect(received).${this.#negated ? 'not.' : ''}${matcher}\nExpected: ${prefix}${expectedDesc}\nReceived: ${actualDesc}`,
+      message: `expect(received).${this.#negated ? 'not.' : ''}${matcher}\nExpected: ${prefix}${expected}\nReceived: ${actualDesc ?? formatValue(this.#actual)}`,
       actual: this.#actual,
-      expected: expectedDesc,
+      expected,
       operator: matcher,
     })
     if (this.#onSoftError) {
@@ -102,135 +92,20 @@ class ValueAssertions {
     throw err
   }
 
-  toBe(expected) {
-    this.#assert(Object.is(this.#actual, expected), 'toBe', formatVal(expected))
-  }
-
-  toEqual(expected) {
-    this.#assert(isDeepStrictEqual(this.#actual, expected), 'toEqual', formatVal(expected))
-  }
-
-  toStrictEqual(expected) {
-    this.#assert(isDeepStrictEqual(this.#actual, expected), 'toStrictEqual', formatVal(expected))
-  }
-
-  toContain(expected) {
-    let has = false
-    if (typeof this.#actual === 'string') {
-      has = this.#actual.includes(String(expected))
-    } else if (Array.isArray(this.#actual)) {
-      has = this.#actual.includes(expected)
-    } else if (this.#actual instanceof Set) {
-      has = this.#actual.has(expected)
-    } else if (this.#actual && typeof this.#actual[Symbol.iterator] === 'function') {
-      has = [...this.#actual].includes(expected)
+  static {
+    for (const matcher of Object.keys(VALUE_MATCHERS)) {
+      const method = {
+        [matcher](...args) {
+          return this.#run(matcher, args)
+        },
+      }[matcher]
+      Object.defineProperty(ValueAssertions.prototype, matcher, {
+        value: method,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      })
     }
-    this.#assert(has, 'toContain', formatVal(expected))
-  }
-
-  toMatch(pattern) {
-    let ok
-    if (pattern instanceof RegExp) {
-      const re = new RegExp(pattern.source, pattern.flags.replace(/g/g, ''))
-      re.lastIndex = 0
-      ok = re.test(String(this.#actual))
-    } else {
-      ok = String(this.#actual).includes(String(pattern))
-    }
-    this.#assert(ok, 'toMatch', formatVal(pattern))
-  }
-
-  toBeTruthy() {
-    this.#assert(Boolean(this.#actual), 'toBeTruthy', 'truthy')
-  }
-
-  toBeFalsy() {
-    this.#assert(!this.#actual, 'toBeFalsy', 'falsy')
-  }
-
-  toBeNull() {
-    this.#assert(this.#actual === null, 'toBeNull', 'null')
-  }
-
-  toBeUndefined() {
-    this.#assert(this.#actual === undefined, 'toBeUndefined', 'undefined')
-  }
-
-  toBeDefined() {
-    this.#assert(this.#actual !== undefined, 'toBeDefined', 'defined')
-  }
-
-  toBeGreaterThan(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual > n, 'toBeGreaterThan', `> ${n}`)
-  }
-
-  toBeGreaterThanOrEqual(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual >= n, 'toBeGreaterThanOrEqual', `>= ${n}`)
-  }
-
-  toBeLessThan(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual < n, 'toBeLessThan', `< ${n}`)
-  }
-
-  toBeLessThanOrEqual(n) {
-    this.#assert(typeof this.#actual === 'number' && this.#actual <= n, 'toBeLessThanOrEqual', `<= ${n}`)
-  }
-
-  toBeCloseTo(n, numDigits = 2) {
-    const pass =
-      typeof this.#actual === 'number' &&
-      Math.abs(this.#actual - n) < Math.pow(10, -numDigits) / 2
-    this.#assert(pass, 'toBeCloseTo', `${n} (precision ${numDigits})`)
-  }
-
-  toHaveLength(len) {
-    const actualLen = this.#actual != null ? this.#actual.length ?? this.#actual.size : undefined
-    this.#assert(actualLen === len, 'toHaveLength', `length ${len}`, `length ${actualLen}`)
-  }
-
-  toHaveProperty(keyPath, expectedValue) {
-    const parts = Array.isArray(keyPath) ? keyPath : String(keyPath).split('.')
-    let cur = this.#actual
-    let exists = true
-    for (const part of parts) {
-      if (cur == null || (typeof cur !== 'object' && typeof cur !== 'function') || !(part in Object(cur))) {
-        exists = false
-        cur = undefined
-        break
-      }
-      cur = cur[part]
-    }
-    const hasExpected = arguments.length >= 2
-    const pass = exists && (!hasExpected || isDeepStrictEqual(cur, expectedValue))
-    this.#assert(pass, 'toHaveProperty', hasExpected ? `${parts.join('.')} = ${formatVal(expectedValue)}` : parts.join('.'))
-  }
-
-  toThrow(expected) {
-    if (typeof this.#actual !== 'function') {
-      throw new TypeError('expect(fn).toThrow: received value must be a function')
-    }
-    let threw = false
-    let caught
-    try {
-      this.#actual()
-    } catch (err) {
-      threw = true
-      caught = err
-    }
-    let pass = threw
-    if (pass && expected !== undefined) {
-      const msg = caught instanceof Error ? caught.message : String(caught)
-      if (expected instanceof RegExp) {
-        const re = new RegExp(expected.source, expected.flags.replace(/g/g, ''))
-        re.lastIndex = 0
-        pass = re.test(msg)
-      } else if (typeof expected === 'string') {
-        pass = msg.includes(expected)
-      } else if (typeof expected === 'function') {
-        pass = caught instanceof expected
-      }
-    }
-    this.#assert(pass, 'toThrow', expected === undefined ? 'error' : formatVal(expected), threw ? String(caught) : 'did not throw')
   }
 }
 
@@ -267,6 +142,8 @@ function wrapExpect(baseExpect) {
     return new ValueAssertions(target, false, recordSoftValueError)
   }
 
+  expect.poll = baseExpect.poll
+  expect.soft.poll = baseExpect.soft.poll
   expect.configure = (options) => wrapExpect(baseExpect.configure(options))
   return expect
 }
@@ -313,6 +190,12 @@ const state = {
   nextId: 1,
 }
 
+// Built-in fixtures are created by executeSingleAttempt itself; custom ones come from test.extend().
+const BUILTIN_FIXTURE_NAMES = ['browser', 'context', 'page', 'baseURL']
+const BUILTIN_FIXTURES = Object.freeze(
+  Object.fromEntries(BUILTIN_FIXTURE_NAMES.map((name) => [name, Object.freeze({ name, builtin: true })])),
+)
+
 function currentSuite() {
   if (state.suiteStack.length > 0) {
     return state.suiteStack[state.suiteStack.length - 1]
@@ -339,6 +222,7 @@ function registerTest(title, fn, opts = {}) {
     only: Boolean(opts.only),
     skipped: Boolean(opts.skipped),
     skipReason: opts.skipReason || null,
+    fixtures: opts.fixtures || BUILTIN_FIXTURES,
   })
 }
 
@@ -437,6 +321,114 @@ test.info = function () {
 }
 
 test.expect = expect
+
+function isFixtureTuple(raw) {
+  return Array.isArray(raw) && raw.length === 2 && raw[1] !== null && typeof raw[1] === 'object' && !Array.isArray(raw[1])
+}
+
+function buildFixtureRegistry(base, defs) {
+  if (!defs || typeof defs !== 'object' || Array.isArray(defs)) {
+    throw new TypeError('test.extend: fixtures must be an object')
+  }
+  const registry = { ...base }
+  for (const [name, raw] of Object.entries(defs)) {
+    const [impl, options = {}] = isFixtureTuple(raw) ? raw : [raw]
+    // shortcut: test scope only; worker scope needs a lifetime owned by the fluxwright-test worker loop.
+    if (options.scope !== undefined && options.scope !== 'test') {
+      throw new TypeError(`test.extend: fixture "${name}" has scope "${options.scope}"; only scope "test" is supported`)
+    }
+    registry[name] =
+      typeof impl === 'function'
+        ? { name, fn: impl, deps: requestedFixtures(impl, []), prev: base[name] || null }
+        : { name, value: impl, deps: new Set(), prev: null }
+  }
+  return registry
+}
+
+// Depth-first walk from the requested names: returns fixture definitions in setup order (deps first).
+function planFixtures(registry, names) {
+  const order = []
+  const done = new Set()
+  const stack = []
+  const visit = (def) => {
+    if (done.has(def)) return
+    if (stack.includes(def)) {
+      const cycle = [...stack.slice(stack.indexOf(def)), def].map((d) => d.name).join(' -> ')
+      throw new Error(`Fixture dependency cycle: ${cycle}`)
+    }
+    stack.push(def)
+    for (const dep of def.deps || []) {
+      // A fixture asking for its own name gets the definition it overrides.
+      const target = dep === def.name ? def.prev : Object.hasOwn(registry, dep) ? registry[dep] : null
+      if (!target) {
+        throw new Error(
+          dep === def.name
+            ? `Fixture "${def.name}" depends on itself but does not override an existing fixture`
+            : `Fixture "${def.name}" depends on unknown fixture "${dep}"`,
+        )
+      }
+      visit(target)
+    }
+    stack.pop()
+    done.add(def)
+    order.push(def)
+  }
+  for (const name of names) {
+    if (Object.hasOwn(registry, name)) visit(registry[name])
+  }
+  return order
+}
+
+// Runs a fixture function up to its `use(value)` call; the returned teardown resumes it.
+async function setupFixture(def, deps, testInfo) {
+  let release
+  const released = new Promise((resolve) => {
+    release = resolve
+  })
+  let provide
+  let fail
+  const provided = new Promise((resolve, reject) => {
+    provide = resolve
+    fail = reject
+  })
+  const run = Promise.resolve().then(() =>
+    def.fn(
+      deps,
+      async (value) => {
+        provide({ value })
+        await released
+      },
+      testInfo,
+    ),
+  )
+  run.then(
+    () => fail(new Error(`Fixture "${def.name}" finished without calling use()`)),
+    (err) => fail(err),
+  )
+  const { value } = await provided
+  return {
+    value,
+    teardown: () => {
+      release()
+      return run
+    },
+  }
+}
+
+function extendTest(baseRegistry, defs) {
+  const registry = buildFixtureRegistry(baseRegistry, defs)
+  const extended = function (title, fn) {
+    registerTest(title, fn, { fixtures: registry })
+  }
+  Object.assign(extended, test)
+  extended.only = function (title, fn) {
+    registerTest(title, fn, { only: true, fixtures: registry })
+  }
+  extended.extend = (more) => extendTest(registry, more)
+  return extended
+}
+
+test.extend = (defs) => extendTest(BUILTIN_FIXTURES, defs)
 
 function defineConfig(config) {
   return config
@@ -588,7 +580,7 @@ function skipStringLiteral(text, startIdx) {
   return startIdx
 }
 
-function requestedFixtures(fn) {
+function requestedFixtures(fn, allNames = BUILTIN_FIXTURE_NAMES) {
   const result = new Set()
   if (typeof fn !== 'function') return result
   const src = stripComments(fn.toString()).trim()
@@ -690,10 +682,7 @@ function requestedFixtures(fn) {
   }
 
   // Non-destructured parameter like `async (fixtures) => ...`
-  result.add('browser')
-  result.add('context')
-  result.add('page')
-  result.add('baseURL')
+  for (const name of allNames) result.add(name)
   return result
 }
 
@@ -865,6 +854,7 @@ function flattenSuiteTests(rootSuite, relFile) {
         only: only || item.only,
         skipped: Boolean(skipReason || item.skipped),
         skipReason: skipReason || item.skipReason || null,
+        fixtures: item.fixtures,
       })
     }
     for (const child of suite.suites) {
@@ -1220,14 +1210,28 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
   const beforeHooks = ancestors.flatMap((s) => s.beforeEach)
   const afterHooks = ancestors.slice().reverse().flatMap((s) => s.afterEach)
 
+  // Hooks resolve against the running test's fixtures; only what is requested (transitively) is set up.
+  const registry = testCase.fixtures || BUILTIN_FIXTURES
   const needed = new Set()
   for (const fn of [...beforeHooks, testCase.fn, ...afterHooks]) {
-    for (const k of requestedFixtures(fn)) needed.add(k)
+    for (const k of requestedFixtures(fn, Object.keys(registry))) needed.add(k)
   }
+  let plan = []
+  let planError = null
+  try {
+    plan = planFixtures(registry, needed)
+  } catch (err) {
+    planError = err
+  }
+  const customPlan = plan.filter((def) => !def.builtin)
+  const customValues = {}
+  const fixtureValues = new Map()
+  const teardowns = []
+  let fixturesClosed = false
 
-  const needPage = needed.has('page')
-  const needContext = needPage || needed.has('context')
-  const needBrowser = needContext || needed.has('browser')
+  const needPage = plan.includes(BUILTIN_FIXTURES.page)
+  const needContext = needPage || plan.includes(BUILTIN_FIXTURES.context)
+  const needBrowser = needContext || plan.includes(BUILTIN_FIXTURES.browser)
 
   const launchOpts = resolveLaunchOptions(mergedUse)
 
@@ -1250,6 +1254,7 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
   })
 
   try {
+    if (planError) throw planError
     if (needBrowser) {
       browser = await pool.getBrowser(launchOpts)
     }
@@ -1297,7 +1302,24 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
       baseURL: mergedUse.baseURL,
     }
 
+    for (const name of BUILTIN_FIXTURE_NAMES) fixtureValues.set(BUILTIN_FIXTURES[name], fixtures[name])
+
     await runWithTimeout(async () => {
+      for (const def of customPlan) {
+        if (fixturesClosed) return
+        const deps = { ...fixtures, ...customValues }
+        if (def.prev) deps[def.name] = fixtureValues.get(def.prev)
+        const fx = 'value' in def ? { value: def.value, teardown: null } : await setupFixture(def, deps, testInfo)
+        if (fx.teardown && fixturesClosed) {
+          // Setup outlived a timeout: teardown already ran for the others, so close this one now.
+          await fx.teardown().catch(() => {})
+          return
+        }
+        if (fx.teardown) teardowns.push(fx.teardown)
+        fixtureValues.set(def, fx.value)
+        if (registry[def.name] === def) customValues[def.name] = fx.value
+      }
+      Object.assign(fixtures, customValues)
       for (const hook of beforeHooks) {
         await hook(fixtures, testInfo)
       }
@@ -1350,6 +1372,7 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
       context,
       page,
       baseURL: mergedUse.baseURL,
+      ...customValues,
     }
     for (const hook of afterHooks) {
       try {
@@ -1357,6 +1380,19 @@ async function executeSingleAttempt(testCase, pool, runOptions, retryIndex) {
       } catch (hookErr) {
         if (!caughtError && !(hookErr instanceof SkipSignal)) {
           caughtError = hookErr instanceof Error ? hookErr : new Error(String(hookErr))
+          testInfo.status = 'failed'
+          testInfo.error = caughtError
+        }
+      }
+    }
+    // Custom fixture teardown: reverse setup order, every one runs, first error wins.
+    fixturesClosed = true
+    for (const teardown of teardowns.reverse()) {
+      try {
+        await teardown()
+      } catch (fxErr) {
+        if (!caughtError && !(fxErr instanceof SkipSignal)) {
+          caughtError = fxErr instanceof Error ? fxErr : new Error(String(fxErr))
           testInfo.status = 'failed'
           testInfo.error = caughtError
         }

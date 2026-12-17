@@ -1,7 +1,12 @@
 // Binding methods and page options that no other test calls, each run once against Chrome.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import fluxwright from '../addon.js'
 
 const server = http.createServer((req, res) => {
@@ -140,4 +145,53 @@ try {
   await browser.close()
   server.close()
 }
+
+// connectOverCDP to a Chrome started elsewhere, as a remote browser is: only its error path
+// was tested. Chrome writes its debugging address to DevToolsActivePort in its profile.
+{
+  const profile = await mkdtemp(join(tmpdir(), 'fluxwright-node-cdp-'))
+  const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`]
+  args.push('--no-first-run', '--no-default-browser-check', 'about:blank')
+  if (process.env.FLUXWRIGHT_NO_SANDBOX) args.unshift('--no-sandbox')
+  const chrome = spawn(findChrome(), args, { stdio: 'ignore' })
+  try {
+    let wsUrl = null
+    for (let i = 0; i < 200 && !wsUrl; i++) {
+      try {
+        const [port, path] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')
+        if (port && path) wsUrl = `ws://127.0.0.1:${port.trim()}${path.trim()}`
+      } catch {}
+      if (!wsUrl) await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.ok(wsUrl, 'Chrome wrote no DevToolsActivePort within 20 s')
+    const remote = await fluxwright.chromium.connectOverCDP(wsUrl)
+    try {
+      const page = await remote.newPage()
+      await page.goto('data:text/html,<title>over-cdp</title>')
+      assert.equal(await page.title(), 'over-cdp')
+      await page.close()
+    } finally {
+      await remote.close()
+    }
+  } finally {
+    chrome.kill()
+    await new Promise((r) => setTimeout(r, 500))
+    await rm(profile, { recursive: true, force: true }).catch(() => {})
+  }
+}
 console.log('api_gaps ok')
+
+/** Chrome's path: FLUXWRIGHT_CHROMIUM, else where the CI runners (and most machines) have it. */
+function findChrome() {
+  if (process.env.FLUXWRIGHT_CHROMIUM) return process.env.FLUXWRIGHT_CHROMIUM
+  const candidates = {
+    win32: [
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    ],
+    darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+  }[process.platform] ?? ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser']
+  const found = candidates.find((p) => existsSync(p))
+  assert.ok(found, `no Chrome in ${candidates.join(', ')}; set FLUXWRIGHT_CHROMIUM`)
+  return found
+}

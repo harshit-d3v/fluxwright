@@ -5,7 +5,9 @@ const fs = require('node:fs/promises')
 const { dirname } = require('node:path')
 const { performance } = require('node:perf_hooks')
 
-const SNAPSHOT_TIMEOUT_MS = 500
+const SNAPSHOT_TIMEOUT_MS = 2000
+const SNAPSHOT_RETRY_DELAY_MS = 50
+const SNAPSHOT_TIMED_OUT = Symbol('snapshot-timed-out')
 
 const SNAPSHOT_JS = `(() => {
   try {
@@ -350,9 +352,13 @@ class Tracing {
   #watchers = new Map()
   #pendingPageAttaches = new Set()
   #opChain = Promise.resolve()
+  #snapshotTimeoutMs
+  #snapshotRetryDelayMs
 
-  constructor(context) {
+  constructor(context, opts = undefined) {
     this.#contextRef = new WeakRef(context)
+    this.#snapshotTimeoutMs = opts?.snapshotTimeoutMs ?? SNAPSHOT_TIMEOUT_MS
+    this.#snapshotRetryDelayMs = opts?.snapshotRetryDelayMs ?? SNAPSHOT_RETRY_DELAY_MS
   }
 
   #serialized(fn) {
@@ -614,6 +620,7 @@ class Tracing {
       pageId,
       cdp: null,
       cdpReady: null,
+      detached: false,
       screencastStarted: false,
       cleanup: () => {
         page.off('console', onConsole)
@@ -631,10 +638,27 @@ class Tracing {
       const attachCdp = (async () => {
         let cdp = null
         let onFrame = null
+        let unsubDetach = null
         let screencastStarted = false
+        const onCdpDetach = () => {
+          watcher.detached = true
+        }
+        const detachCdpListeners = () => {
+          unsubDetach?.()
+          unsubDetach = null
+          if (cdp) {
+            cdp.off?.('Inspector.detached', onCdpDetach)
+            cdp.off?.('Inspector.targetCrashed', onCdpDetach)
+            if (onFrame) cdp.off?.('Page.screencastFrame', onFrame)
+          }
+        }
         try {
           cdp = await ctx.newCDPSession(page)
+          cdp.on?.('Inspector.detached', onCdpDetach)
+          cdp.on?.('Inspector.targetCrashed', onCdpDetach)
+          unsubDetach = cdp._onDetach?.(onCdpDetach) ?? null
           if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
+            detachCdpListeners()
             await cdp.detach().catch(() => {})
             return
           }
@@ -658,7 +682,7 @@ class Tracing {
             cdp.on('Page.screencastFrame', onFrame)
             await cdp.send('Page.enable').catch(() => {})
             if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
-              cdp.off('Page.screencastFrame', onFrame)
+              detachCdpListeners()
               await cdp.detach().catch(() => {})
               return
             }
@@ -671,19 +695,19 @@ class Tracing {
             })
             screencastStarted = true
             if (!this.#active || this.#sessionGen !== gen || page.isClosed() || this.#watchers.get(page) !== watcher) {
-              cdp.off('Page.screencastFrame', onFrame)
+              detachCdpListeners()
               await cdp.send('Page.stopScreencast').catch(() => {})
               await cdp.detach().catch(() => {})
               return
             }
-            watcher.cleanupCdp = () => cdp.off('Page.screencastFrame', onFrame)
           }
+          watcher.cleanupCdp = detachCdpListeners
           watcher.cdp = cdp
           watcher.screencastStarted = screencastStarted
         } catch {
           // Page or context closed concurrently while attaching CDP session.
           if (cdp) {
-            if (onFrame) cdp.off('Page.screencastFrame', onFrame)
+            detachCdpListeners()
             if (screencastStarted) await cdp.send('Page.stopScreencast').catch(() => {})
             await cdp.detach().catch(() => {})
           }
@@ -715,66 +739,107 @@ class Tracing {
     if (this.#chunkSeq !== chunkSeq || this.#sessionGen !== sessionGen) return null
     if (!page || page.isClosed?.()) return null
     let watcher = this.#watchers.get(page)
+    const deadline = performance.now() + this.#snapshotTimeoutMs
     if (!watcher?.cdp && watcher?.cdpReady) {
-      let readyTimer = null
-      try {
-        await Promise.race([
-          watcher.cdpReady.catch(() => {}),
-          new Promise((resolve) => {
-            readyTimer = setTimeout(resolve, SNAPSHOT_TIMEOUT_MS)
-          }),
-        ])
-      } finally {
-        if (readyTimer !== null) clearTimeout(readyTimer)
+      const readyWaitMs = deadline - performance.now()
+      if (readyWaitMs > 0) {
+        let readyTimer = null
+        try {
+          await Promise.race([
+            watcher.cdpReady.catch(() => {}),
+            new Promise((resolve) => {
+              readyTimer = setTimeout(resolve, readyWaitMs)
+            }),
+          ])
+        } finally {
+          if (readyTimer !== null) clearTimeout(readyTimer)
+        }
       }
       watcher = this.#watchers.get(page)
     }
     const cdp = watcher?.cdp
     if (!cdp) return null
+    let val = null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (
+        !this.#active ||
+        !this.#chunkActive ||
+        this.#chunkSeq !== chunkSeq ||
+        this.#sessionGen !== sessionGen ||
+        page.isClosed?.() ||
+        this.#watchers.get(page) !== watcher ||
+        watcher.detached
+      ) {
+        return null
+      }
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) return null
+      let timer = null
+      let res = null
+      try {
+        const evalPromise = cdp.send('Runtime.evaluate', {
+          expression: SNAPSHOT_JS,
+          returnByValue: true,
+        })
+        evalPromise.catch(() => {})
+        const timeoutPromise = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(SNAPSHOT_TIMED_OUT), remaining)
+        })
+        res = await Promise.race([evalPromise, timeoutPromise])
+      } catch {
+        res = null
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
+      if (res === SNAPSHOT_TIMED_OUT) return null
+      if (res && !res.exceptionDetails) {
+        const candidate = res?.result?.value
+        if (candidate && typeof candidate === 'object' && Array.isArray(candidate.html)) {
+          val = candidate
+          break
+        }
+      }
+      if (
+        attempt === 0 &&
+        this.#active &&
+        this.#chunkActive &&
+        this.#chunkSeq === chunkSeq &&
+        this.#sessionGen === sessionGen &&
+        !page.isClosed?.() &&
+        this.#watchers.get(page) === watcher &&
+        !watcher.detached
+      ) {
+        const sleepMs = Math.min(this.#snapshotRetryDelayMs, deadline - performance.now())
+        if (sleepMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, sleepMs))
+          continue
+        }
+      }
+      return null
+    }
+    if (!val) return null
     if (!this.#active || !this.#chunkActive || this.#chunkSeq !== chunkSeq || this.#sessionGen !== sessionGen) {
       return null
     }
-    let timer = null
-    try {
-      const evalPromise = cdp.send('Runtime.evaluate', {
-        expression: SNAPSHOT_JS,
-        returnByValue: true,
-      })
-      evalPromise.catch(() => {})
-      const timeoutPromise = new Promise((resolve) => {
-        timer = setTimeout(() => resolve(null), SNAPSHOT_TIMEOUT_MS)
-      })
-      const res = await Promise.race([evalPromise, timeoutPromise])
-      if (!res || res.exceptionDetails) return null
-      const val = res?.result?.value
-      if (!val || typeof val !== 'object' || !Array.isArray(val.html)) return null
-      if (!this.#active || !this.#chunkActive || this.#chunkSeq !== chunkSeq || this.#sessionGen !== sessionGen) {
-        return null
-      }
-      return {
-        callId,
-        snapshotName: `${phase}@${callId}`,
-        pageId,
-        frameId: 'main',
-        frameUrl: typeof val.frameUrl === 'string' ? val.frameUrl : '',
-        doctype: typeof val.doctype === 'string' ? val.doctype : '',
-        html: val.html,
-        viewport:
-          val.viewport && typeof val.viewport === 'object'
-            ? {
-                width: Number(val.viewport.width) || 0,
-                height: Number(val.viewport.height) || 0,
-              }
-            : { width: 0, height: 0 },
-        timestamp: this.#monoMs(),
-        collectionTime: typeof val.collectionTime === 'number' && val.collectionTime >= 0 ? val.collectionTime : 0,
-        resourceOverrides: [],
-        isMainFrame: true,
-      }
-    } catch {
-      return null
-    } finally {
-      if (timer !== null) clearTimeout(timer)
+    return {
+      callId,
+      snapshotName: `${phase}@${callId}`,
+      pageId,
+      frameId: 'main',
+      frameUrl: typeof val.frameUrl === 'string' ? val.frameUrl : '',
+      doctype: typeof val.doctype === 'string' ? val.doctype : '',
+      html: val.html,
+      viewport:
+        val.viewport && typeof val.viewport === 'object'
+          ? {
+              width: Number(val.viewport.width) || 0,
+              height: Number(val.viewport.height) || 0,
+            }
+          : { width: 0, height: 0 },
+      timestamp: this.#monoMs(),
+      collectionTime: typeof val.collectionTime === 'number' && val.collectionTime >= 0 ? val.collectionTime : 0,
+      resourceOverrides: [],
+      isMainFrame: true,
     }
   }
 
@@ -1042,4 +1107,4 @@ class Tracing {
   }
 }
 
-module.exports = { Tracing, ZipStoreWriter }
+module.exports = { Tracing, ZipStoreWriter, SNAPSHOT_TIMEOUT_MS, SNAPSHOT_RETRY_DELAY_MS }

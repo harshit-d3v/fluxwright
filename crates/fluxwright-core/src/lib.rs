@@ -30,15 +30,15 @@ pub use config::{
     EngineConfig, JobOptions, Priority, QueueFullMode, ResourcePreset, COOKIE_BANNER_URL_PATTERNS,
 };
 pub use error::{Error, Result};
-pub use expect::{expect_locator, expect_page, LocatorExpect, PageExpect};
+pub use expect::{expect_locator, expect_page, expect_poll, LocatorExpect, PageExpect};
 pub use metrics::MetricsSnapshot;
 pub use pool::{
     with_timeout, ApiRequestContext, BrowserInfo, Clock, ContextLease, Downloads, Engine,
     EngineBuilder, Frame, FrameLocator, Locator, PageLease, Route, RouteRequest, UrlPattern,
 };
-pub use profiles::{validate_profile_name, ProfileInfo, ProfileStore};
+pub use profiles::{validate_profile_name, validate_profile_namespace, ProfileInfo, ProfileStore};
 pub use proxies::{parse_proxy_url, ProxyLease, ProxyPool, ProxyRotation, ProxyStatus};
-pub use source::{BrowserSource, LocalChromium, RemoteCdp};
+pub use source::{launch_retry_count, BrowserSource, LocalChromium, RemoteCdp};
 pub use tracing_rec::{Tracing, TracingChunkOptions, TracingStartOptions};
 pub use video::{encode_mjpeg_avi, RecordVideoOptions, Video, VideoRecorder};
 pub use visual::{

@@ -63,6 +63,29 @@ impl TenantIdentity {
     pub(crate) fn can_access(&self, owner: &str) -> bool {
         self.is_admin || self.id == owner
     }
+
+    /// Returns `None` for the admin token (root `<profiles-dir>/`) and `Some(tenant_id)`
+    /// for non-admin tenants (`<profiles-dir>/tenants/<tenant_id>/`).
+    pub(crate) fn profile_namespace(&self) -> Option<&str> {
+        if self.is_admin {
+            None
+        } else {
+            profile_namespace_for_tenant(&self.id)
+        }
+    }
+
+    /// For fleet-wide routes (workers, proxies): a tenant token gets the same 404 as an unknown
+    /// route, so the route itself is not revealed.
+    pub(crate) fn require_admin(&self) -> Result<(), crate::ApiError> {
+        if self.is_admin {
+            return Ok(());
+        }
+        Err(crate::ApiError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "not_found",
+            "endpoint not found",
+        ))
+    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for TenantIdentity {
@@ -109,12 +132,18 @@ pub(crate) struct TenantRegistry {
     state: Mutex<HashMap<String, TenantRuntime>>,
 }
 
+/// Maps a stored tenant label (`DEFAULT_TENANT` or a validated tenant ID) to its
+/// profile namespace (`None` for admin/default root, `Some(id)` for a tenant subdirectory).
+pub(crate) fn profile_namespace_for_tenant(tenant_id: &str) -> Option<&str> {
+    if tenant_id == DEFAULT_TENANT {
+        None
+    } else {
+        Some(tenant_id)
+    }
+}
+
 fn is_valid_tenant_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id != DEFAULT_TENANT
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    fluxwright::validate_profile_namespace(id).is_ok() && !id.eq_ignore_ascii_case(DEFAULT_TENANT)
 }
 
 pub(crate) fn validate_tenants(
@@ -126,18 +155,18 @@ pub(crate) fn validate_tenants(
             "at most {MAX_TENANTS} tenants are supported"
         )));
     }
-    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(tenants.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(tenants.len());
     let mut seen_tokens: Vec<&[u8]> = Vec::with_capacity(tenants.len());
     for cfg in tenants {
         if !is_valid_tenant_id(&cfg.id) {
             return Err(ConfigError::InvalidTenants(format!(
-                "invalid tenant id '{}': must be 1-64 ASCII [A-Za-z0-9._-] and not '{DEFAULT_TENANT}'",
+                "invalid tenant id '{}': must be 1-64 ASCII [A-Za-z0-9._-] without leading or trailing '.', not a reserved device name, and not '{DEFAULT_TENANT}'",
                 cfg.id
             )));
         }
-        if !seen_ids.insert(cfg.id.as_str()) {
+        if !seen_ids.insert(cfg.id.to_ascii_lowercase()) {
             return Err(ConfigError::InvalidTenants(format!(
-                "duplicate tenant id '{}'",
+                "duplicate tenant id '{}' (tenant ids are matched case-insensitively)",
                 cfg.id
             )));
         }
@@ -297,6 +326,10 @@ impl TenantRegistry {
         Ok(())
     }
 
+    pub(crate) fn has_tenants(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     pub(crate) fn max_concurrent_jobs(&self, tenant_id: &str) -> Option<usize> {
         self.entries
             .iter()
@@ -387,7 +420,23 @@ mod tests {
         ];
         assert!(validate_tenants(&good, ADMIN.as_bytes()).is_ok());
 
-        for bad_id in ["", "default", "bad id", "bad/id", &"a".repeat(65)] {
+        for bad_id in [
+            "",
+            "default",
+            "DEFAULT",
+            "Default",
+            ".",
+            "..",
+            ".acme",
+            "acme.",
+            "bad id",
+            "bad/id",
+            "nul",
+            "NUL",
+            "con.1",
+            "COM1",
+            &"a".repeat(65),
+        ] {
             let cfg = vec![TenantConfig {
                 id: bad_id.into(),
                 token: TENANT_A.into(),
@@ -395,6 +444,30 @@ mod tests {
                 rate_limit_per_min: None,
             }];
             assert!(validate_tenants(&cfg, ADMIN.as_bytes()).is_err(), "{bad_id}");
+        }
+
+        // Case-insensitive duplicate tenant IDs rejected (isolates case-insensitive filesystems).
+        match validate_tenants(
+            &[
+                TenantConfig {
+                    id: "Acme".into(),
+                    token: TENANT_A.into(),
+                    max_concurrent_jobs: None,
+                    rate_limit_per_min: None,
+                },
+                TenantConfig {
+                    id: "acme".into(),
+                    token: TENANT_B.into(),
+                    max_concurrent_jobs: None,
+                    rate_limit_per_min: None,
+                },
+            ],
+            ADMIN.as_bytes(),
+        ) {
+            Err(ConfigError::InvalidTenants(msg)) => {
+                assert!(msg.contains("case-insensitively"), "{msg}");
+            }
+            other => panic!("expected case-insensitive duplicate error, got {other:?}"),
         }
 
         // Duplicate admin token rejected
@@ -428,5 +501,111 @@ mod tests {
             ADMIN.as_bytes()
         )
         .is_err());
+    }
+
+    #[test]
+    fn rejects_zero_quotas_and_too_many_tenants() {
+        for (max_concurrent_jobs, rate_limit_per_min, expected) in [
+            (Some(0), None, "max_concurrent_jobs must be at least 1"),
+            (None, Some(0), "rate_limit_per_min must be at least 1"),
+        ] {
+            let cfg = [TenantConfig {
+                id: "acme".into(),
+                token: TENANT_A.into(),
+                max_concurrent_jobs,
+                rate_limit_per_min,
+            }];
+            match validate_tenants(&cfg, ADMIN.as_bytes()) {
+                Err(ConfigError::InvalidTenants(msg)) => assert!(msg.contains(expected), "{msg}"),
+                other => panic!("expected InvalidTenants({expected:?}), got {other:?}"),
+            }
+        }
+        let many: Vec<TenantConfig> = (0..=MAX_TENANTS)
+            .map(|i| TenantConfig {
+                id: format!("t{i}"),
+                token: format!("{i:x>64}"),
+                max_concurrent_jobs: None,
+                rate_limit_per_min: None,
+            })
+            .collect();
+        match validate_tenants(&many, ADMIN.as_bytes()) {
+            Err(ConfigError::InvalidTenants(msg)) => {
+                assert!(msg.contains("at most 256 tenants"), "{msg}")
+            }
+            other => panic!("expected InvalidTenants, got {other:?}"),
+        }
+    }
+
+    fn tenants_file(name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("fluxwright-tenants-{}-{name}.json", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn load_error(name: &str, contents: &[u8]) -> String {
+        let path = tenants_file(name, contents);
+        let result = load_tenants_file(&path);
+        let _ = std::fs::remove_file(&path);
+        match result {
+            Err(ConfigError::InvalidTenants(msg)) => msg,
+            other => panic!("expected InvalidTenants for {name}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_tenants_file_parses_valid_files_and_rejects_bad_ones() {
+        let path = tenants_file(
+            "valid",
+            format!(
+                r#"[{{"id":"acme","token":"{TENANT_A}","max_concurrent_jobs":2,"rate_limit_per_min":30}},
+                    {{"id":"beta","token":"{TENANT_B}"}}]"#
+            )
+            .as_bytes(),
+        );
+        let tenants = load_tenants_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tenants.len(), 2);
+        assert_eq!(tenants[0].id, "acme");
+        assert_eq!(tenants[0].token, TENANT_A);
+        assert_eq!(tenants[0].max_concurrent_jobs, Some(2));
+        assert_eq!(tenants[0].rate_limit_per_min, Some(30));
+        assert_eq!(tenants[1].id, "beta");
+        assert_eq!(tenants[1].max_concurrent_jobs, None);
+        assert_eq!(tenants[1].rate_limit_per_min, None);
+        assert!(validate_tenants(&tenants, ADMIN.as_bytes()).is_ok());
+        let empty = tenants_file("empty-list", b"[]");
+        assert!(load_tenants_file(&empty).unwrap().is_empty());
+        let _ = std::fs::remove_file(&empty);
+
+        let missing = std::env::temp_dir()
+            .join(format!("fluxwright-tenants-{}-missing.json", std::process::id()));
+        match load_tenants_file(&missing) {
+            Err(ConfigError::InvalidTenants(msg)) => {
+                assert!(msg.contains("failed to open tenants file"), "{msg}")
+            }
+            other => panic!("expected InvalidTenants for a missing file, got {other:?}"),
+        }
+
+        let msg = load_error("not-json", b"{not json");
+        assert!(msg.contains("invalid JSON in tenants file"), "{msg}");
+        let msg = load_error("object", br#"{"id":"acme"}"#);
+        assert!(msg.contains("invalid JSON in tenants file"), "{msg}");
+        let msg = load_error(
+            "unknown-field",
+            format!(r#"[{{"id":"acme","token":"{TENANT_A}","admin":true}}]"#).as_bytes(),
+        );
+        assert!(msg.contains("unknown field"), "{msg}");
+        let msg = load_error("missing-token", br#"[{"id":"acme"}]"#);
+        assert!(msg.contains("missing field"), "{msg}");
+
+        let oversized = vec![b' '; MAX_TENANTS_FILE_BYTES as usize + 1];
+        let msg = load_error("oversized", &oversized);
+        assert!(msg.contains("exceeds 1 MiB limit"), "{msg}");
+
+        let entry = format!(r#"{{"id":"t","token":"{TENANT_A}"}}"#);
+        let too_many = format!("[{}]", vec![entry; MAX_TENANTS + 1].join(","));
+        let msg = load_error("too-many", too_many.as_bytes());
+        assert!(msg.contains("exceeds maximum of 256 tenants"), "{msg}");
     }
 }

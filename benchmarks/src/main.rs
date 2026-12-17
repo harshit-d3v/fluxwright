@@ -29,7 +29,8 @@ struct Args {
     /// Validate soak health gates after `--soak-minutes` and exit non-zero if violated.
     #[arg(long)]
     assert_soak: bool,
-    /// Maximum allowed post-warmup RSS growth slope (MB/hour) when `--assert-soak` is set.
+    /// Maximum allowed post-warmup RSS ceiling growth between first and last quarters (MB/hour)
+    /// when `--assert-soak` is set; not judged on runs under 90 post-warmup samples.
     #[arg(long, default_value_t = 50.0)]
     max_rss_slope_mb_per_hour: f64,
 }
@@ -91,9 +92,16 @@ struct Record {
     /// Soak only (Linux): open file descriptors in `/proc/self/fd` after engine shutdown.
     #[serde(default)]
     open_fds_end: Option<u64>,
-    /// Soak only: post-warmup linear regression RSS growth slope in MB/hour.
+    /// Soak only: post-warmup RSS ceiling growth between first and last quarters (MB/hour);
+    /// absent on runs under 90 post-warmup samples.
     #[serde(default)]
     rss_slope_mb_per_hour: Option<f64>,
+    /// Soak only: job attempts run again after a browser died mid-job.
+    #[serde(default)]
+    job_retries: u64,
+    /// Soak only: Chrome starts that failed and were tried again.
+    #[serde(default)]
+    launch_retries: u64,
     /// Soak only: why jobs failed, as "<count>x <error>", most frequent first (at most 10).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     failure_reasons: Vec<String>,
@@ -126,6 +134,13 @@ const FLUXWRIGHT_TEMP_DIR_PREFIXES: &[&str] = &[
 ];
 
 const MAX_SOAK_FD_DELTA: u64 = 64;
+// After a kill the retry waits for a new browser, so it can still be running when the next
+// kill comes 2 s later: with the default of 1 retry, 1 or 2 jobs in 40,000 failed twice. A
+// start that is itself killed twice ends as a launch error, which no job retry covers.
+const SOAK_CHAOS_JOB_RETRIES: u32 = 3;
+// On shorter runs a quarter holds too few samples to see the sawtooth's ceiling: replaying real
+// soaks, windows under about 90 samples failed a 50 MB/h gate by chance.
+const MIN_SOAK_GROWTH_SAMPLES: usize = 90;
 
 fn is_fluxwright_temp_dir_name(name: &str) -> bool {
     FLUXWRIGHT_TEMP_DIR_PREFIXES
@@ -160,33 +175,19 @@ fn count_open_fds() -> Option<u64> {
     None
 }
 
-/// Ordinary least-squares slope of per-minute RSS samples, converted to MB/hour.
-/// Skips the first warmup sample when at least 3 samples were collected.
+/// Ceiling RSS growth between the first and last post-warmup quarters, in MB/hour.
+/// Compares quarter maxima instead of a least-squares line, which swings with the sawtooth's phase.
+/// Drops the first warmup sample and returns `None` below `MIN_SOAK_GROWTH_SAMPLES` samples.
 fn compute_rss_slope_mb_per_hour(samples: &[u64]) -> Option<f64> {
-    let series = if samples.len() >= 3 {
-        &samples[1..]
-    } else {
-        samples
-    };
+    let series = samples.get(1..)?;
     let n = series.len();
-    if n < 2 {
+    if n < MIN_SOAK_GROWTH_SAMPLES {
         return None;
     }
-    let nf = n as f64;
-    let mean_x = (n - 1) as f64 / 2.0;
-    let mean_y = series.iter().map(|&y| y as f64).sum::<f64>() / nf;
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (i, &y) in series.iter().enumerate() {
-        let dx = i as f64 - mean_x;
-        let dy = y as f64 - mean_y;
-        num += dx * dy;
-        den += dx * dx;
-    }
-    if den == 0.0 {
-        return Some(0.0);
-    }
-    Some((num / den) * 60.0)
+    let q = n / 4;
+    let first = series[..q].iter().copied().max()? as f64;
+    let last = series[n - q..].iter().copied().max()? as f64;
+    Some((last - first) / (n - q) as f64 * 60.0)
 }
 
 fn validate_soak_record(rec: &Record, max_slope_mb_per_hour: f64) -> Result<(), String> {
@@ -560,16 +561,17 @@ fn print_table(records: &[Record]) {
     }
     for r in records {
         if r.scenario.starts_with("soak-") {
-            let slope = r
-                .rss_slope_mb_per_hour
-                .map_or_else(|| "n/a".to_string(), |s| format!("{s:.2} MB/h"));
+            let slope = r.rss_slope_mb_per_hour.map_or_else(
+                || "not judged (under 90 post-warmup samples)".to_string(),
+                |s| format!("{s:.2} MB/h"),
+            );
             let fds = match (r.open_fds_start, r.open_fds_end) {
                 (Some(s), Some(e)) => format!("{s}->{e} (delta={})", e.saturating_sub(s)),
                 _ => "n/a".to_string(),
             };
             println!(
-                "soak diagnostics ({}): rss_slope={slope}, leaked_temp_dirs={}, open_fds={fds}",
-                r.scenario, r.leaked_temp_dirs
+                "soak diagnostics ({}): rss_slope={slope}, leaked_temp_dirs={}, open_fds={fds}, job_retries={}, launch_retries={}",
+                r.scenario, r.leaked_temp_dirs, r.job_retries, r.launch_retries
             );
             for reason in &r.failure_reasons {
                 println!("soak failure ({}): {reason}", r.scenario);
@@ -714,6 +716,8 @@ async fn run_fluxwright(
         open_fds_start: None,
         open_fds_end: None,
         rss_slope_mb_per_hour: None,
+        job_retries: 0,
+        launch_retries: 0,
         failure_reasons: Vec::new(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -730,6 +734,7 @@ async fn run_soak(
     chaos: bool,
     chrome: Option<&PathBuf>,
 ) -> Result<Record> {
+    let launch_retries_before = fluxwright::launch_retry_count();
     let temp_dir = std::env::temp_dir();
     let temp_dirs_before = count_fluxwright_temp_dirs(&temp_dir);
     let open_fds_start = count_open_fds();
@@ -748,13 +753,18 @@ async fn run_soak(
     // A failure rate alone could not say what failed (1 or 2 jobs in about 30,000 under chaos).
     let mut reasons: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut latencies = Vec::new();
+    let job_opts = if chaos {
+        JobOptions::default().retries(SOAK_CHAOS_JOB_RETRIES)
+    } else {
+        JobOptions::default()
+    };
     let start = Instant::now();
     while Instant::now() < deadline {
         let url = url.to_string();
         jobs += 1;
         let t0 = Instant::now();
         let outcome = engine
-            .run(JobOptions::default(), move |page| {
+            .run(job_opts.clone(), move |page| {
                 let url = url.clone();
                 async move {
                     page.goto(&url).await?;
@@ -780,7 +790,9 @@ async fn run_soak(
     let p50 = percentile(&latencies, 50);
     let p95 = percentile(&latencies, 95);
     let p99 = percentile(&latencies, 99);
+    let job_retries = engine.metrics().await.job_retry_count;
     engine.shutdown(Duration::from_secs(10)).await.ok();
+    let launch_retries = fluxwright::launch_retry_count().saturating_sub(launch_retries_before);
     let watched = tokio::task::spawn_blocking(move || watch.finish()).await?;
     let leaked_temp_dirs = count_fluxwright_temp_dirs(&temp_dir).saturating_sub(temp_dirs_before);
     let open_fds_end = count_open_fds();
@@ -805,6 +817,8 @@ async fn run_soak(
         open_fds_start,
         open_fds_end,
         rss_slope_mb_per_hour: None,
+        job_retries,
+        launch_retries,
         failure_reasons,
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -921,25 +935,36 @@ mod tests {
     }
 
     #[test]
-    fn compute_rss_slope_handles_flat_and_growing_series() {
+    fn compute_rss_slope_measures_ceiling_growth() {
+        let with_warmup = |n: usize, f: fn(u64) -> u64| -> Vec<u64> {
+            std::iter::once(50u64)
+                .chain((0..n as u64).map(f))
+                .collect()
+        };
+
         assert_eq!(compute_rss_slope_mb_per_hour(&[]), None);
         assert_eq!(compute_rss_slope_mb_per_hour(&[200]), None);
+        assert_eq!(
+            compute_rss_slope_mb_per_hour(&with_warmup(89, |_| 200)),
+            None
+        );
 
-        // Two-point series has no warmup sample skipped: +2 MB/min = +120 MB/hour.
-        let two = compute_rss_slope_mb_per_hour(&[200, 202]).unwrap();
-        assert!((two - 120.0).abs() < 1e-6, "got {two}");
-
-        // Warmup jump from 50 -> 200 MB is skipped when len >= 3, leaving a flat post-warmup series.
-        let flat = compute_rss_slope_mb_per_hour(&[50, 200, 200, 200, 200]).unwrap();
-        assert!(flat.abs() < 1e-6, "expected 0 slope, got {flat}");
-
-        // +1 MB/min post-warmup -> +60 MB/hour.
-        let growing = compute_rss_slope_mb_per_hour(&[50, 200, 201, 202, 203]).unwrap();
-        assert!((growing - 60.0).abs() < 1e-6, "got {growing}");
-
-        // Shrinking post-warmup series -> -60 MB/hour.
-        let shrinking = compute_rss_slope_mb_per_hour(&[50, 203, 202, 201, 200]).unwrap();
-        assert!((shrinking + 60.0).abs() < 1e-6, "got {shrinking}");
+        let cases = [
+            ("min_flat", with_warmup(90, |_| 200), 0.0),
+            ("flat", with_warmup(120, |_| 200), 0.0),
+            ("growing", with_warmup(120, |i| 200 + i), 60.0),
+            ("shrinking", with_warmup(120, |i| 319 - i), -60.0),
+            ("sawtooth", with_warmup(120, |i| 800 + 100 * (i % 7)), 0.0),
+            (
+                "sawtooth_leak",
+                with_warmup(120, |i| 800 + 100 * (i % 7) + i),
+                91.0 / 90.0 * 60.0,
+            ),
+        ];
+        for (name, samples, want) in cases {
+            let got = compute_rss_slope_mb_per_hour(&samples).unwrap();
+            assert!((got - want).abs() < 1e-6, "{name}: got {got}, want {want}");
+        }
     }
 
     fn healthy_soak_record() -> Record {
@@ -964,6 +989,8 @@ mod tests {
             open_fds_start: Some(24),
             open_fds_end: Some(28),
             rss_slope_mb_per_hour: Some(10.0),
+            job_retries: 0,
+            launch_retries: 0,
             failure_reasons: Vec::new(),
             os: "linux".into(),
             arch: "x86_64".into(),
@@ -1004,6 +1031,10 @@ mod tests {
             .unwrap_err()
             .contains("rss_slope_mb_per_hour=75.50"));
 
+        let mut unjudged_slope = base.clone();
+        unjudged_slope.rss_slope_mb_per_hour = None;
+        assert!(validate_soak_record(&unjudged_slope, 50.0).is_ok());
+
         let mut fd_leak = base.clone();
         fd_leak.open_fds_start = Some(20);
         fd_leak.open_fds_end = Some(20 + MAX_SOAK_FD_DELTA + 1);
@@ -1030,6 +1061,8 @@ mod tests {
         assert_eq!(parsed.open_fds_start, None);
         assert_eq!(parsed.open_fds_end, None);
         assert_eq!(parsed.rss_slope_mb_per_hour, None);
+        assert_eq!(parsed.job_retries, 0);
+        assert_eq!(parsed.launch_retries, 0);
     }
 
     #[test]

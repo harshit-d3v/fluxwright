@@ -1226,6 +1226,186 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_fleet_and_host_limit_serve_flags() {
+        let parsed = Cli::try_parse_from([
+            "fluxwright",
+            "serve",
+            "--max-browsers",
+            "3",
+            "--max-contexts",
+            "5",
+            "--max-jobs",
+            "64",
+            "--memory-ceiling-mb",
+            "2048",
+            "--cdp-endpoint",
+            "ws://127.0.0.1:9222/devtools/browser/abc",
+            "--max-per-host",
+            "2",
+            "--min-host-delay-ms",
+            "250",
+            "--journal",
+            "/tmp/fw-jobs.jsonl",
+            "--join",
+            "http://127.0.0.1:7331",
+            "--worker-id",
+            "worker-a",
+        ])
+        .expect("fleet, host-limit, journal and join flags should parse");
+        match parsed.cmd {
+            Cmd::Serve {
+                listen,
+                max_browsers,
+                max_contexts,
+                max_jobs,
+                memory_ceiling_mb,
+                cdp_endpoint,
+                max_per_host,
+                min_host_delay_ms,
+                journal,
+                store,
+                join,
+                worker_id,
+                ..
+            } => {
+                assert!(listen.is_none());
+                assert_eq!(max_browsers.map(NonZeroUsize::get), Some(3));
+                assert_eq!(max_contexts.get(), 5);
+                assert_eq!(max_jobs.get(), 64);
+                assert_eq!(memory_ceiling_mb.map(NonZeroU64::get), Some(2048));
+                assert_eq!(
+                    cdp_endpoint.as_deref(),
+                    Some("ws://127.0.0.1:9222/devtools/browser/abc")
+                );
+                assert_eq!(max_per_host.map(NonZeroUsize::get), Some(2));
+                assert_eq!(min_host_delay_ms.map(NonZeroU64::get), Some(250));
+                assert_eq!(journal.as_deref(), Some(Path::new("/tmp/fw-jobs.jsonl")));
+                assert!(store.is_none());
+                assert_eq!(join.as_deref(), Some("http://127.0.0.1:7331"));
+                assert_eq!(worker_id.as_deref(), Some("worker-a"));
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        for (flag, value) in [
+            ("--max-browsers", "0"),
+            ("--max-contexts", "0"),
+            ("--max-jobs", "0"),
+            ("--memory-ceiling-mb", "0"),
+            ("--max-per-host", "0"),
+            ("--min-host-delay-ms", "0"),
+            ("--max-jobs", "many"),
+            ("--max-contexts", "-1"),
+            ("--prewarm-contexts", "-1"),
+            ("--result-ttl-secs", "an hour"),
+            ("--listen", "localhost"),
+            ("--listen", "127.0.0.1"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["fluxwright", "serve", flag, value]).is_err(),
+                "serve {flag} {value} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn server_config_for_rejects_bad_max_jobs_and_journal_with_store() {
+        // Both checks run before FLUXWRIGHT_SERVER_TOKEN is read, so no env is needed.
+        // clap's NonZeroUsize accepts 4097: server_config_for is the only upper-bound guard.
+        assert!(Cli::try_parse_from(["fluxwright", "serve", "--max-jobs", "4097"]).is_ok());
+        for max_jobs in [0, 4097] {
+            let err = server_config_for(false, max_jobs, None, None, 3600)
+                .err()
+                .expect("out-of-range --max-jobs must be rejected");
+            assert!(
+                err.to_string().contains("--max-jobs must be between 1 and 4096"),
+                "{err}"
+            );
+        }
+        let err = server_config_for(
+            false,
+            128,
+            Some(PathBuf::from("a.jsonl")),
+            Some(PathBuf::from("b.sqlite")),
+            3600,
+        )
+        .err()
+        .expect("--journal with --store must be rejected");
+        assert!(
+            err.to_string().contains("cannot specify both --journal and --store"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn apply_server_ops_config_rejects_invalid_ops_flags_with_clear_errors() {
+        const ADMIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let tenants = dir.join(format!("fluxwright-cli-tenants-{pid}.json"));
+        std::fs::write(
+            &tenants,
+            r#"[{"id":"acme","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#,
+        )
+        .unwrap();
+        let admin_dup = dir.join(format!("fluxwright-cli-tenants-admin-{pid}.json"));
+        std::fs::write(&admin_dup, format!(r#"[{{"id":"acme","token":"{ADMIN}"}}]"#)).unwrap();
+        let missing = dir.join(format!("fluxwright-cli-tenants-missing-{pid}.json"));
+
+        // Every option is passed explicitly so no OTEL_* / FLUXWRIGHT_* env fallback applies.
+        let apply = |webhook: &str, otlp: &str, embed: &str, tenants_file: &Path| {
+            apply_server_ops_config(
+                ServerConfig::new(ADMIN.into()).unwrap(),
+                Some(webhook.into()),
+                Some(otlp.into()),
+                Some("fw-test".into()),
+                Some(embed.into()),
+                Some(tenants_file.to_path_buf()),
+            )
+        };
+        assert!(apply(
+            "whsec-test",
+            "https://otlp.example.com/collector",
+            "'self' https://app.example.com",
+            tenants.as_path()
+        )
+        .is_ok());
+        for (webhook, otlp, embed, tenants_file, expected) in [
+            ("whsec\u{7}", "http://127.0.0.1:4318", "*", tenants.as_path(), "invalid webhook secret"),
+            ("whsec-test", "ftp://127.0.0.1:4318", "*", tenants.as_path(), "invalid OTLP endpoint"),
+            ("whsec-test", "http://u:p@127.0.0.1:4318", "*", tenants.as_path(), "invalid OTLP endpoint"),
+            ("whsec-test", "http://127.0.0.1:4318", "'self'; script-src *", tenants.as_path(), "invalid embed frame-ancestors policy"),
+            ("whsec-test", "http://127.0.0.1:4318", "*", missing.as_path(), "failed to open tenants file"),
+            ("whsec-test", "http://127.0.0.1:4318", "*", admin_dup.as_path(), "must not duplicate the primary admin token"),
+        ] {
+            let err = apply(webhook, otlp, embed, tenants_file)
+                .err()
+                .unwrap_or_else(|| panic!("expected an error containing {expected:?}"));
+            assert!(err.to_string().contains(expected), "{expected:?} not in {err}");
+        }
+        let _ = std::fs::remove_file(&tenants);
+        let _ = std::fs::remove_file(&admin_dup);
+    }
+
+    #[test]
+    fn ops_flags_win_over_env_and_empty_flags_fall_back_to_env() {
+        // PATH is set on every CI runner; the second name is set nowhere.
+        let unset = "FLUXWRIGHT_CLI_TEST_NEVER_SET_7F3A";
+        let path_env = std::env::var("PATH").expect("PATH is set");
+        assert_eq!(resolve_opt_with_env(Some("cli".into()), "PATH").as_deref(), Some("cli"));
+        assert_eq!(resolve_opt_with_env(Some(String::new()), "PATH"), Some(path_env.clone()));
+        assert_eq!(resolve_opt_with_env(None, "PATH"), Some(path_env.clone()));
+        assert_eq!(resolve_opt_with_env(None, unset), None);
+        assert_eq!(resolve_opt_with_env(Some(String::new()), unset), None);
+        assert_eq!(
+            resolve_path_with_env(Some(PathBuf::from("t.json")), "PATH"),
+            Some(PathBuf::from("t.json"))
+        );
+        assert_eq!(resolve_path_with_env(None, "PATH"), Some(PathBuf::from(path_env)));
+        assert_eq!(resolve_path_with_env(None, unset), None);
+    }
+
+    #[test]
     fn validate_fast_cdp_endpoint_checks_syntax() {
         assert_eq!(
             validate_fast_cdp_endpoint("WS://127.0.0.1:9222/devtools/browser/1").unwrap(),

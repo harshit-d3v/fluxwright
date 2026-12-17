@@ -80,10 +80,10 @@ The full Node API is in [bindings/node/README.md](bindings/node/README.md) and t
 
 Fluxwright ships E2E testing batteries across Rust, Node/TypeScript, and Python on top of the pooled Chrome fleet:
 
-- **Auto-retrying `expect()` assertions:** web-first page and locator matchers (`toBeVisible`, `toHaveText`, `toContainText`, `toHaveValue`, `toHaveAttribute`, `toHaveClass`, `toHaveCount`, `toHaveTitle`, `toHaveURL`, `.not`, custom timeouts) across Rust (`expect_page` / `expect_locator`), Node/TS (`expect`), and Python (`expect` and `expect.soft`).
+- **Auto-retrying `expect()` assertions:** web-first page and locator matchers (`toBeVisible`, `toHaveText`, `toContainText`, `toHaveValue`, `toHaveAttribute`, `toHaveClass`, `toHaveCount`, `toHaveTitle`, `toHaveURL`, `.not`, custom timeouts) across Rust (`expect_page` / `expect_locator`), Node/TS (`expect`), and Python (`expect` and `expect.soft`), plus `expect.poll(fn)` (Rust `expect_poll`) to retry any sync or async function until a matcher passes.
 - **Playwright-compatible `.zip` tracing:** `context.tracing.start()` / `startChunk()` / `stopChunk()` / `stop({ path })` records actions, screencast frames, bounded DOM `frame-snapshot` events, console logs, and network events into `.zip` archives that open in Playwright Trace Viewer (`npx playwright show-trace trace.zip`).
 - **Video recording & visual regression:** `recordVideo` (`record_video_dir` in Python) + `page.video()` records WebM (via `ffmpeg`) or MJPEG-in-AVI fallback; `expect(page | locator).toHaveScreenshot()` (`to_have_screenshot`) runs auto-retrying PNG pixel diffs with animation freezing and `FLUXWRIGHT_UPDATE_SNAPSHOTS=1`.
-- **Built-in test runners:** Node ships `fluxwright/test` (`test`, `expect`, `defineConfig`, `createFluxwrightFixtures` for `node:test`/Vitest) and the `fluxwright-test` CLI (parallel `--workers`, `--shard`, `--retries`, `--grep`, `--trace`, `--video`, `--screenshot`, HTML/JSON/list reporters). Python auto-loads a built-in `pytest` plugin (`pytest11`) providing `playwright`, `browser`, `context`, and `page` fixtures with failure artifacts.
+- **Built-in test runners:** Node ships `fluxwright/test` (`test`, `expect`, `defineConfig`, `createFluxwrightFixtures` for `node:test`/Vitest) and the `fluxwright-test` CLI (parallel `--workers`, `--shard`, `--retries`, `--grep`, `--trace`, `--video`, `--screenshot`, HTML/JSON/JUnit/list reporters). Python auto-loads a built-in `pytest` plugin (`pytest11`) providing `playwright`, `browser`, `context`, and `page` fixtures with failure artifacts.
 
 ```ts
 // example.spec.mjs — run with: npx fluxwright-test --workers=4 --retries=1 --reporter=list,html
@@ -197,7 +197,8 @@ Reproduce on Linux/macOS/Windows with `cargo run --release -p fluxwright-benchma
 
 ```toml
 [dependencies]
-fluxwright = "0.14"
+fluxwright = "0.16"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
@@ -229,7 +230,34 @@ async fn main() -> fluxwright::Result<()> {
 }
 ```
 
-Requires Rust 1.95+ and Chrome or Chromium (found on the standard install paths, or set `FLUXWRIGHT_CHROMIUM`, `CHROME` or `CHROMIUM`). `--no-sandbox` is off unless you set `FLUXWRIGHT_NO_SANDBOX=1` (logs a warning).
+Requires Rust 1.95+. For local launches, install Chrome or Chromium (found on the standard install paths, or set `FLUXWRIGHT_CHROMIUM`, `CHROME` or `CHROMIUM`). `--no-sandbox` is off unless you set `FLUXWRIGHT_NO_SANDBOX=1` (logs a warning).
+
+### Connect to an existing Chrome
+
+Use `BrowserEngine::connect_over_cdp` to attach to an externally managed Chrome. The runner does not need a local Chrome installation. A loopback address such as `http://127.0.0.1:9222` uses `/json/version` discovery. For a hosted browser, use its full browser-level `wss://` CDP URL, including any path and query. Supply the endpoint via `BROWSER_CDP_URL` and keep it out of logs.
+
+The example sets and prints the title of a disposable page. Closing the page and shutting down the engine leaves the externally managed Chrome running.
+
+```rust
+use std::time::Duration;
+
+use fluxwright::BrowserEngine;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = std::env::var("BROWSER_CDP_URL")?;
+    let engine = BrowserEngine::connect_over_cdp(endpoint)
+        .await
+        .map_err(|_| "could not attach to Chrome")?;
+
+    let page = engine.acquire().await?;
+    page.evaluate("document.title = 'Fluxwright remote tab'").await?;
+    println!("{}", page.title().await?);
+    page.close().await?;
+    engine.shutdown(Duration::from_secs(5)).await?;
+    Ok(())
+}
+```
 
 | Crate | Role |
 |-------|------|
