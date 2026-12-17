@@ -1,17 +1,15 @@
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-#[cfg(windows)]
-use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::error::{Error, IgnoreDefaultArgs, LaunchOptions, Result};
@@ -680,7 +678,7 @@ pub fn sweep_stale_profiles() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn ws_url_from_line(line: &str) -> Option<String> {
     let line = line.trim();
     if let Some(rest) = line.strip_prefix("DevTools listening on ") {
@@ -697,7 +695,7 @@ fn ws_url_from_line(line: &str) -> Option<String> {
         .filter(|s| s.starts_with("ws://"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 async fn try_read_port_file(port_file: &Path) -> Result<Option<String>> {
     let text = match tokio::fs::read_to_string(port_file).await {
         Ok(t) => t,
@@ -729,7 +727,7 @@ async fn try_read_port_file(port_file: &Path) -> Result<Option<String>> {
     Ok(Some(url))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn push_tail(tail: &mut std::collections::VecDeque<String>, line: String) {
     if tail.len() == 16 {
         tail.pop_front();
@@ -737,7 +735,7 @@ fn push_tail(tail: &mut std::collections::VecDeque<String>, line: String) {
     tail.push_back(line);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 async fn wait_devtools_url(
     child: &mut Child,
     user_data_dir: &Path,
@@ -764,6 +762,11 @@ async fn wait_devtools_url(
     let mut stderr_tail = std::collections::VecDeque::with_capacity(16);
     let mut stderr_open = true;
     let start = tokio::time::Instant::now();
+    // Recreating a sleep on every line can postpone the port file check
+    // indefinitely. Keep the timer across reads and prefer a due tick.
+    let period = Duration::from_millis(30);
+    let mut poll = tokio::time::interval_at(start + period, period);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if let Some(status) = child.try_wait()? {
             while let Ok(msg) = rx.try_recv() {
@@ -786,16 +789,16 @@ async fn wait_devtools_url(
         }
         tokio::select! {
             biased;
+            _ = poll.tick() => {
+                if let Some(url) = try_read_port_file(&port_file).await? {
+                    return Ok(url);
+                }
+            }
             msg = rx.recv(), if stderr_open => match msg {
                 Some(StderrMsg::Url(url)) => return Ok(url),
                 Some(StderrMsg::Line(line)) => push_tail(&mut stderr_tail, line),
                 None => stderr_open = false,
             },
-            _ = sleep(Duration::from_millis(30)) => {
-                if let Some(url) = try_read_port_file(&port_file).await? {
-                    return Ok(url);
-                }
-            }
         }
     }
 }
@@ -1023,7 +1026,6 @@ mod tests {
         assert!(!all_ignored.iter().any(|a| a.starts_with("--js-flags=")));
     }
 
-    #[cfg(windows)]
     #[test]
     fn ws_url_from_line_parses_banner_and_inline_urls() {
         assert_eq!(
@@ -1037,7 +1039,6 @@ mod tests {
         assert_eq!(ws_url_from_line("nothing to see here"), None);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn try_read_port_file_parses_formats_and_incomplete_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -1062,6 +1063,39 @@ mod tests {
             try_read_port_file(&port_file).await.unwrap(),
             Some("ws://127.0.0.1:9222/custom".into())
         );
+    }
+
+    // Exercise the Windows discovery loop on every host, even where real
+    // Chromium uses the pipe transport. Re-enter just this test as a child.
+    #[tokio::test]
+    async fn noisy_stderr_does_not_starve_devtools_port_file() {
+        const CHILD: &str = "FLUXWRIGHT_TEST_NOISY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::fs::write("DevToolsActivePort", "9222\n/devtools/browser/test\n").unwrap();
+            for _ in 0..3000 {
+                eprintln!("browser startup progress");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::noisy_stderr_does_not_starve_devtools_port_file",
+                "--nocapture",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result = wait_devtools_url(&mut child, dir.path(), Duration::from_secs(3)).await;
+        let _ = child.kill().await;
+        assert_eq!(result.unwrap(), "ws://127.0.0.1:9222/devtools/browser/test");
     }
 
     #[cfg(windows)]
