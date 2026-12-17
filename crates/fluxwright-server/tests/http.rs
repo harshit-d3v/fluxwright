@@ -895,6 +895,8 @@ async fn executes_navigation_and_wait_steps() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn executes_init_script_and_tag_steps() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     let app = axum::Router::new()
         .route(
             "/",
@@ -919,7 +921,9 @@ async fn executes_init_script_and_tag_steps() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = format!("http://127.0.0.1:{port}");
 
+    phase("build server");
     let server = server().await;
+    phase("submit");
     let sub = submit(
         &server,
         json!({ "steps": [
@@ -935,13 +939,16 @@ async fn executes_init_script_and_tag_steps() {
     )
     .await;
 
+    phase("wait for job");
     let job = finish(&server, sub).await;
     assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
     let results = job.results.unwrap();
     assert_eq!(results[2], json!("99"));
     assert_eq!(results[7], json!([5, "js-ok", "rgb(0, 128, 0)", "19px"]));
 
+    phase("shutdown");
     server.shutdown(Duration::from_secs(5)).await.unwrap();
+    phase("test body complete");
 }
 
 async fn connect_cdp_ws(
@@ -1441,6 +1448,8 @@ async fn get_authed(server: &HttpServer, method: &str, path: &str) -> (StatusCod
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_screencast_and_human_in_the_loop_job() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1463,6 +1472,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     let app_url = format!("http://127.0.0.1:{}", app_listener.local_addr().unwrap().port());
     let app_task = tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
 
+    phase("build server");
     let server = server().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1471,6 +1481,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
         async move { axum::serve(listener, router).await }
     });
 
+    phase("submit");
     let sub = submit(
         &server,
         json!({
@@ -1485,6 +1496,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     .await;
     let job_id = sub.id.to_string();
 
+    phase("wait for pause");
     // Wait until the job is registered live and paused at pause_for_human.
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -1504,13 +1516,16 @@ async fn live_screencast_and_human_in_the_loop_job() {
     .expect("live paused session did not appear");
 
     // Mint single-use ticket and connect WebSocket without Bearer header.
+    phase("mint ticket");
     let (status, ticket_json) = get_authed(&server, "POST", &format!("/v1/live/{job_id}/ticket")).await;
     assert_eq!(status, StatusCode::OK, "{ticket_json}");
     let ws_path = ticket_json["ws_url"].as_str().unwrap().to_string();
     let ws_url = format!("ws://{addr}{ws_path}");
+    phase("websocket handshake");
     let mut ws = connect_cdp_ws(&ws_url, None).await;
 
     // Reusing the same single-use ticket must be rejected (401 Unauthorized).
+    phase("replay check");
     let replay_err = tokio_tungstenite::connect_async(&ws_url).await.unwrap_err();
     assert!(
         matches!(
@@ -1521,6 +1536,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     );
 
     // Wait for status + at least one valid JPEG frame.
+    phase("wait for JPEG and status");
     let mut saw_status = false;
     let mut saw_jpeg = false;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1547,6 +1563,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     .await
     .expect("timed out waiting for status + JPEG screencast frame");
 
+    phase("send commands");
     // Drive the paused page as a human operator via HITL WebSocket messages.
     for cmd in [
         json!({ "type": "mouse", "event": "mousePressed", "x": 80, "y": 40, "button": "left", "clickCount": 1 }),
@@ -1559,6 +1576,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
         ws.send(Message::Text(cmd.to_string().into())).await.unwrap();
     }
 
+    phase("wait for resume");
     let job = finish(&server, sub).await;
     assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
     let results = job.results.unwrap();
@@ -1566,9 +1584,11 @@ async fn live_screencast_and_human_in_the_loop_job() {
     assert_eq!(results[2], json!("human-42"));
 
     drop(ws);
+    phase("shutdown");
     server.shutdown(Duration::from_secs(5)).await.unwrap();
     srv_handle.abort();
     app_task.abort();
+    phase("test body complete");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2766,7 +2786,10 @@ async fn managed_session_ttl_expires_and_frees_slot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_scrape_returns_multiple_formats_in_one_call() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    phase("warm browser");
     let engine = BrowserEngine::builder()
         // Keep browser startup outside the scrape job's timeout.
         .min_browsers(1)
@@ -2779,6 +2802,7 @@ async fn sync_scrape_returns_multiple_formats_in_one_call() {
         .unwrap();
     let server = HttpServer::new(engine, ServerConfig::new(TOKEN.into()).unwrap()).unwrap();
 
+    phase("scrape");
     let (st, body) = request(
         &server,
         "POST",
@@ -2811,10 +2835,13 @@ async fn sync_scrape_returns_multiple_formats_in_one_call() {
     assert!(pdf.starts_with(b"%PDF-"));
 
     // Synchronous scrapes must not pollute the async /v1/jobs stats ring.
+    phase("stats");
     let (st_jobs, _) = request(&server, "GET", "/v1/stats", Value::Null).await;
     assert_eq!(st_jobs, StatusCode::OK);
 
+    phase("shutdown");
     server.shutdown(Duration::from_secs(5)).await.unwrap();
+    phase("test body complete");
 }
 
 #[tokio::test(flavor = "multi_thread")]
