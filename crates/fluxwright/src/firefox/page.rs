@@ -18,6 +18,14 @@ impl FirefoxPage {
         let opened = async {
             let session = Session::connect(browser.ws_url()).await?;
             let context = session.first_context().await?;
+            session
+                .send(
+                    "session.subscribe",
+                    serde_json::json!({
+                        "events":["log.entryAdded"], "contexts":[&context]
+                    }),
+                )
+                .await?;
             Ok((session, context))
         }
         .await;
@@ -32,6 +40,30 @@ impl FirefoxPage {
                 Err(err)
             }
         }
+    }
+
+    /// Snapshot of the last 1000 console entries in this page's subscription.
+    pub fn console_messages(&self) -> Vec<crate::ConsoleMessage> {
+        self.session
+            .logs
+            .lock()
+            .unwrap()
+            .console
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Snapshot of the last 1000 uncaught JavaScript exceptions.
+    pub fn page_errors(&self) -> Vec<crate::PageError> {
+        self.session
+            .logs
+            .lock()
+            .unwrap()
+            .errors
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Click the center of an in-view element using a native BiDi pointer.

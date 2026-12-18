@@ -225,8 +225,67 @@ impl Drop for PendingCommand<'_> {
     }
 }
 
+/// Keep bounded snapshots for the subscribed page. Never block the
+/// transport reader waiting on a user event handler.
+#[derive(Default)]
+struct PageLogs {
+    console: std::collections::VecDeque<crate::ConsoleMessage>,
+    errors: std::collections::VecDeque<crate::PageError>,
+}
+
+impl PageLogs {
+    fn record(&mut self, params: &Value) {
+        const LIMIT: usize = 1000;
+        let text = params["text"].as_str().unwrap_or_default();
+        match params["type"].as_str() {
+            Some("console") => {
+                let method = params["method"].as_str().unwrap_or("log");
+                let kind = if method == "warn" { "warning" } else { method };
+                if self.console.len() == LIMIT {
+                    self.console.pop_front();
+                }
+                self.console.push_back(crate::ConsoleMessage {
+                    kind: kind.into(),
+                    text: text.into(),
+                });
+            }
+            Some("javascript") => {
+                let (name, message) = text
+                    .split_once(": ")
+                    .filter(|(name, _)| name.ends_with("Error"))
+                    .unwrap_or(("", text));
+                let stack = params["stackTrace"]["callFrames"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| {
+                        format!(
+                            "{}@{}:{}:{}",
+                            f["functionName"].as_str().unwrap_or_default(),
+                            f["url"].as_str().unwrap_or_default(),
+                            f["lineNumber"].as_u64().unwrap_or(0) + 1,
+                            f["columnNumber"].as_u64().unwrap_or(0) + 1
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if self.errors.len() == LIMIT {
+                    self.errors.pop_front();
+                }
+                self.errors.push_back(crate::PageError {
+                    name: name.into(),
+                    message: message.into(),
+                    stack,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A WebDriver BiDi session on one WebSocket connection.
 pub struct Session {
+    logs: Arc<Mutex<PageLogs>>,
     out: mpsc::UnboundedSender<Message>,
     pending: Arc<Pending>,
     next_id: AtomicU64,
@@ -265,6 +324,8 @@ impl Session {
             writer_pending.close();
         });
         let routes = pending.clone();
+        let logs = Arc::new(Mutex::new(PageLogs::default()));
+        let events = logs.clone();
         let reader = tokio::spawn(async move {
             while let Some(Ok(msg)) = source.next().await {
                 let text = match msg {
@@ -275,7 +336,12 @@ impl Session {
                 let Ok(reply) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                // Events carry no id, and nothing uses them yet.
+                if reply["type"] == "event" {
+                    if reply["method"] == "log.entryAdded" {
+                        events.lock().unwrap().record(&reply["params"]);
+                    }
+                    continue;
+                }
                 let Some(id) = reply.get("id").and_then(Value::as_u64) else {
                     continue;
                 };
@@ -287,6 +353,7 @@ impl Session {
             routes.close();
         });
         let session = Self {
+            logs,
             out,
             pending,
             next_id: AtomicU64::new(1),
@@ -494,6 +561,22 @@ mod tests {
         sender.join().unwrap();
     }
 
+    #[test]
+    fn logs_are_bounded_and_unknown_events_are_ignored() {
+        let mut logs = PageLogs::default();
+        for i in 0..1002 {
+            logs.record(&json!({"type":"console","method":"warn","text":i.to_string()}));
+            logs.record(&json!({"type":"javascript","text":format!("TypeError: {i}")}));
+        }
+        logs.record(&json!({"type":"other"}));
+        assert_eq!(logs.console.len(), 1000);
+        assert_eq!(logs.errors.len(), 1000);
+        assert_eq!(logs.console[0].kind, "warning");
+        assert_eq!(logs.console[0].text, "2");
+        assert_eq!(logs.errors[0].name, "TypeError");
+        assert_eq!(logs.errors[0].message, "2");
+    }
+
     #[tokio::test]
     async fn close_fails_waiting_commands_and_rejects_new_ones() {
         let pending = Pending::open();
@@ -513,6 +596,7 @@ mod tests {
         let (out, mut outgoing) = mpsc::unbounded_channel();
         let pending = Arc::new(Pending::open());
         let session = Arc::new(Session {
+            logs: Default::default(),
             out,
             pending: pending.clone(),
             next_id: AtomicU64::new(1),

@@ -233,3 +233,74 @@ async fn native_input_survives_missing_element_and_invalid_key() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs native Firefox with WebDriver BiDi"]
+async fn page_logs_are_routed_and_isolated() {
+    use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
+    use fluxwright::{BrowserEngine, PageBackend};
+    use std::time::Duration;
+    let options = || FirefoxOptions {
+        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
+            .unwrap_or_else(|| "firefox".into())
+            .into(),
+        headless: true,
+    };
+    let url = serve("<!doctype html><title>logs</title><script>console.warn('before-load'); setTimeout(()=>{throw new TypeError('async-failure')}, 10)</script>").await;
+    BrowserEngine::run_isolated::<FirefoxPage, ()>(
+        options(),
+        Duration::from_secs(45),
+        async |page| {
+            page.goto(&url).await?;
+            assert_eq!(page.evaluate("console.log('after-load'); 42").await?, 42);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let messages = page.console_messages();
+                    if messages
+                        .iter()
+                        .any(|m| m.kind == "warning" && m.text.contains("before-load"))
+                        && messages
+                            .iter()
+                            .any(|m| m.kind == "log" && m.text.contains("after-load"))
+                        && page
+                            .page_errors()
+                            .iter()
+                            .any(|e| e.message.contains("async-failure"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "messages {:?} errors {:?}",
+                    page.console_messages(),
+                    page.page_errors()
+                )
+            });
+            assert_eq!(page.evaluate("document.title").await?, "logs");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    BrowserEngine::run_isolated::<FirefoxPage, ()>(
+        options(),
+        Duration::from_secs(45),
+        async |page| {
+            assert!(!page
+                .console_messages()
+                .iter()
+                .any(|m| m.text.contains("before-load")));
+            assert!(!page
+                .page_errors()
+                .iter()
+                .any(|e| e.message.contains("async-failure")));
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+}
