@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Use a fresh counter directory for each invocation of the benchmark.
+: "${TRIAL_STATE:?need a private empty directory}"
+if mkdir "$TRIAL_STATE/first" 2>/dev/null || mkdir "$TRIAL_STATE/second" 2>/dev/null; then
+    kill -KILL "$$"
+fi
+exec /usr/bin/chromium "$@"

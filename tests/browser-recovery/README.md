@@ -1,0 +1,46 @@
+# Browser recovery checks
+
+Run from the repository root. Outputs may contain local paths and diagnostic logs. Keep them outside source control. Use a fresh output directory or filename for each trial.
+
+## Native tests
+
+Set FLUXWRIGHT_CHROMIUM to a local browser executable. Set FLUXWRIGHT_FIREFOX to the native Firefox executable to include its experimental BiDi cases. Run the same command on each supported host. Cross compilation alone cannot validate browser launch or teardown.
+
+    python3 tests/browser-recovery/native_repro.py --out native-results.jsonl
+
+Use --package fluxwright for just the five Firefox cases, including the shared Chromium contract. The default three rounds use exact test filters. The outer 210-second timeout leaves the HTTP tests time to report a failure from their own 180-second guard. Inspect each JSON line for the case, head, round, result, duration and logs.
+
+On a Mac configured for remote automation, safari_check.py uses Selenium with Apple's safaridriver and a loopback fixture. It is a reference smoke test. It does not validate a Fluxwright Safari backend.
+
+## One-CPU Chromium probe on Linux
+
+Use an isolated machine where the benchmark can terminate its own browser processes. The short test checks recovery and cleanup. RSS growth needs a longer run with at least 90 post-warmup samples.
+
+    cargo build --release --locked -p fluxwright-benchmarks --bin fluxwright-benchmarks
+    export FLUXWRIGHT_CHROMIUM=/usr/bin/chromium
+    d=tests/browser-recovery
+    mkdir -p "$d/logs"
+    python3 "$d/pressure.py" target/release/fluxwright-benchmarks "$d/logs/normal" 5 2
+    python3 "$d/report.py" "$d/logs"
+    python3 "$d/jobs.py" "$d/logs"
+    python3 "$d/attempts.py" "$d/logs/normal"
+
+The last two pressure arguments select zero or five competing workers and the duration in minutes. The harness pins itself and its descendants to the first available CPU. Use taskset to choose another. The benchmark selects browsers at least five seconds old at two-second intervals. A job in progress can finish after the deadline. Review context.json, latest.json and trace.log even when the health gate fails. Use standard Python with assertions enabled for the audit scripts. jobs.py verifies normal worker priority, completed attempts, signal targets and cleanup. attempts.py assumes sequential acquisition and must be omitted when racing launches.
+
+The optional Linux wrappers use the Debian Chromium installation. no-window skips the startup window. windowless additionally disables GPU and software rasterization. direct-windowless bypasses the distribution wrapper. lose-first-two requires TRIAL_STATE pointing to an empty temporary directory and deliberately terminates its first two invocations. Keep these controls separate from the default launch. On the experimental acquisition branch alone, setting FLUXWRIGHT_PILOT=1 races three acquisitions, increasing resource use and changing per-browser capacity. Unset the variable to disable it.
+
+audit_soak.py accepts a long-run directory containing progress.log, latest.json and exit.status. The comparison subdirectory contains a separate single-tab loopback benchmark.
+
+## Public Firefox consumer
+
+The standalone consumer pins the three 0.16.3 packages and tests them via local overrides. Use a fresh checkout and the default Cargo target directory.
+
+    d=tests/browser-recovery
+    cargo package --locked --no-verify -p fluxwright-cdp -p fluxwright-core -p fluxwright
+    mkdir "$d/packed"
+    for name in fluxwright-cdp fluxwright-core fluxwright; do
+        tar -xzf "target/package/$name-0.16.3.crate" -C "$d/packed"
+    done
+    CHECK_LIVE_TIMEOUT=1 cargo run --locked --manifest-path "$d/consumer/Cargo.toml"
+
+This exercises cancellation, a pending command deadline, a fresh job, event snapshots, trusted input, DOM evaluation and PNG capture. It does not verify registry installation.
