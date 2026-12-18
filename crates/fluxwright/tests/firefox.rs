@@ -1,0 +1,188 @@
+#![cfg(feature = "experimental-firefox")]
+//! Drives a real Firefox over WebDriver BiDi. Needs Firefox: run with `--ignored`, with
+//! FLUXWRIGHT_FIREFOX set to its path (default: `firefox` on PATH).
+
+use std::path::PathBuf;
+
+use fluxwright::firefox::{Error, Firefox, Session};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Serves `html` on a loopback port for every request, until the test ends.
+async fn serve(html: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+#[tokio::test]
+#[ignore = "needs Firefox: run with --ignored (FLUXWRIGHT_FIREFOX sets its path)"]
+async fn drives_firefox_over_bidi() {
+    let exe =
+        PathBuf::from(std::env::var("FLUXWRIGHT_FIREFOX").unwrap_or_else(|_| "firefox".into()));
+    let url = serve("<!doctype html><title>BiDi Test</title><p id=p>hello</p>").await;
+
+    let firefox = Firefox::launch(&exe, true).await.expect("launch Firefox");
+    assert!(
+        firefox.ws_url().starts_with("ws://127.0.0.1:"),
+        "{}",
+        firefox.ws_url()
+    );
+    let session = Session::connect(firefox.ws_url())
+        .await
+        .expect("BiDi session");
+    let context = session.first_context().await.expect("browsing context");
+    session.navigate(&context, &url).await.expect("navigate");
+
+    assert_eq!(
+        session.evaluate(&context, "document.title").await.unwrap(),
+        json!("BiDi Test")
+    );
+    assert_eq!(
+        session
+            .evaluate(&context, "Promise.resolve(41 + 1)")
+            .await
+            .unwrap(),
+        json!(42)
+    );
+    assert_eq!(
+        session
+            .evaluate(
+                &context,
+                "({ text: document.getElementById('p').textContent, n: [1, 2] })"
+            )
+            .await
+            .unwrap(),
+        json!({ "text": "hello", "n": [1, 2] })
+    );
+    match session
+        .evaluate(&context, "(() => { throw new Error('boom') })()")
+        .await
+    {
+        Err(Error::Evaluation(text)) => assert!(text.contains("boom"), "{text}"),
+        other => panic!("expected Error::Evaluation, got {other:?}"),
+    }
+    match session.send("no.such.command", json!({})).await {
+        Err(Error::Command { .. }) => {}
+        other => panic!("expected Error::Command, got {other:?}"),
+    }
+
+    let png = session.screenshot(&context).await.expect("screenshot");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+    session.end().await.expect("session.end");
+    drop(session);
+    firefox.close().await;
+}
+
+#[cfg(feature = "experimental-page")]
+async fn page_contract<P: fluxwright::PageBackend>(page: &P, url: &str) -> Result<(), P::Error> {
+    page.goto(url).await?;
+    assert_eq!(
+        page.evaluate(
+            "Promise.resolve([document.title, document.querySelector('p').textContent, 42])"
+        )
+        .await?,
+        json!(["Shared fixture", "loaded", 42])
+    );
+    assert!(page
+        .evaluate("(() => { throw new Error('expected') })()")
+        .await
+        .is_err());
+    // A failed evaluation must leave subsequent operations usable.
+    assert!(page.screenshot().await?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    Ok(())
+}
+
+#[cfg(feature = "experimental-page")]
+#[tokio::test]
+#[ignore = "needs stock Firefox and Chromium, both using a loopback fixture"]
+async fn common_page_contract() {
+    use fluxwright::{BrowserEngine, JobOptions};
+    use fluxwright::firefox::FirefoxPage;
+    use std::time::Duration;
+
+    let url = serve("<!doctype html><title>Shared fixture</title><p>loaded</p>").await;
+    let engine = BrowserEngine::builder()
+        .max_browsers(1)
+        .max_contexts_per_browser(1)
+        .build()
+        .await
+        .unwrap();
+    let result = engine
+        .run(JobOptions::default().retries(0), |page| {
+            let url = url.clone();
+            async move { page_contract(&page, &url).await }
+        })
+        .await;
+    engine.shutdown(Duration::from_secs(10)).await.unwrap();
+    result.expect("Chromium contract");
+
+    let exe =
+        PathBuf::from(std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap_or_else(|| "firefox".into()));
+    let page = FirefoxPage::launch(&exe, true)
+        .await
+        .expect("Firefox launch");
+    let result = page_contract(&page, &url).await;
+    page.close().await.expect("end Firefox session");
+    result.expect("Firefox contract");
+}
+
+#[cfg(feature = "experimental-page")]
+#[tokio::test]
+#[ignore = "needs a native Firefox executable"]
+async fn isolated_engine_jobs_use_fresh_profiles() {
+    use fluxwright::{BrowserEngine, IsolatedError, PageBackend};
+    use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
+    use std::time::Duration;
+
+    let options = || FirefoxOptions {
+        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
+            .unwrap_or_else(|| "firefox".into())
+            .into(),
+        headless: true,
+    };
+    let url = serve("<!doctype html><title>Shared fixture</title><p>loaded</p>").await;
+    let budget = Duration::from_secs(45);
+    let first = BrowserEngine::run_isolated::<FirefoxPage, ()>(options(), budget, async |page| {
+        page.goto(&url).await?;
+        page.evaluate("localStorage.setItem('probe', 'first')")
+            .await?;
+        assert_eq!(
+            page.evaluate("localStorage.getItem('probe')").await?,
+            json!("first")
+        );
+        page.evaluate("(() => { throw new Error('job error') })()")
+            .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        matches!(&first, Err(IsolatedError::Backend(Error::Evaluation(message))) if message.contains("job error")),
+        "{first:?}"
+    );
+    BrowserEngine::run_isolated::<FirefoxPage, ()>(options(), budget, async |page| {
+        page_contract(page, &url).await?;
+        assert_eq!(
+            page.evaluate("localStorage.getItem('probe')").await?,
+            json!(null)
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

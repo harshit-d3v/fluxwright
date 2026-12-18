@@ -35,3 +35,10 @@ pub use fluxwright_cdp::{
     Selector, SnapshotOptions, StorageItem, StorageState, StyleTagOptions, WaitPolling, WaitState,
     WaitUntil, WebSocketEvent, Worker, WorkerEvent, FRAME_ID_PREFIX,
 };
+
+#[cfg(feature = "experimental-page")]
+pub use fluxwright_core::{IsolatedError, IsolatedPage, PageBackend};
+
+/// Opt-in one-shot Firefox jobs over WebDriver BiDi. No pool integration.
+#[cfg(feature = "experimental-firefox")]
+pub mod firefox;
