@@ -843,8 +843,11 @@ async fn run_soak(
             failures += 1;
             if trace {
                 eprintln!(
-                    "failure seconds={} job={jobs} error={err}",
-                    start.elapsed().as_secs()
+                    "failure seconds={} job={jobs} elapsed_ms={} retryable={} total_retries={} error={err}",
+                    start.elapsed().as_secs(),
+                    t0.elapsed().as_millis(),
+                    err.is_retryable(),
+                    engine.metrics().await.job_retry_count
                 );
             }
             *reasons.entry(err.to_string()).or_default() += 1;
