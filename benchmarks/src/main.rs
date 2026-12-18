@@ -814,7 +814,7 @@ async fn run_soak(
     let open_fds_start = count_open_fds();
     let mut builder = BrowserEngine::builder()
         .max_browsers(3)
-        .max_contexts_per_browser(6)
+        .max_contexts_per_browser(if std::env::var_os("FLUXWRIGHT_PILOT").is_some() {1} else {6})
         .recycle_after_jobs(50)
         .memory_ceiling_mb(16_384);
     if let Some(c) = chrome {

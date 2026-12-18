@@ -902,7 +902,21 @@ impl Engine {
             let mut leased = None;
             debug!(target: "fluxwright_attempt", event = "acquire", attempt);
             let result = tokio::time::timeout(timeout, async {
-                let page = self.acquire_job(&opts).await?;
+                let page = if std::env::var_os("FLUXWRIGHT_PILOT").is_some() {
+                    // Trial only: first usable lease wins. The callback runs once.
+                    let mut candidates = std::pin::pin!(futures_util::stream::FuturesUnordered::new());
+                    for _ in 0..3 {
+                        candidates.push(self.acquire_job(&opts));
+                    }
+                    loop {
+                        let result = futures_util::StreamExt::next(&mut candidates).await.unwrap();
+                        if result.is_ok() || candidates.is_empty() {
+                            break result?;
+                        }
+                    }
+                } else {
+                    self.acquire_job(&opts).await?
+                };
                 leased = Some(page.browser_pid());
                 debug!(target: "fluxwright_attempt", event = "lease", attempt,
                     pid = page.browser_pid(), elapsed_ms = started.elapsed().as_millis() as u64);
