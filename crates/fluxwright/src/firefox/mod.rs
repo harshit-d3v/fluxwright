@@ -16,7 +16,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -60,6 +60,60 @@ pub struct Firefox {
     profile: tempfile::TempDir,
 }
 
+// An inherited Windows pipe writer can outlive Firefox. A blocking read
+// owned by Tokio would then hold up shutdown even after task cancellation.
+// Bound the amount of stderr retained during discovery and keep draining
+// after the banner so a full diagnostic pipe cannot block the browser.
+fn stderr_lines(stderr: std::io::PipeReader) -> std::io::Result<mpsc::Receiver<String>> {
+    let (tx, rx) = mpsc::channel(16);
+    std::thread::Builder::new()
+        .name("firefox-stderr".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while !tx.is_closed() {
+                line.clear();
+                match reader.by_ref().take(8192).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                if tx
+                    .blocking_send(String::from_utf8_lossy(&line).trim_end().to_owned())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        })?;
+    Ok(rx)
+}
+
+async fn endpoint(child: &mut Child, mut lines: mpsc::Receiver<String>) -> Result<String> {
+    let mut seen = std::collections::VecDeque::with_capacity(16);
+    let deadline = tokio::time::sleep(LAUNCH_TIMEOUT);
+    tokio::pin!(deadline);
+    let reason = loop {
+        tokio::select! {
+            biased;
+            _ = &mut deadline => break format!("no BiDi WebSocket within {} s", LAUNCH_TIMEOUT.as_secs()),
+            status = child.wait() => break format!("Firefox exited before BiDi started ({status:?})"),
+            line = lines.recv() => {
+                let Some(line) = line else { break "Firefox closed stderr before BiDi started".into() };
+                if let Some(url) = line.strip_prefix("WebDriver BiDi listening on ") {
+                    return Ok(url.trim().to_owned());
+                }
+                if seen.len() == 16 { seen.pop_front(); }
+                seen.push_back(line);
+            }
+        }
+    };
+    Err(Error::Launch(format!(
+        "{reason}: {}",
+        Vec::from(seen).join(" | ")
+    )))
+}
+
 impl Firefox {
     /// Starts `exe` and waits for the line it prints on stderr with its BiDi WebSocket URL
     /// (`WebDriver BiDi listening on ws://127.0.0.1:<port>`; port 0 picks a free one).
@@ -81,51 +135,28 @@ impl Firefox {
         if headless {
             cmd.arg("--headless");
         }
+        let (reader, writer) = std::io::pipe().map_err(|e| Error::Launch(e.to_string()))?;
+        let lines = stderr_lines(reader).map_err(|e| Error::Launch(e.to_string()))?;
         cmd.arg("--remote-debugging-port=0")
             .arg("--profile")
             .arg(profile.path())
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(writer)
             .kill_on_drop(true);
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Launch(format!("{}: {e}", exe.display())))?;
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let mut lines = BufReader::new(stderr).lines();
-        let mut seen = std::collections::VecDeque::with_capacity(16);
-        let found = tokio::time::timeout(LAUNCH_TIMEOUT, async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(url) = line.strip_prefix("WebDriver BiDi listening on ") {
-                    return Some(url.trim().to_string());
-                }
-                if seen.len() == 16 {
-                    seen.pop_front();
-                }
-                seen.push_back(line);
-            }
-            None
-        })
-        .await;
-        let ws_url = match found {
-            Ok(Some(url)) => url,
-            Ok(None) => {
-                return Err(Error::Launch(format!(
-                    "Firefox exited before BiDi started: {}",
-                    Vec::from(seen).join(" | ")
-                )))
-            }
-            Err(_) => {
-                return Err(Error::Launch(format!(
-                    "no BiDi WebSocket within {} s: {}",
-                    LAUNCH_TIMEOUT.as_secs(),
-                    Vec::from(seen).join(" | ")
-                )))
+        drop(cmd);
+        let ws_url = match endpoint(&mut child, lines).await {
+            Ok(url) => url,
+            Err(error) => {
+                // Reap before dropping the profile on a failed handshake.
+                let _ = child.kill().await;
+                return Err(error);
             }
         };
-        // Keep reading stderr: a full pipe would block Firefox.
-        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         Ok(Self {
             child,
             ws_url,
@@ -412,6 +443,56 @@ pub fn remote_value_to_json(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_writer_does_not_block_exit_or_runtime_drop() {
+        use std::io::Write;
+        let (reader, mut retained) = std::io::pipe().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .arg("--list")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let result = endpoint(&mut child, stderr_lines(reader).unwrap()).await;
+                assert!(matches!(result, Err(Error::Launch(msg)) if msg.contains("exited")));
+            });
+            drop(rt);
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waited for stderr EOF");
+        retained.write_all(&[b'x'; 128 * 1024]).unwrap();
+        drop(retained);
+        task.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stderr_noise_is_bounded_and_invalid_utf8_is_tolerated() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut lines = stderr_lines(reader).unwrap();
+        let sender = std::thread::spawn(move || {
+            writer.write_all(&[0xff; 9000]).unwrap();
+            writeln!(writer, "\nWebDriver BiDi listening on ws://127.0.0.1:9222").unwrap();
+        });
+        assert_eq!(lines.recv().await.unwrap().chars().count(), 8192);
+        assert_eq!(lines.recv().await.unwrap().chars().count(), 808);
+        assert_eq!(
+            lines.recv().await.as_deref(),
+            Some("WebDriver BiDi listening on ws://127.0.0.1:9222")
+        );
+        sender.join().unwrap();
+    }
 
     #[tokio::test]
     async fn close_fails_waiting_commands_and_rejects_new_ones() {
