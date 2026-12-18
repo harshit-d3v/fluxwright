@@ -575,7 +575,14 @@ impl CdpBrowser {
         let (conn, ws_endpoint) = match launched.transport {
             #[cfg(windows)]
             Transport::WebSocket(url) => {
-                let conn = connect_launched_browser(&url, Duration::from_secs(10)).await?;
+                let conn = match connect_launched_browser(&url, Duration::from_secs(10)).await {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        let mut child = launched.child;
+                        let _ = child.kill().await;
+                        return Err(error);
+                    }
+                };
                 (conn, Some(url))
             }
             #[cfg(unix)]
@@ -606,8 +613,15 @@ impl CdpBrowser {
                 let ended = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
                 {
                     Ok(Ok(status)) => format!(" (chrome {status})"),
-                    _ => String::new(),
+                    _ => {
+                        let _ = child.kill().await;
+                        String::new()
+                    }
                 };
+                // No browser exit watcher exists until the first handshake
+                // succeeds. Drain late writers on this early return as well.
+                #[cfg(target_os = "linux")]
+                wait_for_profile_writers(launched.pid).await;
                 return Err(Error::Launch(format!(
                     "chromium did not answer on its DevTools connection: {e}{ended}"
                 )));
