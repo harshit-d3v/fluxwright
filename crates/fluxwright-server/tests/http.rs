@@ -963,7 +963,8 @@ async fn connect_cdp_ws(
             header::HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
         );
     }
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req))
+        .await.expect("local websocket upgrade timed out").unwrap();
     ws
 }
 
@@ -1526,7 +1527,8 @@ async fn live_screencast_and_human_in_the_loop_job() {
 
     // Reusing the same single-use ticket must be rejected (401 Unauthorized).
     phase("replay check");
-    let replay_err = tokio_tungstenite::connect_async(&ws_url).await.unwrap_err();
+    let replay_err = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&ws_url))
+        .await.expect("ticket replay check timed out").unwrap_err();
     assert!(
         matches!(
             replay_err,
@@ -1573,7 +1575,8 @@ async fn live_screencast_and_human_in_the_loop_job() {
         json!({ "type": "mouse", "event": "mouseReleased", "x": 60, "y": 100, "button": "left", "clickCount": 1 }),
         json!({ "type": "resume" }),
     ] {
-        ws.send(Message::Text(cmd.to_string().into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Text(cmd.to_string().into())))
+            .await.expect("live command send timed out").unwrap();
     }
 
     phase("wait for resume");

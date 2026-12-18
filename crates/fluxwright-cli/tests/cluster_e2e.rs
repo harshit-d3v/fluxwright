@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
@@ -50,7 +50,6 @@ struct ManagedProcs {
     // profiles in a directory the test still owns after the worker dies.
     scratch: tempfile::TempDir,
     children: Vec<(String, Child)>,
-    drain_tasks: Vec<JoinHandle<()>>,
     logs: Arc<Mutex<Vec<String>>>,
 }
 
@@ -62,7 +61,6 @@ impl ManagedProcs {
                 .tempdir()
                 .expect("create private cluster temp root"),
             children: Vec::new(),
-            drain_tasks: Vec::new(),
             logs: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -83,10 +81,14 @@ impl ManagedProcs {
         worker_token: &str,
     ) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fluxwright"));
+        // Tokio uses blocking reads for Windows child pipes. Aborting the
+        // async task cannot interrupt a read if a descendant kept a writer.
+        let (stdout, out) = std::io::pipe().unwrap();
+        let (stderr, err) = std::io::pipe().unwrap();
         cmd.args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(out)
+            .stderr(err)
             .env("TMPDIR", self.scratch.path())
             .env("TMP", self.scratch.path())
             .env("TEMP", self.scratch.path())
@@ -100,38 +102,37 @@ impl ManagedProcs {
             cmd.env_remove("FLUXWRIGHT_SERVER_TOKEN");
         }
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
 
-        if let Some(stdout) = child.stdout.take() {
-            self.spawn_drain(label, "stdout", stdout);
-        }
-        if let Some(stderr) = child.stderr.take() {
-            self.spawn_drain(label, "stderr", stderr);
-        }
+        drop(cmd);
         self.children.push((label.to_string(), child));
+        self.spawn_drain(label, "stdout", stdout);
+        self.spawn_drain(label, "stderr", stderr);
     }
 
-    fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-        &mut self,
-        label: &str,
-        stream_name: &str,
-        reader: R,
-    ) {
+    fn spawn_drain(&self, label: &str, stream_name: &str, reader: std::io::PipeReader) {
+        use std::io::{BufRead, BufReader, Read};
         let tag = format!("{label}:{stream_name}");
-        let logs = self.logs.clone();
-        let handle = tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+        let logs = Arc::downgrade(&self.logs);
+        std::thread::Builder::new().name(tag.clone()).spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.by_ref().take(16384).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Some(logs) = logs.upgrade() else { break };
                 let mut guard = logs.lock().unwrap();
                 if guard.len() >= 300 {
                     guard.remove(0);
                 }
-                guard.push(format!("[{tag}] {line}"));
+                guard.push(format!("[{tag}] {}", String::from_utf8_lossy(&line).trim_end()));
             }
-        });
-        self.drain_tasks.push(handle);
+        }).expect("start cluster log reader");
     }
 
     async fn kill_and_wait(&mut self, label: &str) {
@@ -178,9 +179,6 @@ impl Drop for ManagedProcs {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-        }
-        for task in self.drain_tasks.drain(..) {
-            task.abort();
         }
     }
 }
@@ -1277,4 +1275,26 @@ async fn cluster_coordinator_max_per_host_limits_concurrent_host_a_and_runs_host
     );
     assert_eq!(hits_a.load(Ordering::SeqCst), 2);
     assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cluster_log_reader_does_not_hold_runtime_shutdown() {
+    use std::io::Write;
+    let procs = ManagedProcs::new();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let entered = runtime.enter();
+    procs.spawn_drain("test", "stderr", reader);
+    writeln!(writer, "ready").unwrap();
+    let started = std::time::Instant::now();
+    while !procs.dump_logs().contains("[test:stderr] ready") {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(entered);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { drop(runtime); let _ = tx.send(()); });
+    let result = rx.recv_timeout(Duration::from_secs(3));
+    drop(writer);
+    result.expect("runtime waited for stderr EOF");
 }
