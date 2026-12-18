@@ -620,18 +620,29 @@ impl CdpBrowser {
                 // Say how Chrome ended (an OOM kill, a crash, an exit code), if it did: the pipe
                 // closing only shows that it is gone.
                 let mut child = launched.child;
-                let ended = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+                let status = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
                 {
-                    Ok(Ok(status)) => format!(" (chrome {status})"),
+                    Ok(Ok(status)) => Some(status),
                     _ => {
                         let _ = child.kill().await;
-                        String::new()
+                        None
                     }
                 };
                 // No browser exit watcher exists until the first handshake
                 // succeeds. Drain late writers on this early return as well.
                 #[cfg(target_os = "linux")]
                 wait_for_profile_writers(launched.pid).await;
+                // Only a kill observed before our own cleanup counts. A bad
+                // executable, startup timeout or ordinary exit remains a launch error.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if status.as_ref().and_then(ExitStatusExt::signal) == Some(libc::SIGKILL) {
+                        tracing::warn!(pid = launched.pid, error = %e, "SIGKILL before Browser.getVersion");
+                        return Err(Error::BrowserDead { pid: launched.pid });
+                    }
+                }
+                let ended = status.map(|s| format!(" (chrome {s})")).unwrap_or_default();
                 return Err(Error::Launch(format!(
                     "chromium did not answer on its DevTools connection: {e}{ended}"
                 )));

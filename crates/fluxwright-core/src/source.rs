@@ -34,9 +34,9 @@ impl BrowserSource for LocalChromium {
             match CdpBrowser::launch(opts.clone()).await {
                 // A busy machine sometimes loses a Chrome while it starts (its DevTools connection
                 // closes before the first reply). One more start beats failing the job.
-                Err(CdpError::Launch(msg)) => {
+                Err(err @ (CdpError::Launch(_) | CdpError::BrowserDead { .. })) => {
                     LAUNCH_RETRIES.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %msg, "chromium failed to start; retrying once");
+                    tracing::warn!(error = %err, "chromium failed to start; retrying once");
                     CdpBrowser::launch(opts).await
                 }
                 other => other,
@@ -72,6 +72,25 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn killed_before_version_preserves_retry_and_launch_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("chrome");
+        std::fs::write(&script, "#!/bin/sh\necho x >> \"$0.calls\"\nkill -9 $$\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let opts = LaunchOptions {
+            executable: Some(script),
+            ..LaunchOptions::default()
+        };
+        let err = LocalChromium.launch(&opts).await.err().unwrap();
+        assert!(matches!(err, CdpError::BrowserDead { pid } if pid > 0));
+        assert!(err.is_retryable());
+        let calls = std::fs::read_to_string(dir.path().join("chrome.calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+    }
 
     #[tokio::test]
     async fn launch_retry_is_counted() {

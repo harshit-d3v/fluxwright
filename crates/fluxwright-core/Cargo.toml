@@ -25,6 +25,7 @@ base64.workspace = true
 png.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 
