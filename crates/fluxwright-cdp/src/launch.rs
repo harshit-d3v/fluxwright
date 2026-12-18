@@ -735,14 +735,22 @@ async fn try_read_port_file(port_file: &Path) -> Result<Option<String>> {
     let Some(path) = lines.next() else {
         return Ok(None);
     };
+    let Ok(port) = port.trim().parse::<u16>() else {
+        return Ok(None);
+    };
     let path = path.trim();
-    if path.is_empty() {
+    if port == 0 || path.is_empty() || path.chars().any(char::is_whitespace) {
         return Ok(None);
     }
-    let url = if path.starts_with("ws://") {
+    let url = if let Some(rest) = path.strip_prefix("ws://") {
+        if !rest.split_once('/').is_some_and(|(host, id)| !host.is_empty() && !id.is_empty()) {
+            return Ok(None);
+        }
         path.to_string()
-    } else {
+    } else if path.strip_prefix("/devtools/browser/").is_some_and(|id| !id.is_empty()) {
         format!("ws://127.0.0.1:{port}{path}")
+    } else {
+        return Ok(None);
     };
     Ok(Some(url))
 }
@@ -1106,6 +1114,17 @@ mod tests {
 
         tokio::fs::write(&port_file, "9222\n").await.unwrap();
         assert_eq!(try_read_port_file(&port_file).await.unwrap(), None);
+
+        for partial in [
+            "0\n/devtools/browser/id",
+            "65536\n/devtools/browser/id",
+            "9222\n/devtools/brow",
+            "9222\n/devtools/browser/",
+            "9222\nws://",
+        ] {
+            tokio::fs::write(&port_file, partial).await.unwrap();
+            assert_eq!(try_read_port_file(&port_file).await.unwrap(), None);
+        }
 
         tokio::fs::write(&port_file, "9222\n/devtools/browser/id1\n")
             .await

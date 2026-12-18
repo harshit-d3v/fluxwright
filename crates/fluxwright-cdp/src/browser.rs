@@ -553,6 +553,18 @@ async fn wait_for_profile_writers(pid: u32) {
     }
 }
 
+// The local Windows startup path has a discovery deadline, but a TCP
+// listener can accept the connection without completing the HTTP upgrade.
+// Keep this inside the existing launch retry boundary, before any job runs.
+#[cfg(any(windows, test))]
+async fn connect_launched_browser(url: &str, budget: Duration) -> Result<Arc<Connection>> {
+    match tokio::time::timeout(budget, Connection::connect(url)).await {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(error)) => Err(Error::Launch(format!("DevTools handshake failed: {error}"))),
+        Err(_) => Err(Error::Launch(format!("DevTools handshake exceeded {budget:?}"))),
+    }
+}
+
 impl CdpBrowser {
     pub async fn launch(opts: LaunchOptions) -> Result<Arc<Self>> {
         let launched = launch_chrome(&opts).await?;
@@ -563,7 +575,7 @@ impl CdpBrowser {
         let (conn, ws_endpoint) = match launched.transport {
             #[cfg(windows)]
             Transport::WebSocket(url) => {
-                let conn = Connection::connect(&url).await?;
+                let conn = connect_launched_browser(&url, Duration::from_secs(10)).await?;
                 (conn, Some(url))
             }
             #[cfg(unix)]
@@ -3038,6 +3050,22 @@ mod tests {
         wait_for_profile_writers(pid).await;
         assert!(marker.exists());
         assert!(status.await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn local_devtools_handshake_is_bounded_and_retryable_at_launch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/devtools/browser/test", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = connect_launched_browser(&url, Duration::from_millis(150)).await;
+        assert!(matches!(result, Err(Error::Launch(msg)) if msg.contains("exceeded")));
+        task.abort();
+        let _ = task.await;
+        let result = connect_launched_browser(&url, Duration::from_secs(2)).await;
+        assert!(matches!(result, Err(Error::Launch(msg)) if msg.contains("failed")));
     }
 
     /// A closed browser is freed: its tasks end and its profile folder goes. Its own event loop
