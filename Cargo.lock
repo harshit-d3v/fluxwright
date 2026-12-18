@@ -168,6 +168,8 @@ name = "benchmark-server"
 version = "0.16.3"
 dependencies = [
  "axum",
+ "libc",
+ "tempfile",
  "tokio",
 ]
 

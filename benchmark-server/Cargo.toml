@@ -9,6 +9,10 @@ publish = false
 [dependencies]
 axum.workspace = true
 tokio.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "benchmark-server"
