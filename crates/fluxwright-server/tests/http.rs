@@ -893,8 +893,76 @@ async fn executes_navigation_and_wait_steps() {
     server.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn executes_init_script_and_tag_steps() {
+fn wait_for_case(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("poll HTTP case") {
+            return Some(status);
+        }
+        if started.elapsed() >= limit {
+            child.kill().expect("stop stalled HTTP case");
+            child.wait().expect("reap stalled HTTP case");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn guard_reaps_stalled_case() {
+    const STALL: &str = "FLUXWRIGHT_TEST_STALL";
+    if std::env::var_os(STALL).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "guard_reaps_stalled_case"])
+        .env(STALL, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for_case(&mut child, Duration::from_millis(300)).is_none());
+    assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
+// A Tokio deadline inside the test cannot observe a runtime stuck in Drop.
+// Keep the two previously hanging cases in their own processes. Require a
+// completion marker after runtime shutdown so an empty filter cannot pass.
+fn isolated_http_case(name: &str, run: impl FnOnce()) {
+    const CHILD: &str = "FLUXWRIGHT_HTTP_CASE";
+    const MARKER: &str = "FLUXWRIGHT_HTTP_MARKER";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        run();
+        std::fs::write(std::env::var_os(MARKER).unwrap(), name).unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().expect("HTTP case directory");
+    let done = root.path().join("completed");
+    let log = root.path().join("phases");
+    let output = std::fs::File::create(&log).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .env(MARKER, &done)
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn()
+        .expect("spawn HTTP case");
+    let status = wait_for_case(&mut child, Duration::from_secs(180));
+    let output = std::fs::read_to_string(log).unwrap_or_default();
+    eprintln!("{output}");
+    let status = status.unwrap_or_else(|| panic!("{name} exceeded 180s including runtime shutdown"));
+    assert!(status.success(), "{name} exited with {status}");
+    assert_eq!(std::fs::read_to_string(done).as_deref().ok(), Some(name), "missing runtime completion marker");
+}
+
+#[test]
+fn executes_init_script_and_tag_steps() {
+    isolated_http_case(stringify!(executes_init_script_and_tag_steps), executes_init_script_and_tag_steps_body);
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn executes_init_script_and_tag_steps_body() {
     let started = std::time::Instant::now();
     let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     let app = axum::Router::new()
@@ -1447,8 +1515,13 @@ async fn get_authed(server: &HttpServer, method: &str, path: &str) -> (StatusCod
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn live_screencast_and_human_in_the_loop_job() {
+#[test]
+fn live_screencast_and_human_in_the_loop_job() {
+    isolated_http_case(stringify!(live_screencast_and_human_in_the_loop_job), live_screencast_and_human_in_the_loop_job_body);
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn live_screencast_and_human_in_the_loop_job_body() {
     let started = std::time::Instant::now();
     let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     use futures_util::{SinkExt, StreamExt};
