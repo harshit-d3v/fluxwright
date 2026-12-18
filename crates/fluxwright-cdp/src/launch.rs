@@ -778,6 +778,27 @@ async fn wait_devtools_url(
     timeout: Duration,
 ) -> Result<String> {
     let port_file = user_data_dir.join("DevToolsActivePort");
+    // A busy filesystem can hold an in-flight read while the browser
+    // announces its endpoint on stderr. Never serialize the two sources.
+    let probe = async {
+        loop {
+            if let Some(url) = try_read_port_file(&port_file).await? {
+                return Ok(url);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    discover_endpoint(child, stderr, timeout, probe).await
+}
+
+#[cfg(any(windows, test))]
+async fn discover_endpoint(
+    child: &mut Child,
+    stderr: PipeReader,
+    timeout: Duration,
+    probe: impl std::future::Future<Output = Result<String>>,
+) -> Result<String> {
+    tokio::pin!(probe);
     enum StderrMsg {
         Url(String),
         Line(String),
@@ -815,8 +836,7 @@ async fn wait_devtools_url(
     let mut stderr_tail = std::collections::VecDeque::with_capacity(16);
     let mut stderr_open = true;
     let start = tokio::time::Instant::now();
-    // Recreating a sleep on every line can postpone the port file check
-    // indefinitely. Keep the timer across reads and prefer a due tick.
+    // Continue checking process status even if both sources are silent.
     let period = Duration::from_millis(30);
     let mut poll = tokio::time::interval_at(start + period, period);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -848,11 +868,11 @@ async fn wait_devtools_url(
         }
         tokio::select! {
             biased;
-            _ = poll.tick() => {
-                if let Some(url) = try_read_port_file(&port_file).await? {
-                    return Ok(url);
-                }
+            _ = tokio::time::sleep_until(start + timeout) => {
+                return Err(Error::Launch("timed out waiting for DevToolsActivePort".into()));
             }
+            endpoint = &mut probe => return endpoint,
+            _ = poll.tick() => {}
             msg = rx.recv(), if stderr_open => match msg {
                 Some(StderrMsg::Url(url)) => return Ok(url),
                 Some(StderrMsg::Line(line)) => push_tail(&mut stderr_tail, line),
@@ -1176,6 +1196,32 @@ mod tests {
         let result = wait_devtools_url(&mut child, stderr, dir.path(), Duration::from_secs(3)).await;
         let _ = child.kill().await;
         assert_eq!(result.unwrap(), "ws://127.0.0.1:9222/devtools/browser/test");
+    }
+
+    #[tokio::test]
+    async fn stalled_port_read_does_not_block_banner_or_deadline() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "launch::tests::noisy_stderr_does_not_starve_devtools_port_file"])
+            .env("FLUXWRIGHT_TEST_NOISY_CHILD", "1")
+            .current_dir(dir.path())
+            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writeln!(writer, "DevTools listening on ws://127.0.0.1:9222/browser").unwrap();
+        let result = discover_endpoint(&mut child, reader, Duration::from_secs(2), std::future::pending()).await;
+        assert_eq!(result.unwrap(), "ws://127.0.0.1:9222/browser");
+        drop(writer);
+        let (silent, _open) = std::io::pipe().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2),
+            discover_endpoint(&mut child, silent, Duration::from_millis(100), std::future::pending())
+        ).await.expect("discovery exceeded outer bound");
+        let _ = child.kill().await;
+        assert!(matches!(result, Err(Error::Launch(s)) if s.contains("timed out")));
     }
 
     #[test]
