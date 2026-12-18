@@ -34,6 +34,69 @@ impl FirefoxPage {
         }
     }
 
+    /// Click the center of an in-view element using a native BiDi pointer.
+    /// The selector is CSS. No automatic wait, scrolling or retries.
+    pub async fn click(&self, selector: &str) -> Result<()> {
+        let found = self.session.send("browsingContext.locateNodes", serde_json::json!({
+            "context": self.context, "locator": {"type":"css", "value":selector}, "maxNodeCount":1
+        })).await?;
+        let id = found["nodes"][0]["sharedId"]
+            .as_str()
+            .ok_or(Error::NoElement)?;
+        self.actions(serde_json::json!({
+            "type":"pointer", "id":"mouse", "parameters":{"pointerType":"mouse"},
+            "actions":[
+                {"type":"pointerMove","x":0,"y":0,"duration":0,
+                 "origin":{"type":"element","element":{"sharedId":id}}},
+                {"type":"pointerDown","button":0},
+                {"type":"pointerUp","button":0}
+            ]
+        }))
+        .await
+    }
+
+    /// Type printable text into the focused control. This does not clear it.
+    /// Reject control and WebDriver special keys before sending any actions.
+    pub async fn type_text(&self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        for c in text.chars() {
+            if c.is_control() || ('\u{e000}'..='\u{f8ff}').contains(&c) {
+                return Err(Error::UnsupportedKey);
+            }
+            keys.push(serde_json::json!({"type":"keyDown", "value":c}));
+            keys.push(serde_json::json!({"type":"keyUp", "value":c}));
+        }
+        self.actions(serde_json::json!({"type":"key","id":"keyboard","actions":keys}))
+            .await
+    }
+
+    async fn actions(&self, source: Value) -> Result<()> {
+        let result = self
+            .session
+            .send(
+                "input.performActions",
+                serde_json::json!({
+                    "context":self.context, "actions":[source]
+                }),
+            )
+            .await;
+        // Clear pressed input state on failure and drop the per-source
+        // cancellation list after successful sequences.
+        let release = self
+            .session
+            .send(
+                "input.releaseActions",
+                serde_json::json!({
+                    "context":self.context
+                }),
+            )
+            .await;
+        result.and(release).map(drop)
+    }
+
     /// Clean up the browser even when ending its BiDi session fails.
     pub async fn close(self) -> Result<()> {
         let result = self.session.end().await;

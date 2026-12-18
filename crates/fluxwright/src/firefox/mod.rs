@@ -26,6 +26,10 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("no matching element")]
+    NoElement,
+    #[error("control and WebDriver special keys are not text")]
+    UnsupportedKey,
     #[error("launching Firefox: {0}")]
     Launch(String),
     #[error("Firefox cleanup: {0}")]

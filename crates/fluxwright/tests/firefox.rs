@@ -112,8 +112,8 @@ async fn page_contract<P: fluxwright::PageBackend>(page: &P, url: &str) -> Resul
 #[tokio::test]
 #[ignore = "needs stock Firefox and Chromium, both using a loopback fixture"]
 async fn common_page_contract() {
-    use fluxwright::{BrowserEngine, JobOptions};
     use fluxwright::firefox::FirefoxPage;
+    use fluxwright::{BrowserEngine, JobOptions};
     use std::time::Duration;
 
     let url = serve("<!doctype html><title>Shared fixture</title><p>loaded</p>").await;
@@ -146,8 +146,8 @@ async fn common_page_contract() {
 #[tokio::test]
 #[ignore = "needs a native Firefox executable"]
 async fn isolated_engine_jobs_use_fresh_profiles() {
-    use fluxwright::{BrowserEngine, IsolatedError, PageBackend};
     use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
+    use fluxwright::{BrowserEngine, IsolatedError, PageBackend};
     use std::time::Duration;
 
     let options = || FirefoxOptions {
@@ -183,6 +183,53 @@ async fn isolated_engine_jobs_use_fresh_profiles() {
         );
         Ok(())
     })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs a native Firefox executable"]
+async fn native_input_survives_missing_element_and_invalid_key() {
+    use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
+    use fluxwright::{BrowserEngine, PageBackend};
+    let url = serve(
+        r#"<!doctype html><meta charset="utf-8">
+        <input id="name"><button id="send">Save</button>
+        <script>
+          window.keys = 0;
+          document.querySelector('input').onkeydown = e => { if (e.isTrusted) keys++ };
+          document.querySelector('button').onclick = e => {
+            document.title = e.isTrusted ? document.querySelector('input').value : 'synthetic';
+          };
+        </script>"#,
+    )
+    .await;
+    let options = FirefoxOptions {
+        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
+            .unwrap_or_else(|| "firefox".into())
+            .into(),
+        headless: true,
+    };
+    BrowserEngine::run_isolated::<FirefoxPage, ()>(
+        options,
+        std::time::Duration::from_secs(45),
+        async |page| {
+            page.goto(&url).await?;
+            assert!(matches!(page.click("#absent").await, Err(Error::NoElement)));
+            page.click("#name").await?;
+            assert!(matches!(
+                page.type_text("partial\u{e007}").await,
+                Err(Error::UnsupportedKey)
+            ));
+            page.type_text("café-42").await?;
+            page.click("#send").await?;
+            assert_eq!(
+                page.evaluate("[document.title,keys]").await?,
+                json!(["café-42", 7])
+            );
+            Ok(())
+        },
+    )
     .await
     .unwrap();
 }
