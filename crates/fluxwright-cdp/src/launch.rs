@@ -478,6 +478,13 @@ pub enum Transport {
     },
 }
 
+#[cfg(target_os = "linux")]
+fn chromium_tmp(profile: &Path) -> Option<PathBuf> {
+    let tmp = profile.join("t");
+    let socket = tmp.join("org.chromium.Chromium.XXXXXX/SingletonSocket");
+    (profile.is_absolute() && socket.as_os_str().len() < 108).then_some(tmp)
+}
+
 pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
     static SWEEP: std::sync::Once = std::sync::Once::new();
     SWEEP.call_once(|| {
@@ -503,6 +510,20 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
         .kill_on_drop(true);
     #[cfg(windows)]
     let stderr = pipe_stderr(&mut cmd)?;
+    // Give our exit watcher a group to probe for lingering profile writers.
+    #[cfg(target_os = "linux")]
+    {
+        cmd.process_group(0);
+        // A killed Chrome leaves singleton sockets and component scratch
+        // files in TMPDIR. Keep them under our per-launch TempDir. Do not
+        // lengthen the path beyond Linux's 108-byte sockaddr_un.sun_path.
+        if let Some(tmp) = chromium_tmp(user_data_dir.path()) {
+            std::fs::create_dir(&tmp)?;
+            cmd.env("TMPDIR", tmp);
+        } else {
+            warn!("profile path too long for a private Chromium socket directory");
+        }
+    }
     // chrome-headless-shell.exe is a console program: without this it shares our console (and
     // dies at start with 0xc0000142 if that console is gone) or opens a window under a GUI
     // parent. chrome.exe is a GUI program, for which Windows ignores the flag.
@@ -836,6 +857,14 @@ async fn wait_devtools_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_tmp_respects_socket_path_limit() {
+        assert_eq!(chromium_tmp(Path::new("/tmp/p")), Some(PathBuf::from("/tmp/p/t")));
+        assert!(chromium_tmp(Path::new("relative")).is_none());
+        assert!(chromium_tmp(Path::new(&format!("/{}", "é".repeat(32)))).is_none());
+    }
 
     #[test]
     fn newest_headless_shell_wins() {

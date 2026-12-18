@@ -536,6 +536,23 @@ pub struct CdpBrowser {
     worker_sessions: Arc<std::sync::Mutex<HashMap<String, (String, Arc<std::sync::Mutex<WorkerRegistry>>)>>>,
 }
 
+// Network service processes can recreate profile files after the browser
+// exits. Keep the profile owned while its launch group drains. Signal zero
+// only probes existence. Bound the wait even with a non-reaping PID 1.
+#[cfg(target_os = "linux")]
+async fn wait_for_profile_writers(pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        // SAFETY: pid comes from our own successful spawn, and is its PGID.
+        if unsafe { libc::kill(-(pid as libc::pid_t), 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 impl CdpBrowser {
     pub async fn launch(opts: LaunchOptions) -> Result<Arc<Self>> {
         let launched = launch_chrome(&opts).await?;
@@ -636,6 +653,8 @@ impl CdpBrowser {
                     Some(Err(_)) | None => break,
                 }
             }
+            #[cfg(target_os = "linux")]
+            wait_for_profile_writers(waiter.pid).await;
         });
 
         let handshake = async {
@@ -2989,6 +3008,24 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("chrome exit status: 1"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn waits_for_profile_writers_without_terminating_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let mut writer = tokio::process::Command::new("/bin/sh")
+            .process_group(0)
+            .args(["-c", "sleep 0.1 && touch \"$1\"", "writer"])
+            .arg(&marker)
+            .spawn()
+            .unwrap();
+        let pid = writer.id().unwrap();
+        let status = tokio::spawn(async move { writer.wait().await.unwrap() });
+        wait_for_profile_writers(pid).await;
+        assert!(marker.exists());
+        assert!(status.await.unwrap().success());
     }
 
     /// A closed browser is freed: its tasks end and its profile folder goes. Its own event loop

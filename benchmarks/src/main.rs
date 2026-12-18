@@ -286,8 +286,17 @@ fn is_chrome_process_name(name: &str) -> bool {
 }
 
 fn is_chrome(sys: &System, pid: Pid) -> bool {
-    sys.process(pid)
-        .is_some_and(|p| is_chrome_process_name(&p.name().to_string_lossy()))
+    let Some(process) = sys.process(pid) else {
+        return false;
+    };
+    // On Linux sysinfo caches the name it saw before exec. A launcher
+    // can become Chrome under the same PID, making its children look
+    // like top-level browsers. Read the current name for this snapshot.
+    #[cfg(target_os = "linux")]
+    if let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        return is_chrome_process_name(name.trim_end());
+    }
+    is_chrome_process_name(&process.name().to_string_lossy())
 }
 
 struct Watched {
@@ -304,7 +313,7 @@ struct WatchLoopOut {
     peak_mb: u64,
     avg_cpu_pct: f64,
     peak_cpu_pct: f64,
-    killed: u32,
+    signalled: HashSet<(Pid, u64)>,
     seen: HashSet<(Pid, u64)>,
     samples: Vec<u64>,
 }
@@ -330,8 +339,9 @@ impl Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
-            let (mut peak, mut killed, mut seen, mut samples) =
-                (0u64, 0u32, HashSet::new(), Vec::new());
+            let (mut peak, mut signalled, mut seen, mut samples) =
+                (0u64, HashSet::new(), HashSet::new(), Vec::new());
+            let trace = std::env::var_os("FLUXWRIGHT_RSS_TRACE").is_some();
             let mut sys = System::new().expect("sysinfo System");
             let logical_cores = std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
@@ -366,11 +376,12 @@ impl Watch {
                 tick += 1;
                 if Instant::now() >= next_sample {
                     samples.push(mb);
-                    if std::env::var_os("FLUXWRIGHT_RSS_TRACE").is_some() {
+                    if trace {
+                        let killed = signalled.len();
                         let driver_bytes =
                             sys.process(Pid::from_u32(root)).map_or(0, |p| p.memory());
                         eprintln!(
-                            "rss sample={} tree_mb={mb} driver_bytes={driver_bytes} descendants={} kills={killed} peak_mb={peak}",
+                            "rss sample={} tree_mb={mb} driver_bytes={driver_bytes} descendants={} signals={killed} peak_mb={peak}",
                             samples.len() - 1,
                             pids.len().saturating_sub(1)
                         );
@@ -387,13 +398,26 @@ impl Watch {
                     // and Chrome, without directly killing renderer/GPU child processes.
                     let browsers: Vec<Pid> = pids
                         .iter()
-                        .filter(|p| is_chrome(&sys, **p))
+                        .filter(|p| **p != Pid::from_u32(root) && is_chrome(&sys, **p))
                         .filter(|p| {
                             sys.process(**p).is_some_and(|process| {
+                                // The in-process engine launches Chrome directly. A
+                                // renderer must never become its target, even if a
+                                // parent is missing from a racing process snapshot.
+                                if root == std::process::id()
+                                    && process.parent() != Some(Pid::from_u32(root))
+                                {
+                                    return false;
+                                }
                                 let parent_is_chrome = process
                                     .parent()
                                     .is_some_and(|parent| is_chrome(&sys, parent));
                                 chaos_kill_eligible(process.run_time(), parent_is_chrome)
+                                    && !matches!(
+                                        process.status(),
+                                        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+                                    )
+                                    && !signalled.contains(&(**p, process.start_time()))
                             })
                         })
                         .copied()
@@ -401,8 +425,14 @@ impl Watch {
                     if !browsers.is_empty() {
                         let pick =
                             browsers[last_kill.elapsed().subsec_nanos() as usize % browsers.len()];
-                        if sys.process(pick).is_some_and(|p| p.kill()) {
-                            killed += 1;
+                        if let Some(p) = sys.process(pick).filter(|p| p.kill()) {
+                            signalled.insert((pick, p.start_time()));
+                            if trace {
+                                eprintln!(
+                                    "signal pid={pick} born={} parent={:?} age={}",
+                                    p.start_time(), p.parent(), p.run_time()
+                                );
+                            }
                         }
                     }
                     last_kill = Instant::now();
@@ -417,7 +447,7 @@ impl Watch {
                     cpu_sum / cpu_samples as f64
                 },
                 peak_cpu_pct,
-                killed,
+                signalled,
                 seen,
                 samples,
             }
@@ -442,7 +472,13 @@ impl Watch {
             peak_mb: out.peak_mb,
             avg_cpu_pct: out.avg_cpu_pct,
             peak_cpu_pct: out.peak_cpu_pct,
-            killed: out.killed,
+            // A successful signal alone does not prove an exit. Count
+            // each process identity once, only after it has disappeared.
+            killed: out
+                .signalled
+                .iter()
+                .filter(|&&(pid, born)| sys.process(pid).is_none_or(|p| p.start_time() != born))
+                .count() as u32,
             leaked,
             samples: out.samples,
         }
@@ -805,6 +841,12 @@ async fn run_soak(
         latencies.push(t0.elapsed().as_millis());
         if let Err(err) = outcome {
             failures += 1;
+            if trace {
+                eprintln!(
+                    "failure seconds={} job={jobs} error={err}",
+                    start.elapsed().as_secs()
+                );
+            }
             *reasons.entry(err.to_string()).or_default() += 1;
         }
         if trace && start.elapsed() >= next_checkpoint {
@@ -926,6 +968,36 @@ fn which(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chrome_identity_tracks_exec_in_a_long_lived_snapshot() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = tmp.path().join("chromium");
+        std::fs::copy("/bin/sleep", &chrome).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "read line && exec \"$1\" 10", "launcher"])
+            .arg(&chrome)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_u32(child.id());
+        let mut sys = snapshot();
+        assert!(!is_chrome(&sys, pid));
+        writeln!(child.stdin.take().unwrap(), "ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !is_chrome(&sys, pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+        }
+        let recognized = is_chrome(&sys, pid);
+        let fresh = is_chrome(&snapshot(), pid);
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(fresh, "child did not exec the fixture");
+        assert!(recognized, "exec left a stale process name in the watcher");
+    }
 
     #[test]
     fn chaos_kills_only_top_level_browsers_past_startup_grace() {
