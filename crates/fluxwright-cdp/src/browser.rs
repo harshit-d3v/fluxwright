@@ -2603,6 +2603,12 @@ impl CdpBrowser {
             }
         }
         self.conn.close();
+        // The caller may destroy the runtime immediately after awaiting
+        // shutdown, cancelling the background exit watcher.
+        #[cfg(target_os = "linux")]
+        if self._profile.is_some() {
+            wait_for_profile_writers(self.pid).await;
+        }
         Ok(())
     }
 
@@ -2639,6 +2645,12 @@ impl CdpBrowser {
             let _ = child.wait().await;
         }
         self.conn.close();
+        // The caller may destroy the runtime immediately after awaiting
+        // shutdown, cancelling the background exit watcher.
+        #[cfg(target_os = "linux")]
+        if self._profile.is_some() {
+            wait_for_profile_writers(self.pid).await;
+        }
         Ok(())
     }
 }
