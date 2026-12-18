@@ -326,6 +326,28 @@ fn chaos_kill_eligible(runtime_secs: u64, parent_is_chrome: bool) -> bool {
     runtime_secs >= CHAOS_STARTUP_GRACE_SECS && !parent_is_chrome
 }
 
+// The sequential soak should exercise loss of a usable browser. Process
+// age alone includes a potentially unbounded wait for the first lease.
+#[derive(Default)]
+struct SoakReady(std::sync::Mutex<Option<(u32, Instant)>>);
+
+impl SoakReady {
+    fn lease(&self, pid: u32, now: Instant) -> bool {
+        let mut current = self.0.lock().unwrap();
+        if current.is_some_and(|(id, _)| id == pid) {
+            return false;
+        }
+        *current = Some((pid, now));
+        true
+    }
+
+    fn eligible(&self, pid: u32, now: Instant) -> bool {
+        self.0.lock().unwrap().is_some_and(|(id, since)| {
+            pid == id && now.duration_since(since).as_secs() >= CHAOS_STARTUP_GRACE_SECS
+        })
+    }
+}
+
 /// Samples the memory and CPU of `root`'s process tree four times a second on its own thread, so
 /// no process-table walk sits inside a timed job. With `chaos`, also kills one of the top-level
 /// browsers the driver started every two seconds.
@@ -336,6 +358,10 @@ struct Watch {
 
 impl Watch {
     fn start(root: u32, chaos: bool) -> Self {
+        Self::with_ready(root, chaos, None)
+    }
+
+    fn with_ready(root: u32, chaos: bool, ready: Option<Arc<SoakReady>>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
@@ -413,6 +439,9 @@ impl Watch {
                                     .parent()
                                     .is_some_and(|parent| is_chrome(&sys, parent));
                                 chaos_kill_eligible(process.run_time(), parent_is_chrome)
+                                    && ready.as_ref().is_none_or(|gate| {
+                                        gate.eligible(p.as_u32(), Instant::now())
+                                    })
                                     && !matches!(
                                         process.status(),
                                         sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
@@ -572,6 +601,8 @@ async fn main() -> Result<()> {
         if args.assert_soak {
             if let Err(err) = validate_soak_record(&rec, args.max_rss_slope_mb_per_hour) {
                 soak_failure = Some(err);
+            } else if args.chaos && rec.browsers_killed == 0 {
+                soak_failure = Some("chaos requested but no browser exits verified".into());
             }
         }
         records.push(rec);
@@ -811,7 +842,8 @@ async fn run_soak(
         builder = builder.chrome(c);
     }
     let engine = builder.build().await?;
-    let watch = Watch::start(std::process::id(), chaos);
+    let ready = chaos.then(|| Arc::new(SoakReady::default()));
+    let watch = Watch::with_ready(std::process::id(), chaos, ready.clone());
     let deadline = Instant::now() + Duration::from_secs(minutes * 60);
     let (mut jobs, mut failures) = (0u32, 0u32);
     // A failure rate alone could not say what failed (1 or 2 jobs in about 30,000 under chaos).
@@ -829,8 +861,15 @@ async fn run_soak(
         let url = url.to_string();
         jobs += 1;
         let t0 = Instant::now();
+        let gate = ready.as_deref();
         let outcome = engine
             .run(job_opts.clone(), move |page| {
+                if let Some(gate) = gate {
+                    let pid = page.browser_pid();
+                    if gate.lease(pid, Instant::now()) && trace {
+                        eprintln!("first_lease pid={pid} job={jobs} elapsed_ms={}", start.elapsed().as_millis());
+                    }
+                }
                 let url = url.clone();
                 async move {
                     page.goto(&url).await?;
@@ -1000,6 +1039,22 @@ mod tests {
         child.wait().unwrap();
         assert!(fresh, "child did not exec the fixture");
         assert!(recognized, "exec left a stale process name in the watcher");
+    }
+
+    #[test]
+    fn soak_grace_starts_at_first_lease_and_resets_on_replacement() {
+        let gate = SoakReady::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(CHAOS_STARTUP_GRACE_SECS);
+        assert!(!gate.eligible(11, later));
+        assert!(gate.lease(11, now));
+        assert!(!gate.eligible(11, later - Duration::from_millis(1)));
+        assert!(!gate.lease(11, later));
+        assert!(gate.eligible(11, later));
+        assert!(!gate.eligible(12, later));
+        assert!(gate.lease(12, later));
+        assert!(!gate.eligible(11, later));
+        assert!(!gate.eligible(12, later));
     }
 
     #[test]
