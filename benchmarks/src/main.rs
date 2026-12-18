@@ -488,6 +488,16 @@ impl Watch {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if std::env::var_os("FLUXWRIGHT_ATTEMPT_TRACE").is_some() {
+        // Emit only structured lifecycle markers. Keep URLs, inputs and
+        // protocol error bodies out of the attempt stream.
+        tracing_subscriber::fmt()
+            .with_env_filter("off,fluxwright_attempt=debug")
+            .with_writer(std::io::stderr)
+            .with_timer(tracing_subscriber::fmt::time::uptime())
+            .json()
+            .init();
+    }
     std::fs::create_dir_all(&args.out)?;
     let server = benchmark_server::spawn("127.0.0.1:0").await?;
     let url = format!("{}/", server.base_url);
@@ -829,6 +839,7 @@ async fn run_soak(
         let url = url.to_string();
         jobs += 1;
         let t0 = Instant::now();
+        tracing::debug!(target: "fluxwright_attempt", event = "job", job = jobs);
         let outcome = engine
             .run(job_opts.clone(), move |page| {
                 let url = url.clone();

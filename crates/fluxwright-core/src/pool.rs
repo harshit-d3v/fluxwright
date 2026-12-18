@@ -898,12 +898,22 @@ impl Engine {
         let retries = opts.retries;
         let mut attempt = 0;
         loop {
+            let started = Instant::now();
+            let mut leased = None;
+            debug!(target: "fluxwright_attempt", event = "acquire", attempt);
             let result = tokio::time::timeout(timeout, async {
                 let page = self.acquire_job(&opts).await?;
+                leased = Some(page.browser_pid());
+                debug!(target: "fluxwright_attempt", event = "lease", attempt,
+                    pid = page.browser_pid(), elapsed_ms = started.elapsed().as_millis() as u64);
                 f.clone()(page).await
             })
             .await
             .unwrap_or(Err(Error::JobTimeout));
+            debug!(target: "fluxwright_attempt", event = "end", attempt,
+                pid = leased.unwrap_or_default(), ok = result.is_ok(),
+                retryable = result.as_ref().is_err_and(|e| e.is_retryable()),
+                elapsed_ms = started.elapsed().as_millis() as u64);
             match result {
                 Ok(v) => return Ok(v),
                 // Only what is_retryable allows (a browser that died). A job that timed out is

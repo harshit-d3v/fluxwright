@@ -588,6 +588,8 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
