@@ -46,6 +46,9 @@ impl Drop for TempDirGuard {
 }
 
 struct ManagedProcs {
+    // Workers are intentionally killed mid-job. Keep their disposable
+    // profiles in a directory the test still owns after the worker dies.
+    scratch: tempfile::TempDir,
     children: Vec<(String, Child)>,
     drain_tasks: Vec<JoinHandle<()>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -54,6 +57,10 @@ struct ManagedProcs {
 impl ManagedProcs {
     fn new() -> Self {
         Self {
+            scratch: tempfile::Builder::new()
+                .prefix("fw-")
+                .tempdir()
+                .expect("create private cluster temp root"),
             children: Vec::new(),
             drain_tasks: Vec::new(),
             logs: Arc::new(Mutex::new(Vec::new())),
@@ -80,6 +87,9 @@ impl ManagedProcs {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .env("TMPDIR", self.scratch.path())
+            .env("TMP", self.scratch.path())
+            .env("TEMP", self.scratch.path())
             .env("FLUXWRIGHT_WORKER_TOKEN", worker_token)
             .env("FLUXWRIGHT_NO_SANDBOX", "1")
             .env("FLUXWRIGHT_HEADLESS", "1")
@@ -142,7 +152,25 @@ impl ManagedProcs {
 
 impl Drop for ManagedProcs {
     fn drop(&mut self) {
-        for (_, mut child) in self.children.drain(..) {
+        // Stop remaining workers before the coordinator. Explicit crash
+        // injections in kill_and_wait still use an immediate kill.
+        for (_, mut child) in self.children.drain(..).rev() {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // SAFETY: this is our own unreaped direct child.
+                if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if child.id().is_none() {
+                        continue;
+                    }
+                }
+            }
             let _ = child.start_kill();
             for _ in 0..30 {
                 if matches!(child.try_wait(), Ok(Some(_))) {
