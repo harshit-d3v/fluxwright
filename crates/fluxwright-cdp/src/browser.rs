@@ -505,6 +505,8 @@ pub struct CdpBrowser {
     pub(crate) capabilities: CdpCapabilities,
     conn: Arc<Connection>,
     _child: Mutex<Option<Child>>,
+    #[cfg(target_os = "linux")]
+    _socket_dir: Option<tempfile::TempDir>,
     _profile: Option<tempfile::TempDir>,
     targets: Arc<Mutex<HashMap<String, TargetState>>>,
     /// Blocking and proxy credentials per browser context, so iframes and tabs that attach later
@@ -639,6 +641,8 @@ impl CdpBrowser {
             capabilities,
             conn: conn.clone(),
             _child: Mutex::new(Some(launched.child)),
+            #[cfg(target_os = "linux")]
+            _socket_dir: launched.socket_dir,
             _profile: Some(launched.user_data_dir),
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),
@@ -759,6 +763,8 @@ impl CdpBrowser {
             capabilities,
             conn: conn.clone(),
             _child: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            _socket_dir: None,
             _profile: None,
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),
@@ -3281,6 +3287,8 @@ mod tests {
             capabilities: CdpCapabilities::default(),
             conn: conn.clone(),
             _child: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            _socket_dir: None,
             _profile: None,
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),
@@ -3387,6 +3395,8 @@ mod tests {
             capabilities: CdpCapabilities::default(),
             conn: conn.clone(),
             _child: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            _socket_dir: None,
             _profile: None,
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),

@@ -460,6 +460,8 @@ pub struct Launched {
     pub pid: u32,
     pub transport: Transport,
     pub user_data_dir: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    pub socket_dir: Option<tempfile::TempDir>,
 }
 
 /// How the engine talks to a browser it launched.
@@ -479,10 +481,25 @@ pub enum Transport {
 }
 
 #[cfg(target_os = "linux")]
-fn chromium_tmp(profile: &Path) -> Option<PathBuf> {
-    let tmp = profile.join("t");
+fn socket_fits(tmp: &Path) -> bool {
     let socket = tmp.join("org.chromium.Chromium.XXXXXX/SingletonSocket");
-    (profile.is_absolute() && socket.as_os_str().len() < 108).then_some(tmp)
+    tmp.is_absolute() && socket.as_os_str().len() < 108
+}
+
+#[cfg(target_os = "linux")]
+fn chromium_tmp(profile: &Path) -> std::io::Result<Option<tempfile::TempDir>> {
+    // Prefer the profile so crash sweeping covers scratch files too. If
+    // the Unix socket would overflow, try a shorter private sibling in the
+    // same caller-selected temp root. Never delete shared root entries.
+    if socket_fits(&profile.join("t")) {
+        return tempfile::Builder::new().prefix("t").rand_bytes(0).tempdir_in(profile).map(Some);
+    }
+    if let Some(parent) = profile.parent() {
+        if socket_fits(&parent.join("fw-XXXXXX")) {
+            return tempfile::Builder::new().prefix("fw-").rand_bytes(6).tempdir_in(parent).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
@@ -512,14 +529,15 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
     let stderr = pipe_stderr(&mut cmd)?;
     // Give our exit watcher a group to probe for lingering profile writers.
     #[cfg(target_os = "linux")]
+    let socket_dir = chromium_tmp(user_data_dir.path())?;
+    #[cfg(target_os = "linux")]
     {
         cmd.process_group(0);
         // A killed Chrome leaves singleton sockets and component scratch
         // files in TMPDIR. Keep them under our per-launch TempDir. Do not
         // lengthen the path beyond Linux's 108-byte sockaddr_un.sun_path.
-        if let Some(tmp) = chromium_tmp(user_data_dir.path()) {
-            std::fs::create_dir(&tmp)?;
-            cmd.env("TMPDIR", tmp);
+        if let Some(tmp) = &socket_dir {
+            cmd.env("TMPDIR", tmp.path());
         } else {
             warn!("profile path too long for a private Chromium socket directory");
         }
@@ -576,6 +594,8 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
         Ok(Launched {
             child,
             pid,
+            #[cfg(target_os = "linux")]
+            socket_dir,
             transport: Transport::Pipe {
                 to_chrome,
                 from_chrome,
@@ -889,9 +909,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn private_tmp_respects_socket_path_limit() {
-        assert_eq!(chromium_tmp(Path::new("/tmp/p")), Some(PathBuf::from("/tmp/p/t")));
-        assert!(chromium_tmp(Path::new("relative")).is_none());
-        assert!(chromium_tmp(Path::new(&format!("/{}", "é".repeat(32)))).is_none());
+        assert!(socket_fits(Path::new("/tmp/p")));
+        assert!(!socket_fits(Path::new("relative")));
+        assert!(!socket_fits(Path::new(&format!("/{}", "é".repeat(32)))));
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let profile = root.path().join("x".repeat(64));
+        std::fs::create_dir(&profile).unwrap();
+        let tmp = chromium_tmp(&profile).unwrap().unwrap();
+        let path = tmp.path().to_owned();
+        assert_eq!(path.parent(), Some(root.path()));
+        assert!(socket_fits(&path));
+        std::fs::write(path.join("leftover"), b"test").unwrap();
+        drop(tmp);
+        assert!(!path.exists());
+        assert!(profile.exists());
     }
 
     #[test]
