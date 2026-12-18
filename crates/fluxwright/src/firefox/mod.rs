@@ -65,6 +65,15 @@ impl Firefox {
             .tempdir()
             .map_err(|e| Error::Launch(format!("profile folder: {e}")))?;
         let mut cmd = Command::new(exe);
+        // Firefox writes remote-settings-startup-bundle files before
+        // session setup. Scope only the child, including cancelled starts.
+        #[cfg(target_os = "linux")]
+        {
+            let scratch = profile.path().join("tmp");
+            std::fs::create_dir(&scratch)
+                .map_err(|e| Error::Launch(format!("Firefox temporary directory: {e}")))?;
+            cmd.env("TMPDIR", scratch);
+        }
         if headless {
             cmd.arg("--headless");
         }
