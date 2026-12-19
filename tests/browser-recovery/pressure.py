@@ -17,6 +17,16 @@ while os.getppid() == parent:
 """
 
 
+def cpu_scope(root=Path("/sys/fs/cgroup")):
+    """Record visible cgroup v2 counters. These include concurrent workloads."""
+    try:
+        rows = (root / "cpu.stat").read_text().splitlines()
+        values = {name: int(value) for name, value in (row.split() for row in rows)}
+        return {"quota": (root / "cpu.max").read_text().strip(), "counters": values}
+    except (OSError, ValueError):
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -27,7 +37,7 @@ def main():
                         help="run the labeled headless CPU rendering variant")
     args = parser.parse_args()
     browser = os.environ.get("FLUXWRIGHT_CHROMIUM")
-    if not browser or not os.access(browser, os.X_OK):
+    if not browser or not Path(browser).is_file() or not os.access(browser, os.X_OK):
         parser.error("Set FLUXWRIGHT_CHROMIUM to an executable path")
     cpu = min(os.sched_getaffinity(0))
     os.sched_setaffinity(0, [cpu])
@@ -51,6 +61,7 @@ def main():
                 browser=browser, pilot="FLUXWRIGHT_PILOT" in env,
                 background_cpu_seconds=[], background_actual_nice=[],
                 background_policy=[])
+    info["cgroup_before"] = cpu_scope()
     workers = []
     try:
         for _ in range(args.workers):
@@ -75,6 +86,7 @@ def main():
                 if proc.poll() is None:
                     proc.terminate()
                 proc.wait()
+            info["cgroup_after"] = cpu_scope()
             info["leftovers"] = len(list(tmp.iterdir()))
             (dest / "context.json").write_text(json.dumps(info, indent=2))
     print(info)
