@@ -77,3 +77,18 @@ Before promoting experimental-firefox or publishing a release:
 - Require the normal CI matrix on the release head, independent reviews and
   explicit approval of the release destination. This workflow has read-only
   repository permissions and no publish step.
+
+### Linux font cache on read-only hosts
+
+The default local pool checks the nearest existing parent of the Fontconfig
+cache under XDG_CACHE_HOME or HOME/.cache. If that location is unwritable,
+the pool provides Chromium with an additional private font cache directory.
+It includes /etc/fonts/fonts.conf and leaves existing FONTCONFIG_FILE,
+FONTCONFIG_PATH and FONTCONFIG_SYSROOT settings alone. Chromium populates
+the cache during ordinary launches. It is scoped to the engine and released
+on shutdown. No browser profile is reused.
+
+To reproduce, use the one-CPU commands on a Linux runner with a read-only
+home, no writable global font cache and stale or missing font metadata.
+Keep the initial cold launch in the measurement. Check that the engine's
+fluxwright-<pid>-fonts-* directory disappears after shutdown.

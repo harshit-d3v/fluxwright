@@ -516,7 +516,7 @@ impl Engine {
     pub fn builder() -> EngineBuilder {
         EngineBuilder {
             config: EngineConfig::default(),
-            source: Arc::new(crate::source::LocalChromium),
+            source: Arc::new(crate::source::PooledChromium::default()),
         }
     }
 
@@ -1058,6 +1058,7 @@ impl Engine {
             });
         }
         while closing.join_next().await.is_some() {}
+        self.inner.source.release_launch_cache();
         Ok(())
     }
 

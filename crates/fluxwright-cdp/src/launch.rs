@@ -502,7 +502,10 @@ fn chromium_tmp(profile: &Path) -> std::io::Result<Option<tempfile::TempDir>> {
     Ok(None)
 }
 
-pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
+pub async fn launch_chrome(
+    opts: &LaunchOptions,
+    _cache: Option<&crate::LaunchCache>,
+) -> Result<Launched> {
     static SWEEP: std::sync::Once = std::sync::Once::new();
     SWEEP.call_once(|| {
         std::thread::spawn(sweep_stale_profiles);
@@ -532,6 +535,9 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
     let socket_dir = chromium_tmp(user_data_dir.path())?;
     #[cfg(target_os = "linux")]
     {
+        if let Some(cache) = _cache {
+            cache.configure(&mut cmd);
+        }
         cmd.process_group(0);
         // A killed Chrome leaves singleton sockets and component scratch
         // files in TMPDIR. Keep them under our per-launch TempDir. Do not

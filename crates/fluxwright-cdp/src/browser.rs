@@ -569,9 +569,17 @@ async fn connect_launched_browser(url: &str, budget: Duration) -> Result<Arc<Con
 
 impl CdpBrowser {
     pub async fn launch(opts: LaunchOptions) -> Result<Arc<Self>> {
+        Self::launch_cached(opts, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn launch_cached(
+        opts: LaunchOptions,
+        cache: Option<&crate::LaunchCache>,
+    ) -> Result<Arc<Self>> {
         let started = std::time::Instant::now();
         tracing::debug!(target: "fluxwright_attempt", event = "start");
-        let launched = launch_chrome(&opts).await?;
+        let launched = launch_chrome(&opts, cache).await?;
         let pid = launched.pid;
         tracing::debug!(target: "fluxwright_attempt", event = "transport", pid,
             elapsed_ms = started.elapsed().as_millis() as u64);
