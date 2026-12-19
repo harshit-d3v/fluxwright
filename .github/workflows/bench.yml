@@ -87,6 +87,12 @@ jobs:
             echo "Memory is the driver plus every process it started, summed as RSS. CPU% is normalized against total logical host cores. Crawlee uses PlaywrightCrawler (incognito contexts, maxRequestRetries: 2, blockRequests() on scraping-200); puppeteer-cluster uses CONCURRENCY_CONTEXT (single managed browser, retryLimit: 2); selenium uses Selenium 4 WebDriver BiDi with fresh browser.createUserContext() per job; raw Playwright, Puppeteer, and Selenium runners have no relaunch/retry code in chaos."
             node -e "for (const r of require('./bench-results/latest.json')) if (r.memory_samples_mb.length) console.log(r.scenario + ' memory (MB, one a minute): ' + r.memory_samples_mb.join(', '))"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Require every requested fleet result
+        if: inputs.run_fleet
+        env:
+          REQUESTED: ${{ inputs.tools }}
+          CHAOS_ENABLED: ${{ inputs.chaos }}
+        run: node benchmarks/check-results.mjs bench-results/latest.json
       - name: Run fast-path benchmark
         if: inputs.fastpath
         run: |
