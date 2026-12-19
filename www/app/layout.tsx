@@ -28,12 +28,12 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://fluxwright.vercel.app"),
   title: "Fluxwright — Pooled Chrome Fleet & Hybrid Scraping Engine",
   description:
-    "Run hundreds of isolated headless Chrome jobs on one machine with a pure-Rust HTTP fast path, pluggable light-CDP tier, built-in E2E testing, managed sessions + Live View HITL, 22-tool MCP server, and cluster orchestration for Node, Python, and Rust.",
+    "Run hundreds of isolated headless Chrome jobs on one machine with a pure-Rust HTTP fast path, pluggable light-CDP tier, built-in E2E testing, managed sessions + Live View HITL, 26-tool MCP server, and cluster orchestration for Node, Python, and Rust.",
   icons: { icon: "/favicon.svg" },
   openGraph: {
     title: "Fluxwright — Pooled Chrome Fleet & Hybrid Scraping Engine",
     description:
-      "Pure-Rust HTTP fast path with automatic pooled Chromium escalation, crash recovery, E2E testing batteries, CDP gateway, live HITL dashboard, and 22-tool MCP server.",
+      "Pure-Rust HTTP fast path with automatic pooled Chromium escalation, crash recovery, E2E testing batteries, CDP gateway, live HITL dashboard, and 26-tool MCP server.",
     url: "https://fluxwright.vercel.app",
     siteName: "Fluxwright",
     type: "website",

@@ -39,7 +39,7 @@ const CAPABILITIES: Capability[] = [
     badge: "NEW",
     api: "POST /v1/scrape",
     summary:
-      "Static pages resolve via pure Rust HTTP first, then escalate cleanly to an external light-CDP tier or pooled Chrome when scripts or pixels require it.",
+      "Scrape, map, and crawl jobs try pure Rust HTTP first. Pages that need scripts or pixels escalate to an external light-CDP tier or pooled Chrome.",
     categories: ["Hybrid Engine", "AI & MCP"],
     href: "#code",
     tone: "obsidian",
@@ -51,7 +51,7 @@ const CAPABILITIES: Capability[] = [
     badge: "RUST",
     api: "POST /v1/map",
     summary:
-      "Pure-Rust rustls + scraper pipeline extracts clean Markdown, text, links, and sitemaps with netguard SSRF validation repeated on every 3xx hop.",
+      "Pure-Rust rustls + scraper pipeline extracts Markdown, text, CSS fields, links, and sitemaps with netguard SSRF validation repeated on every 3xx hop.",
     categories: ["Hybrid Engine", "Cloud & HITL"],
     href: "#code",
     tone: "paper",
@@ -75,7 +75,7 @@ const CAPABILITIES: Capability[] = [
     badge: "CORE",
     api: "browser.newPage()",
     summary:
-      "Every lease creates an isolated BrowserContext on pooled Chrome so cookies, localStorage, and cache never bleed into sibling jobs.",
+      "Every lease gets an isolated BrowserContext, so cookies, localStorage, and cache never bleed across jobs. Tenant and profile jobs refuse to run without one.",
     categories: ["Fleet Core"],
     href: "#code",
     tone: "cobalt",
@@ -111,7 +111,7 @@ const CAPABILITIES: Capability[] = [
     badge: "E2E",
     api: "fluxwright/test",
     summary:
-      "Auto-retrying expect() assertions, .zip trace archives, WebM/AVI video recording, toHaveScreenshot() diffs, Shadow DOM piercing, and pytest plugin.",
+      "Auto-retrying expect() and expect.poll(), test.extend() fixtures, show-trace viewer, WebM/AVI video, screenshot diffs, JUnit reports, and pytest plugin.",
     categories: ["Testing & E2E"],
     href: "#code",
     tone: "paper",
@@ -123,7 +123,7 @@ const CAPABILITIES: Capability[] = [
     badge: "API",
     api: "page.getByRole()",
     summary:
-      "Role locators, cross-origin frameLocator, deterministic page.clock, route({ times }) & fallback, HAR 1.2 record/replay, PDFs, and APIRequestContext.",
+      "Role locators, cross-origin frameLocator, page.clock, route({ times }), HAR 1.2, PDFs, WebP screenshots, APIRequestContext, and FluxwrightClient SDKs.",
     categories: ["Testing & E2E", "Fleet Core"],
     href: "#code",
     tone: "obsidian",
@@ -135,7 +135,7 @@ const CAPABILITIES: Capability[] = [
     badge: "CLOUD",
     api: "POST /v1/sessions",
     summary:
-      "Reconnectable TTL sessions with persistent profiles, 15-minute searchable Replay streams, redacted HAR/API export, Dashboard modals, and BYOB CDP.",
+      "Reconnectable TTL sessions with per-tenant profiles, session files, Chrome extensions, 15-minute Replay streams, redacted HAR export, and BYOB CDP.",
     categories: ["Cloud & HITL"],
     href: "#code",
     tone: "cobalt",
@@ -159,7 +159,7 @@ const CAPABILITIES: Capability[] = [
     badge: "OPS",
     api: "fluxwright coordinate",
     summary:
-      "Scale across workers with lease coordination, SQLite --store, per-host concurrency limits, AIMD throttling, HMAC webhooks, Prometheus, and OTLP spans.",
+      "Cluster leases, sticky worker sessions, --tenants-file auth and quotas, SQLite --store, AIMD throttling, HMAC webhooks, Prometheus, and OTLP spans.",
     categories: ["Cloud & HITL", "Fleet Core"],
     href: "#install",
     tone: "slate",
@@ -167,11 +167,11 @@ const CAPABILITIES: Capability[] = [
   {
     id: "ai-mcp",
     num: "12",
-    title: "22-Tool MCP & Agent Guards",
+    title: "26-Tool MCP & Agent Guards",
     badge: "MCP",
     api: "fluxwright-mcp --http",
     summary:
-      "Stdio or Streamable HTTP MCP exposing @eN@rK revision-pinned snapshots, Set-of-Marks screenshots, Markdown, and curl/JSON export_api_calls.",
+      "Stdio or Streamable HTTP MCP with @eN@rK snapshots, Set-of-Marks screenshots, upload/drag/resize/dialog tools, Markdown, and export_api_calls.",
     categories: ["AI & MCP", "Hybrid Engine"],
     href: "#code",
     tone: "moss",
@@ -329,7 +329,7 @@ export function CapabilityGallery() {
           </div>
           <p className="gallery-lead">
             Playwright drives one browser cleanly. Running hundreds across machines takes a control
-            plane: Tier 1 Rust fast path, cgroup budgets, crash retries, session replay, and 22 MCP tools.
+            plane: Tier 1 Rust fast path, cgroup budgets, crash retries, session replay, and 26 MCP tools.
           </p>
         </div>
 
