@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fluxwright-cdp",
+    "crates/fluxwright-bidi",
     "crates/fluxwright-core",
     "crates/fluxwright",
     "crates/fluxwright-cli",
