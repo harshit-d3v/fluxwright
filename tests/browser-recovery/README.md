@@ -27,6 +27,12 @@ Use an isolated machine where the benchmark can terminate its own browser proces
 
 The last two pressure arguments select zero or five competing workers and the duration in minutes. The harness pins itself and its descendants to the first available CPU. Use taskset to choose another. The benchmark selects browsers at least five seconds old at two-second intervals. A job in progress can finish after the deadline. Review context.json, latest.json and trace.log even when the health gate fails. Use standard Python with assertions enabled for the audit scripts. jobs.py verifies normal worker priority, completed attempts, signal targets and cleanup. attempts.py assumes sequential acquisition and must be omitted when racing launches.
 
+For a separate CPU-rendering control, point FLUXWRIGHT_CHROMIUM at the installed browser binary, record its version, and pass --cpu-rendering to pressure.py. For example, on Debian with the packaged Chromium executable:
+
+    FLUXWRIGHT_CHROMIUM=/usr/lib/chromium/chromium python3 "$d/pressure.py" target/release/fluxwright-benchmarks "$d/logs/cpu" 5 5 --cpu-rendering
+
+The underlying benchmark option --soak-cpu-rendering selects headless mode with --no-startup-window, --disable-gpu and --disable-gpu-compositing. Its scenario name ends in -cpu-rendering. This changes rendering behavior. Record it separately from the default, even if a short run passes. The fault schedule, worker count, job retry limit and RSS threshold remain unchanged. This diagnostic mode does not guarantee forward progress under sustained contention.
+
 The optional Linux wrappers use the Debian Chromium installation. no-window skips the startup window. windowless additionally disables GPU and software rasterization. direct-windowless bypasses the distribution wrapper. lose-first-two requires TRIAL_STATE pointing to an empty temporary directory and deliberately terminates its first two invocations. Keep these controls separate from the default launch. On the experimental acquisition branch alone, setting FLUXWRIGHT_PILOT=1 races three acquisitions, increasing resource use and changing per-browser capacity. Unset the variable to disable it.
 
 audit_soak.py accepts a long-run directory containing progress.log, latest.json and exit.status. The comparison subdirectory contains a separate single-tab loopback benchmark.
@@ -43,4 +49,4 @@ The standalone consumer pins the three 0.16.3 packages and tests them via local 
     done
     CHECK_LIVE_TIMEOUT=1 cargo run --locked --manifest-path "$d/consumer/Cargo.toml"
 
-This exercises cancellation, a pending command deadline, a fresh job, event snapshots, trusted input, DOM evaluation and PNG capture. It does not verify registry installation.
+This exercises cancellation, a pending command deadline, a fresh job, event snapshots, trusted input, DOM evaluation, viewport and document PNG capture, and PDF printing. It does not verify registry installation.

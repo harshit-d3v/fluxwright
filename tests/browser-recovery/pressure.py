@@ -23,6 +23,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("workers", type=int, choices=(0, 5))
     parser.add_argument("minutes", type=int, choices=range(1, 11))
+    parser.add_argument("--cpu-rendering", action="store_true",
+                        help="run the labeled headless CPU rendering variant")
     args = parser.parse_args()
     browser = os.environ.get("FLUXWRIGHT_CHROMIUM")
     if not browser or not os.access(browser, os.X_OK):
@@ -42,7 +44,9 @@ def main():
         str(args.minutes), "--chaos", "--assert-soak",
         "--max-rss-slope-mb-per-hour", "50", "--out", str(dest),
     ]
-    info = dict(cpus=[cpu], cpu=cpu, workers=args.workers, minutes=args.minutes,
+    if args.cpu_rendering:
+        command.append("--soak-cpu-rendering")
+    info = dict(cpu_rendering=args.cpu_rendering, cpus=[cpu], cpu=cpu, workers=args.workers, minutes=args.minutes,
                 sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                 browser=browser, pilot="FLUXWRIGHT_PILOT" in env,
                 background_cpu_seconds=[], background_actual_nice=[],

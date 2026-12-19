@@ -26,6 +26,9 @@ struct Args {
     /// Also run a soak of this many minutes with recycling, sampling memory once a minute.
     #[arg(long)]
     soak_minutes: Option<u64>,
+    /// Start headless Chromium without an initial window or GPU compositing for the soak only.
+    #[arg(long, requires = "soak_minutes")]
+    soak_cpu_rendering: bool,
     /// Validate soak health gates after `--soak-minutes` and exit non-zero if violated.
     #[arg(long)]
     assert_soak: bool,
@@ -578,7 +581,14 @@ async fn main() -> Result<()> {
 
     let mut soak_failure: Option<String> = None;
     if let Some(minutes) = args.soak_minutes {
-        let rec = run_soak(&url, minutes, args.chaos, chrome.as_ref()).await?;
+        let rec = run_soak(
+            &url,
+            minutes,
+            args.chaos,
+            chrome.as_ref(),
+            args.soak_cpu_rendering,
+        )
+        .await?;
         if args.assert_soak {
             if let Err(err) = validate_soak_record(&rec, args.max_rss_slope_mb_per_hour) {
                 soak_failure = Some(err);
@@ -807,6 +817,7 @@ async fn run_soak(
     minutes: u64,
     chaos: bool,
     chrome: Option<&PathBuf>,
+    cpu_rendering: bool,
 ) -> Result<Record> {
     let launch_retries_before = fluxwright::launch_retry_count();
     let temp_dir = std::env::temp_dir();
@@ -819,6 +830,13 @@ async fn run_soak(
         .memory_ceiling_mb(16_384);
     if let Some(c) = chrome {
         builder = builder.chrome(c);
+    }
+    if cpu_rendering {
+        builder = builder.headless(true).args([
+            "--no-startup-window",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
+        ]);
     }
     let engine = builder.build().await?;
     let watch = Watch::start(std::process::id(), chaos);
@@ -894,7 +912,11 @@ async fn run_soak(
     let open_fds_end = count_open_fds();
     Ok(Record {
         tool: "fluxwright".into(),
-        scenario: format!("soak-{minutes}m"),
+        scenario: if cpu_rendering {
+            format!("soak-{minutes}m-cpu-rendering")
+        } else {
+            format!("soak-{minutes}m")
+        },
         jobs,
         duration_ms: duration.as_millis(),
         jobs_per_second: jobs as f64 / duration.as_secs_f64().max(0.001),
@@ -1099,6 +1121,25 @@ mod tests {
             let got = compute_rss_slope_mb_per_hour(&samples).unwrap();
             assert!((got - want).abs() < 1e-6, "{name}: got {got}, want {want}");
         }
+    }
+
+    #[test]
+    fn cpu_rendering_is_explicit_and_requires_a_soak() {
+        let defaults = Args::try_parse_from(["bench", "--soak-minutes", "2"]).unwrap();
+        assert!(!defaults.soak_cpu_rendering);
+        assert!(Args::try_parse_from(["bench", "--soak-cpu-rendering"]).is_err());
+        let args = Args::try_parse_from([
+            "bench",
+            "--soak-minutes",
+            "2",
+            "--chaos",
+            "--soak-cpu-rendering",
+        ])
+        .unwrap();
+        assert!(args.soak_cpu_rendering && args.chaos);
+        assert_eq!(args.max_rss_slope_mb_per_hour, 50.0);
+        assert_eq!(CHAOS_STARTUP_GRACE_SECS, 5);
+        assert_eq!(SOAK_CHAOS_JOB_RETRIES, 3);
     }
 
     fn healthy_soak_record() -> Record {
