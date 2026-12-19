@@ -1,6 +1,6 @@
 //! WebDriver BiDi client for a stock Firefox, with no geckodriver: launch Firefox, open a BiDi
 //! session over its WebSocket, and send commands. The experimental-firefox feature supports
-//! one-shot engine jobs only. Tested on Linux.
+//! one-shot engine jobs only. See tests/browser-recovery for native checks.
 //!
 //! Message shapes follow what Firefox 160 sent (draft PR #193): `script.evaluate` needs
 //! `awaitPromise`, and an exception the script threw is a *successful* reply whose

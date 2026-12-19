@@ -50,3 +50,30 @@ The standalone consumer pins the three 0.16.3 packages and tests them via local 
     CHECK_LIVE_TIMEOUT=1 cargo run --locked --manifest-path "$d/consumer/Cargo.toml"
 
 This exercises cancellation, a pending command deadline, a fresh job, event snapshots, trusted input, DOM evaluation, viewport and document PNG capture, and PDF printing. It does not verify registry installation.
+
+## Native release checks
+
+The Native Firefox workflow runs on pushes to fix/browser-recovery-firefox.
+Each Windows and macOS runner must find its installed Firefox and Google
+Chrome executables. The job runs the feature-enabled unit suite, twelve
+live executions and the standalone consumer. The final step checks for
+leftover Firefox processes and profile directories on the dedicated runner.
+The separate macOS Safari job checks the reference fixture via Selenium.
+
+Before promoting experimental-firefox or publishing a release:
+
+- Run the live tests on Linux, Windows and macOS on the release commit.
+  Record browser versions, architecture and commit. Exercise cancellation,
+  timeouts and subsequent reuse. Require clean process and profile inventories.
+- Verify the public consumer from freshly extracted archives. Check dependency
+  resolution without local overrides in the intended staging registry before
+  distribution. Keep the three version pins in sync with the release.
+- Document which public APIs work with Firefox, including unsupported pool,
+  persistent profile, interception and CDP-specific operations. Require explicit
+  errors or feature boundaries for unsupported behavior.
+- Run Chromium cleanup and fixed-timing fault tests separately from rendering
+  variants. Record failures and retries, inspect the two-hour RSS trace against
+  50 MB/hour, and retain the logs.
+- Require the normal CI matrix on the release head, independent reviews and
+  explicit approval of the release destination. This workflow has read-only
+  repository permissions and no publish step.
