@@ -1,8 +1,8 @@
-# Fluxwright Full Reference (`v0.14.0`)
+# Fluxwright Full Reference (`v0.16.3`)
 
 Fluxwright is an Apache-2.0 3-tier hybrid browser fleet engine written in Rust (`fluxwright-cdp`, `fluxwright-core`, `fluxwright`, `fluxwright-cli`, `fluxwright-mcp`, `fluxwright-server`) with native in-process Node.js (`napi-rs`, unscoped `fluxwright` npm package) and Python (`PyO3` `abi3`, `fluxwright` PyPI package) bindings.
 
-## Packages & Distributions (`v0.14.0`)
+## Packages & Distributions (`v0.16.3`)
 
 - **Rust crates (crates.io):** `fluxwright`, `fluxwright-core`, `fluxwright-cdp`, `fluxwright-server`, `fluxwright-cli`, `fluxwright-mcp` (Rust 1.95+, pure-Rust `rustls` + `ring`)
 - **Node.js (npm):** `fluxwright` + 5 platform packages (`win32-x64-msvc`, `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`)

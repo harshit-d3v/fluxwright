@@ -13,6 +13,7 @@ export const GITHUB = "https://github.com/harshit-d3v/fluxwright";
 export const CRATES = "https://crates.io/crates/fluxwright";
 export const NPM = "https://www.npmjs.com/package/fluxwright";
 export const PYPI = "https://pypi.org/project/fluxwright/";
+export const RELEASE_VERSION = "0.16.3";
 export const RELEASES = "https://github.com/harshit-d3v/fluxwright/releases";
 export const GHCR = "https://github.com/harshit-d3v/fluxwright/pkgs/container/fluxwright";
 export const SERVER_DOCS = "https://github.com/harshit-d3v/fluxwright/blob/main/docs/SERVER.md";
