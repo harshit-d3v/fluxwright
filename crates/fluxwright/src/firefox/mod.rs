@@ -215,6 +215,19 @@ impl Firefox {
             .prefix(&format!("fluxwright-{}-firefox-", std::process::id()))
             .tempdir()
             .map_err(|e| Error::Launch(format!("profile folder: {e}")))?;
+        // Firefox on Windows can expose a blank startup window to BiDi
+        // before the first real tab exists. These UI placeholders are not
+        // useful in a headless, throwaway profile.
+        #[cfg(windows)]
+        if headless {
+            std::fs::write(
+                profile.path().join("user.js"),
+                r#"user_pref("browser.startup.blankWindow", false);
+user_pref("browser.startup.preXulSkeletonUI", false);
+"#,
+            )
+            .map_err(|e| Error::Launch(format!("Firefox startup preferences: {e}")))?;
+        }
         let mut cmd = Command::new(exe);
         // Firefox writes remote-settings-startup-bundle files before
         // session setup. Scope only the child, including cancelled starts.
@@ -268,6 +281,12 @@ impl Firefox {
                 return Err(error);
             }
         };
+        // On Windows the remote agent advertises its socket while the
+        // window is still being constructed. Starting session.new then can
+        // leave that session with a permanently null browsing context.
+        // Still require an actual ID from getTree before using the page.
+        #[cfg(windows)]
+        tokio::time::sleep(Duration::from_millis(500)).await;
         Ok(Self {
             #[cfg(unix)]
             group,
