@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { GITHUB, Logo, NPM, PYPI, RELEASES, SECTIONS } from "./site";
+import { GITHUB, Logo, NPM, PYPI, RELEASES, RELEASE_VERSION, SECTIONS } from "./site";
 
 function GitHubMark() {
   return (
@@ -59,12 +59,12 @@ export function SiteHeader() {
     <>
       <div className="announce-bar">
         <div className="container announce-inner">
-          <span className="announce-pill">v0.14.0 Published</span>
+          <span className="announce-pill">v{RELEASE_VERSION} Published</span>
           <span className="announce-copy">
-            <strong>3-tier hybrid engine</strong> is now live at v0.14.0 across crates.io, npm, PyPI, GHCR, and GitHub Releases.
+            <strong>Multi-tenant and profile jobs</strong> now require isolated browser contexts.
           </span>
-          <a className="announce-link" href={`${RELEASES}/tag/v0.14.0`}>
-            Release v0.14.0 →
+          <a className="announce-link" href={`${RELEASES}/tag/v${RELEASE_VERSION}`}>
+            Release v{RELEASE_VERSION} →
           </a>
         </div>
       </div>
