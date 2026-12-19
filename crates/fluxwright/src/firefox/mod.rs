@@ -452,15 +452,46 @@ impl Session {
         decode_screenshot(&res)
     }
 
+    /// Capture the entire document, including content below the viewport.
+    pub async fn full_page_screenshot(&self, context: &str) -> Result<Vec<u8>> {
+        let res = self
+            .send(
+                "browsingContext.captureScreenshot",
+                json!({ "context": context, "origin": "document" }),
+            )
+            .await?;
+        decode_screenshot(&res)
+    }
+
+    /// Print with Firefox's WebDriver BiDi defaults, without a system dialog.
+    pub async fn pdf(&self, context: &str) -> Result<Vec<u8>> {
+        let res = self
+            .send("browsingContext.print", json!({"context": context}))
+            .await?;
+        decode_pdf(&res)
+    }
+
     /// Ends the session (`session.end`); Firefox keeps running.
     pub async fn end(&self) -> Result<()> {
         self.send("session.end", json!({})).await.map(drop)
     }
 }
 
-fn decode_screenshot(reply: &Value) -> Result<Vec<u8>> {
+fn decode_pdf(reply: &Value) -> Result<Vec<u8>> {
+    let bytes = decode_data(reply, "browsingContext.print")?;
+    if !bytes.starts_with(b"%PDF-") || !bytes.trim_ascii_end().ends_with(b"%%EOF") {
+        return Err(Error::Command {
+            method: "browsingContext.print".into(),
+            error: "invalid response".into(),
+            message: "missing PDF header or trailer".into(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn decode_data(reply: &Value, method: &str) -> Result<Vec<u8>> {
     let invalid = |reason: &str| Error::Command {
-        method: "browsingContext.captureScreenshot".into(),
+        method: method.into(),
         error: "invalid response".into(),
         message: reason.into(),
     };
@@ -470,8 +501,17 @@ fn decode_screenshot(reply: &Value) -> Result<Vec<u8>> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|_| invalid("invalid base64"))?;
+    Ok(bytes)
+}
+
+fn decode_screenshot(reply: &Value) -> Result<Vec<u8>> {
+    let bytes = decode_data(reply, "browsingContext.captureScreenshot")?;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(invalid("missing PNG signature"));
+        return Err(Error::Command {
+            method: "browsingContext.captureScreenshot".into(),
+            error: "invalid response".into(),
+            message: "missing PNG signature".into(),
+        });
     }
     Ok(bytes)
 }
@@ -627,6 +667,24 @@ mod tests {
                 Err(Error::Command { .. })
             ));
         }
+    }
+
+    #[test]
+    fn print_rejects_missing_corrupt_or_truncated_data() {
+        for data in [
+            json!(null),
+            json!("!"),
+            json!("JVBERi0="),
+            json!("JSVFT0Y="),
+        ] {
+            let err = decode_pdf(&json!({"data":data})).unwrap_err();
+            assert!(
+                matches!(err, Error::Command { method, .. } if method == "browsingContext.print")
+            );
+        }
+        let pdf = b"%PDF-1.7\n%%EOF\r\n";
+        let reply = json!({"data":base64::engine::general_purpose::STANDARD.encode(pdf)});
+        assert_eq!(decode_pdf(&reply).unwrap(), pdf);
     }
 
     #[test]

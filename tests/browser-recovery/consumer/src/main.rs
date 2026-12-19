@@ -84,6 +84,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(page.evaluate("document.title").await?, "public-42");
             println!("Public native pointer and keyboard round trip passed");
             let png = page.screenshot().await?;
+            let full = page.full_page_screenshot().await?;
+            assert!(full.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let pdf = page.pdf().await?;
+            assert!(pdf.starts_with(b"%PDF-") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+            println!("Public full-page PNG ({} bytes) and PDF ({} bytes) passed", full.len(), pdf.len());
             Ok((title, png))
         },
     )

@@ -8,7 +8,7 @@ Set FLUXWRIGHT_CHROMIUM to a local browser executable. Set FLUXWRIGHT_FIREFOX to
 
     python3 tests/browser-recovery/native_repro.py --out native-results.jsonl
 
-Use --package fluxwright for just the five Firefox cases, including the shared Chromium contract. The default three rounds use exact test filters. The outer 210-second timeout leaves the HTTP tests time to report a failure from their own 180-second guard. Inspect each JSON line for the case, head, round, result, duration and logs.
+Use --package fluxwright for just the six Firefox cases, including the shared Chromium contract. The default three rounds use exact test filters. The outer 210-second timeout leaves the HTTP tests time to report a failure from their own 180-second guard. Inspect each JSON line for the case, head, round, result, duration and logs.
 
 On a Mac configured for remote automation, safari_check.py uses Selenium with Apple's safaridriver and a loopback fixture. It is a reference smoke test. It does not validate a Fluxwright Safari backend.
 

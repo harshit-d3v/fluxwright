@@ -129,6 +129,16 @@ impl FirefoxPage {
         result.and(release).map(drop)
     }
 
+    /// Capture the entire document as PNG, including off-screen content.
+    pub async fn full_page_screenshot(&self) -> Result<Vec<u8>> {
+        self.session.full_page_screenshot(&self.context).await
+    }
+
+    /// Print this document to PDF with the browser's default print settings.
+    pub async fn pdf(&self) -> Result<Vec<u8>> {
+        self.session.pdf(&self.context).await
+    }
+
     /// Clean up the browser even when ending its BiDi session fails.
     pub async fn close(self) -> Result<()> {
         let result = self.session.end().await;

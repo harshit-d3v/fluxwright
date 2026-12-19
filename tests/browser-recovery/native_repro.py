@@ -5,6 +5,7 @@ from pathlib import Path
 CASES = {
     ("fluxwright","firefox"): [
         "drives_firefox_over_bidi",
+        "document_capture_and_print_preserve_page_state",
         "common_page_contract",
         "isolated_engine_jobs_use_fresh_profiles",
         "native_input_survives_missing_element_and_invalid_key",

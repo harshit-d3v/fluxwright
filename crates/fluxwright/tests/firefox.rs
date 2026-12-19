@@ -304,3 +304,37 @@ async fn page_logs_are_routed_and_isolated() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs a native Firefox executable"]
+async fn document_capture_and_print_preserve_page_state() {
+    use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
+    use fluxwright::{BrowserEngine, PageBackend};
+    let options = FirefoxOptions {
+        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
+            .unwrap_or_else(|| "firefox".into())
+            .into(),
+        headless: true,
+    };
+    let url = serve("<!doctype html><title>Print probe</title><main style='height:300vh'>First page</main><p>Last page</p>").await;
+    BrowserEngine::run_isolated::<FirefoxPage, ()>(
+        options,
+        std::time::Duration::from_secs(60),
+        async |page| {
+            page.goto(&url).await?;
+            let height = |png: &[u8]| u32::from_be_bytes(png[20..24].try_into().unwrap());
+            let viewport = page.screenshot().await?;
+            let full = page.full_page_screenshot().await?;
+            assert!(height(&viewport) > 0);
+            assert!(height(&full) >= 3 * height(&viewport));
+            let pdf = page.pdf().await?;
+            assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1024);
+            assert!(pdf.trim_ascii_end().ends_with(b"%%EOF"));
+            assert_eq!(page.evaluate("document.title").await?, "Print probe");
+            assert_eq!(page.evaluate("window.scrollY").await?, 0);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+}
