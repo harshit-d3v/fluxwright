@@ -43,6 +43,7 @@ jobs:
           google-chrome --version
       - name: Run soak test
         env:
+          FLUXWRIGHT_RSS_TRACE: "1"
           SOAK_MINUTES: ${{ inputs.minutes || '120' }}
           SOAK_CHAOS: ${{ inputs.chaos }}
           SOAK_MAX_RSS_SLOPE: ${{ inputs.max_rss_slope_mb_per_hour || '50' }}
@@ -70,7 +71,8 @@ jobs:
               echo "| scenario | jobs | jobs/s | peak MB | RSS growth MB/h | p50 ms | p95 ms | p99 ms | fail % | killed | job retries | launch retries | leaked procs | leaked tmp | FDs (start->end) |"
               echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
               node -e "for (const r of require('./benchmarks/soak-results/latest.json')) { const slope = r.rss_slope_mb_per_hour == null ? 'not judged' : r.rss_slope_mb_per_hour.toFixed(2); const fds = (r.open_fds_start != null && r.open_fds_end != null) ? (r.open_fds_start + '->' + r.open_fds_end) : 'n/a'; console.log('| ' + [r.scenario, r.jobs, r.jobs_per_second.toFixed(1), r.peak_memory_mb, slope, r.p50_latency_ms, r.p95_latency_ms, r.p99_latency_ms, (r.failure_rate * 100).toFixed(2) + '%', r.browsers_killed, r.job_retries ?? 0, r.launch_retries ?? 0, r.leaked_processes, r.leaked_temp_dirs ?? 0, fds].join(' | ') + ' |'); }"
-            } >> "$GITHUB_STEP_SUMMARY"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            cat benchmarks/soak-results/latest.json
           fi
       - uses: actions/upload-artifact@v7
         if: always()
