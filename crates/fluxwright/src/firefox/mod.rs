@@ -61,13 +61,19 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(windows)]
 mod windows;
 
-struct Profile(Option<tempfile::TempDir>);
+struct Profile {
+    dir: Option<tempfile::TempDir>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
 
 impl Profile {
     async fn close(mut self) -> std::io::Result<()> {
-        let dir = self.0.take().unwrap();
+        let dir = self.dir.take().unwrap();
         #[cfg(windows)]
-        return tokio::task::spawn_blocking(move || windows::remove(dir))
+        let job = self.job.take();
+        #[cfg(windows)]
+        return tokio::task::spawn_blocking(move || windows::remove(dir, job))
             .await
             .map_err(std::io::Error::other)?;
         #[cfg(not(windows))]
@@ -78,15 +84,15 @@ impl Profile {
 #[cfg(windows)]
 impl Drop for Profile {
     fn drop(&mut self) {
-        // Cancellation drops the job before this guard. Drain late handles
-        // outside the async executor, including during runtime shutdown.
-        if let Some(dir) = self.0.take() {
+        // Cancellation must drain the process tree as well as the profile.
+        if let Some(dir) = self.dir.take() {
+            let job = self.job.take();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(move || {
-                    let _ = windows::remove(dir);
+                    let _ = windows::remove(dir, job);
                 });
             } else {
-                let _ = windows::remove(dir);
+                let _ = windows::remove(dir, job);
             }
         }
     }
@@ -96,9 +102,6 @@ impl Drop for Profile {
 pub struct Firefox {
     child: Child,
     ws_url: String,
-    // Drop the process job before the profile on cancellation.
-    #[cfg(windows)]
-    job: std::os::windows::io::OwnedHandle,
     profile: Profile,
 }
 
@@ -188,7 +191,7 @@ impl Firefox {
             .stdout(Stdio::null())
             .stderr(writer)
             .kill_on_drop(true);
-        let profile = Profile(Some(profile));
+
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Launch(format!("{}: {e}", exe.display())))?;
@@ -196,6 +199,11 @@ impl Firefox {
         #[cfg(windows)]
         let job = windows::contain(&child)
             .map_err(|e| Error::Launch(format!("Firefox process job: {e}")))?;
+        let profile = Profile {
+            dir: Some(profile),
+            #[cfg(windows)]
+            job: Some(job),
+        };
         let ws_url = match endpoint(&mut child, lines).await {
             Ok(url) => url,
             Err(error) => {
@@ -207,8 +215,6 @@ impl Firefox {
         Ok(Self {
             child,
             ws_url,
-            #[cfg(windows)]
-            job,
             profile,
         })
     }
@@ -228,8 +234,6 @@ impl Firefox {
         if self.child.try_wait().map_err(Error::Cleanup)?.is_none() {
             self.child.kill().await.map_err(Error::Cleanup)?;
         }
-        #[cfg(windows)]
-        drop(self.job);
         self.profile.close().await.map_err(Error::Cleanup)
     }
 }
