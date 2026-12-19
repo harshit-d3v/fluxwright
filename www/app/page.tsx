@@ -133,7 +133,8 @@ let engine = BrowserEngine::builder()
     .build()
     .await?;
 
-// Or attach to an existing Chrome: BrowserEngine::connect_over_cdp("ws://127.0.0.1:9222").await?;
+// Or attach to a running Chrome instead:
+// BrowserEngine::connect_over_cdp("http://127.0.0.1:9222").await?;
 
 // run() queues, leases, retries on renderer crash, and drops the context.
 let job = JobOptions::default().priority(Priority::High).retries(2);
@@ -155,17 +156,21 @@ const res = await fetch("http://127.0.0.1:7331/v1/scrape", {
     url: "https://docs.example.com/guide",
     mode: "auto",                  // "auto" | "http" | "browser"
     formats: ["markdown", "text"],
-    extract: { title: "h1", links: { selector: "a", attr: "href", all: true } },
+    extract: {
+      title: "h1",
+      links: { selector: "a", attr: "href", all: true },
+    },
     block_cookie_banners: true,
   }),
 });
 
 const data = await res.json();
-// data.engine => "http" or "browser" (auto-escalated); data.extracted => CSS fields
+// data.engine => "http" (static) or "browser" (auto-escalated SPA)
+// data.extracted => the CSS fields requested in extract
 // data.fallback_reason => populated whenever Tier 1 escalates
 
-// Also: POST /v1/map (sitemaps), POST /v1/crawl (async BFS), GET /openapi.json
-// Typed HTTP SDKs: FluxwrightClient from "fluxwright/client" or fluxwright.client`;
+// Also: POST /v1/map (links, sitemaps), POST /v1/crawl (async, recursive)
+// FluxwrightClient wraps this API for Node and Python. Schema: /openapi.json`;
 
 const E2E_EXAMPLE = `import { test, expect } from "fluxwright/test";
 
@@ -179,7 +184,9 @@ test("homepage renders", async ({ page }) => {
   await expect(page).toHaveScreenshot("home.png");
 });
 
-// Also: test.extend() test-scoped fixtures · fluxwright show-trace trace.zip
+// test.extend() adds custom fixtures.
+// The CLI opens traces: fluxwright show-trace trace.zip
+// Parallel runner with sharding, retries, and HTML and JUnit reports:
 // $ npx fluxwright-test --workers=4 --retries=1 --reporter=list,html,junit`;
 
 const GATEWAY_EXAMPLE = `// Serve hybrid HTTP API + pooled /cdp gateway + managed sessions
@@ -187,8 +194,8 @@ const GATEWAY_EXAMPLE = `// Serve hybrid HTTP API + pooled /cdp gateway + manage
 //     --low-memory \\
 //     --recycle-rss-mb 512 \\
 //     --fast-cdp-endpoint ws://127.0.0.1:9222 \\
-//     --tenants-file ./tenants.json --profiles-dir ./profiles \\
-//     --allow-query-token --adaptive-concurrency
+//     --allow-query-token --profiles-dir ./profiles --adaptive-concurrency
+// Add --tenants-file tenants.json for per-tenant tokens, quotas and profiles
 
 // Point existing Playwright scripts directly at the pooled gateway:
 import { chromium } from "playwright";
@@ -548,9 +555,8 @@ docker run --rm \\
                 <ul>
                   <li>Firefox or WebKit. Fluxwright is HTTP fast-path + Chromium CDP only.</li>
                   <li>
-                    Interactive GUI codegen or a GUI test recorder (Fluxwright writes
-                    Playwright-compatible <code>.zip</code> traces viewable offline with{" "}
-                    <code>fluxwright show-trace</code> or Playwright Trace Viewer).
+                    Interactive GUI codegen. Traces are Playwright-compatible <code>.zip</code> files you
+                    open with <code>fluxwright show-trace</code> or Playwright Trace Viewer.
                   </li>
                   <li>Java or .NET SDKs. Official bindings target Node, Python, and Rust.</li>
                   <li>Anti-bot evasion.</li>

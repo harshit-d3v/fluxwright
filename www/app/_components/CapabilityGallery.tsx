@@ -39,7 +39,7 @@ const CAPABILITIES: Capability[] = [
     badge: "NEW",
     api: "POST /v1/scrape",
     summary:
-      "Static pages resolve via pure Rust HTTP first, then escalate cleanly to an external light-CDP tier or pooled Chrome with declarative CSS extract and /v1/crawl.",
+      "Scrape, map, and crawl jobs try pure Rust HTTP first. Pages that need scripts or pixels escalate to an external light-CDP tier or pooled Chrome.",
     categories: ["Hybrid Engine", "AI & MCP"],
     href: "#code",
     tone: "obsidian",
@@ -51,7 +51,7 @@ const CAPABILITIES: Capability[] = [
     badge: "RUST",
     api: "POST /v1/map",
     summary:
-      "Pure-Rust rustls + scraper extracts Markdown, text, CSS fields, links, and sitemaps with DNS-pinned SSRF checks on every 3xx hop. Schema at /openapi.json.",
+      "Pure-Rust rustls + scraper pipeline extracts Markdown, text, CSS fields, links, and sitemaps with netguard SSRF validation repeated on every 3xx hop.",
     categories: ["Hybrid Engine", "Cloud & HITL"],
     href: "#code",
     tone: "paper",
@@ -75,7 +75,7 @@ const CAPABILITIES: Capability[] = [
     badge: "CORE",
     api: "browser.newPage()",
     summary:
-      "Every lease creates an isolated BrowserContext on pooled Chrome—enforced for multi-tenant, profile, session, and /cdp jobs—so state never leaks.",
+      "Every lease gets an isolated BrowserContext, so cookies, localStorage, and cache never bleed across jobs. Tenant and profile jobs refuse to run without one.",
     categories: ["Fleet Core"],
     href: "#code",
     tone: "cobalt",
@@ -111,7 +111,7 @@ const CAPABILITIES: Capability[] = [
     badge: "E2E",
     api: "fluxwright/test",
     summary:
-      "Auto-retrying expect() & expect.poll(), test.extend() fixtures, fluxwright show-trace HTML, WebM/AVI video, PNG diffs, JUnit, and pytest plugin.",
+      "Auto-retrying expect() and expect.poll(), test.extend() fixtures, show-trace viewer, WebM/AVI video, screenshot diffs, JUnit reports, and pytest plugin.",
     categories: ["Testing & E2E"],
     href: "#code",
     tone: "paper",
