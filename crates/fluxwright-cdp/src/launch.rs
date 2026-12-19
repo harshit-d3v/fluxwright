@@ -355,7 +355,12 @@ fn has_extra_flag(extra_args: &[String], flag: &str) -> bool {
         .any(|a| a == flag || flag_name(a) == key)
 }
 
-pub(crate) fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> Vec<String> {
+#[cfg(test)]
+fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> Vec<String> {
+    launch_args(opts, user_data_dir, false)
+}
+
+fn launch_args(opts: &LaunchOptions, user_data_dir: &Path, pooled: bool) -> Vec<String> {
     let mut default_args = vec![
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
@@ -421,11 +426,36 @@ pub(crate) fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> V
             args.push("--disable-setuid-sandbox".to_string());
         }
     }
+    // A Linux headless pool creates isolated targets over the pipe. Racing
+    // Chrome's unused initial window against the first lease costs a renderer
+    // on every replacement. Keep explicit startup requests and direct CDP
+    // launches intact, and leave graphics and isolation settings unchanged.
+    let skip_window = cfg!(target_os = "linux")
+        && pooled
+        && args.iter().any(|arg| arg == "--headless=new")
+        && !opts.extra_args.iter().any(|arg| {
+            !arg.starts_with('-')
+                || matches!(
+                    flag_name(arg),
+                    "--app"
+                        | "--app-id"
+                        | "--new-window"
+                        | "--restore-last-session"
+                        | "--user-data-dir"
+                        | "--load-extension"
+                        | "--headless"
+                        | "--kiosk"
+                )
+        });
+    if opts.headless
+        && (opts.low_memory || skip_window)
+        && !has_extra_flag(&opts.extra_args, "--no-startup-window")
+        && !is_arg_ignored(&opts.ignore_default_args, "--no-startup-window")
+    {
+        args.push("--no-startup-window".into());
+    }
     if opts.low_memory && opts.headless {
-        // The pool creates its own isolated targets. Avoid paying for an
-        // unused startup renderer in each low-memory headless browser.
         for flag in [
-            "--no-startup-window",
             "--disable-gpu",
             "--disable-software-rasterizer",
             "--js-flags=--max-old-space-size=256",
@@ -522,7 +552,7 @@ pub async fn launch_chrome(
     let user_data_dir = tempfile::Builder::new()
         .prefix(&format!("fluxwright-{}-", std::process::id()))
         .tempdir()?;
-    let args = build_chrome_args(opts, user_data_dir.path());
+    let args = launch_args(opts, user_data_dir.path(), _cache.is_some());
 
     info!(executable = %exe.display(), "launching chromium");
     let mut cmd = Command::new(&exe);
@@ -1064,6 +1094,52 @@ mod tests {
         assert!(some_ignored
             .iter()
             .any(|a| a == "--user-data-dir=/custom/profile"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_pool_skips_only_the_unused_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flag = "--no-startup-window";
+        let mut opts = LaunchOptions::default();
+        let direct = build_chrome_args(&opts, tmp.path());
+        let mut pooled = launch_args(&opts, tmp.path(), true);
+        assert_eq!(pooled.iter().filter(|s| *s == flag).count(), 1);
+        pooled.retain(|s| s != flag);
+        assert_eq!(pooled, direct);
+        let count = |o: &LaunchOptions| {
+            launch_args(o, tmp.path(), true)
+                .iter()
+                .filter(|s| *s == flag)
+                .count()
+        };
+        opts.headless = false;
+        assert_eq!(count(&opts), 0);
+        opts.headless = true;
+        for override_arg in [
+            "about:blank",
+            "--app=about:blank",
+            "--new-window",
+            "--restore-last-session",
+            "--headless=old",
+            "--kiosk",
+            "--user-data-dir=/custom",
+        ] {
+            opts.extra_args = vec![override_arg.into()];
+            assert_eq!(count(&opts), 0);
+        }
+        opts.extra_args = vec![flag.into()];
+        assert_eq!(count(&opts), 1);
+        opts.extra_args.clear();
+        opts.low_memory = true;
+        assert_eq!(count(&opts), 1);
+        opts.low_memory = false;
+        for ignored in [flag, "--headless"] {
+            opts.ignore_default_args = IgnoreDefaultArgs::Some(vec![ignored.into()]);
+            assert_eq!(count(&opts), 0);
+        }
+        opts.ignore_default_args = IgnoreDefaultArgs::All;
+        assert_eq!(count(&opts), 0);
     }
 
     #[test]
