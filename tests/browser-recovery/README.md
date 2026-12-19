@@ -39,26 +39,25 @@ audit_soak.py accepts a long-run directory containing progress.log, latest.json 
 
 ## Public Firefox consumer
 
-The standalone consumer pins the three 0.16.3 packages and tests them via local overrides. Use a fresh checkout and the default Cargo target directory.
+Use a fresh checkout and Python 3.12 or newer. The staging script reads
+each package version and the target directory from Cargo metadata. The lock
+template pins external dependencies and fills in the local versions at staging.
 
     d=tests/browser-recovery
     cargo package --locked --no-verify -p fluxwright-cdp -p fluxwright-core -p fluxwright
-    mkdir "$d/packed"
-    for name in fluxwright-cdp fluxwright-core fluxwright; do
-        tar -xzf "target/package/$name-0.16.3.crate" -C "$d/packed"
-    done
+    python3 "$d/prepare_consumer.py"
     CHECK_LIVE_TIMEOUT=1 cargo run --locked --manifest-path "$d/consumer/Cargo.toml"
 
 This exercises cancellation, a pending command deadline, a fresh job, event snapshots, trusted input, DOM evaluation, viewport and document PNG capture, and PDF printing. It does not verify registry installation.
 
 ## Native release checks
 
-The Native Firefox workflow runs on pushes to fix/browser-recovery-firefox.
+The Native Firefox workflow runs on pull requests and by manual dispatch.
 Each Linux, Windows and macOS runner must find its installed Firefox and Google
 Chrome executables. The job runs the feature-enabled unit suite, twenty
 live executions and the standalone consumer. The final step checks for
 leftover Firefox processes and profile directories on the dedicated runner.
-The separate macOS Safari job checks the reference fixture via Selenium.
+On Unix we also check every recorded Firefox process group for live helpers.
 
 Before distributing the Firefox feature, verify the following gates.
 
@@ -67,7 +66,9 @@ Before distributing the Firefox feature, verify the following gates.
   timeouts and subsequent reuse. Require clean process and profile inventories.
 - Verify the public consumer from freshly extracted archives. Check dependency
   resolution without local overrides in the intended staging registry before
-  distribution. Keep the three version pins in sync with the release.
+  distribution. Update the source-only availability notices in README.md
+  and docs/FIREFOX.md in the release commit to name the approved version.
+  Refresh consumer/Cargo.lock.in if packaged dependencies change.
 - Document which public APIs work with Firefox, including unsupported pool,
   persistent profile, interception and CDP-specific operations. Require explicit
   errors or feature boundaries for unsupported behavior.

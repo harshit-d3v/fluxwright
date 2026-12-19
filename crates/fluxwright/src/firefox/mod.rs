@@ -1,3 +1,4 @@
+//! **Experimental**. The Firefox API may change between releases.
 //! WebDriver BiDi client for a stock Firefox, with no geckodriver: launch Firefox, open a BiDi
 //! session over its WebSocket, and send commands. Use [FirefoxEngine] for pooled
 //! jobs or [crate::BrowserEngine::run_isolated] for a dedicated process per job.
@@ -25,6 +26,7 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("invalid Firefox pool capacity")]
     InvalidCapacity,
@@ -98,8 +100,40 @@ impl Drop for Profile {
     }
 }
 
+// Arm immediately after spawn, before the first await. The group remains
+// ours even if Firefox exits before one of its differently named helpers.
+#[cfg(unix)]
+struct ProcessGroup(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl ProcessGroup {
+    fn terminate(&mut self) -> std::io::Result<()> {
+        if let Some(id) = self.0 {
+            // SAFETY: this is the positive PID of the child we placed in
+            // a new group with process_group(0), never our own group.
+            if unsafe { libc::killpg(id, libc::SIGKILL) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
 /// A Firefox process serving WebDriver BiDi on a loopback port, with a throwaway profile.
 pub struct Firefox {
+    #[cfg(unix)]
+    group: ProcessGroup,
     child: Child,
     ws_url: String,
     profile: Profile,
@@ -134,6 +168,20 @@ fn stderr_lines(stderr: std::io::PipeReader) -> std::io::Result<mpsc::Receiver<S
     Ok(rx)
 }
 
+fn loopback_endpoint(url: &str) -> Result<String> {
+    let addr = url
+        .strip_prefix("ws://")
+        .and_then(|s| {
+            s.strip_suffix('/')
+                .unwrap_or(s)
+                .parse::<std::net::SocketAddr>()
+                .ok()
+        })
+        .filter(|a| a.ip().is_loopback() && a.port() != 0)
+        .ok_or_else(|| Error::Launch("expected a numeric loopback BiDi endpoint".into()))?;
+    Ok(format!("ws://{addr}"))
+}
+
 async fn endpoint(child: &mut Child, mut lines: mpsc::Receiver<String>) -> Result<String> {
     let mut seen = std::collections::VecDeque::with_capacity(16);
     let deadline = tokio::time::sleep(LAUNCH_TIMEOUT);
@@ -146,7 +194,7 @@ async fn endpoint(child: &mut Child, mut lines: mpsc::Receiver<String>) -> Resul
             line = lines.recv() => {
                 let Some(line) = line else { break "Firefox closed stderr before BiDi started".into() };
                 if let Some(url) = line.strip_prefix("WebDriver BiDi listening on ") {
-                    return Ok(url.trim().to_owned());
+                    return loopback_endpoint(url.trim());
                 }
                 if seen.len() == 16 { seen.pop_front(); }
                 seen.push_back(line);
@@ -192,9 +240,15 @@ impl Firefox {
             .stderr(writer)
             .kill_on_drop(true);
 
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Launch(format!("{}: {e}", exe.display())))?;
+        #[cfg(unix)]
+        let mut group = ProcessGroup(Some(
+            child.id().expect("freshly spawned Firefox") as libc::pid_t
+        ));
         drop(cmd);
         #[cfg(windows)]
         let job = windows::contain(&child)
@@ -208,11 +262,15 @@ impl Firefox {
             Ok(url) => url,
             Err(error) => {
                 // Reap before dropping the profile on a failed handshake.
+                #[cfg(unix)]
+                let _ = group.terminate();
                 let _ = child.kill().await;
                 return Err(error);
             }
         };
         Ok(Self {
+            #[cfg(unix)]
+            group,
             child,
             ws_url,
             profile,
@@ -231,6 +289,12 @@ impl Firefox {
 
     /// Reap the process before releasing the owned profile, reporting failures.
     pub async fn try_close(mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            self.group.terminate().map_err(Error::Cleanup)?;
+            self.child.wait().await.map_err(Error::Cleanup)?;
+        }
+        #[cfg(not(unix))]
         if self.child.try_wait().map_err(Error::Cleanup)?.is_none() {
             self.child.kill().await.map_err(Error::Cleanup)?;
         }
@@ -626,6 +690,76 @@ pub fn remote_value_to_json(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_cleanup_covers_failed_launch_drop_and_close() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake-firefox");
+        for mode in ["bad", "drop", "close"] {
+            let host = if mode == "bad" {
+                "192.0.2.3"
+            } else {
+                "127.0.0.1"
+            };
+            std::fs::write(
+                &exe,
+                format!(
+                    r#"#!/bin/sh
+sleep 60 &
+echo "$!" > "$0.pid"
+echo "WebDriver BiDi listening on ws://{host}:1234" >&2
+wait
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let firefox = Firefox::launch(&exe, true).await;
+            match mode {
+                "bad" => assert!(matches!(firefox, Err(Error::Launch(_)))),
+                "drop" => drop(firefox.unwrap()),
+                _ => firefox.unwrap().try_close().await.unwrap(),
+            }
+            let pid = std::fs::read_to_string(exe.with_extension("pid")).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let output = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid.trim()])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8_lossy(&output.stdout);
+                if state.trim().is_empty() || state.trim().starts_with('Z') {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "helper alive after {mode}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_only_literal_loopback_bidi_listeners() {
+        for url in ["ws://127.0.0.1:123", "ws://[::1]:456/"] {
+            assert_eq!(loopback_endpoint(url).unwrap(), url.trim_end_matches('/'));
+        }
+        for url in [
+            "ws://localhost:123",
+            "ws://127.0.0.1:0",
+            "ws://0.0.0.0:1",
+            "ws://192.0.2.1:44",
+            "ws://[::]:123",
+            "ws://127.0.0.1:1@192.0.2.1:2",
+            "ws://127.0.0.1:23/path",
+            "http://127.0.0.1:23",
+        ] {
+            assert!(loopback_endpoint(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn initial_tab_distinguishes_startup_from_invalid_replies() {

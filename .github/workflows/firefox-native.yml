@@ -1,7 +1,7 @@
 name: Native Firefox
 on:
-  push:
-    branches: [fix/browser-recovery-firefox]
+  workflow_dispatch:
+  pull_request:
 permissions:
   contents: read
 
@@ -44,7 +44,16 @@ jobs:
           }
           "FLUXWRIGHT_FIREFOX=$(Resolve-Path $firefox)" >> $env:GITHUB_ENV
           "FLUXWRIGHT_CHROMIUM=$(Resolve-Path $chrome)" >> $env:GITHUB_ENV
+      - name: Track Unix Firefox process groups
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "REAL_FIREFOX=$FLUXWRIGHT_FIREFOX" >> "$GITHUB_ENV"
+          echo "FIREFOX_GROUPS=$RUNNER_TEMP/firefox-groups" >> "$GITHUB_ENV"
+          echo "FLUXWRIGHT_FIREFOX=$PWD/tests/browser-recovery/firefox-groups.sh" >> "$GITHUB_ENV"
       - run: cargo test --locked -p fluxwright --features firefox --lib
+      - name: Verify closed idle transport replacement
+        run: cargo test --locked -p fluxwright --features firefox --lib stale_idle_transport -- --ignored
       - name: Exercise stock Firefox and shared Chrome contract twice
         run: python3 tests/browser-recovery/native_repro.py --package fluxwright --rounds 2 --out firefox.jsonl
       - name: Repeat Firefox worker replacement on Windows
@@ -66,10 +75,7 @@ jobs:
         run: |
           set -eu
           cargo package --locked --no-verify -p fluxwright -p fluxwright-core -p fluxwright-cdp
-          mkdir -p tests/browser-recovery/packed
-          for package in fluxwright fluxwright-core fluxwright-cdp; do
-            tar xzf "target/package/$package-0.16.3.crate" -C tests/browser-recovery/packed
-          done
+          python3 tests/browser-recovery/prepare_consumer.py
           cargo run --locked --manifest-path tests/browser-recovery/consumer/Cargo.toml
       - name: Check teardown after normal, cancelled and timed out jobs
         if: always()
@@ -83,16 +89,6 @@ jobs:
               Select-Object ProcessId, ParentProcessId, CreationDate, WorkingSetSize | Format-Table
           }
           if ($profiles.Count -or $browsers.Count) { throw "Incomplete Firefox cleanup" }
-
-  safari-reference:
-    runs-on: macos-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v7
-      - name: Check Apple's Safari WebDriver against the loopback fixture
-        run: |
-          python3 -m venv "$RUNNER_TEMP/safari-env"
-          source "$RUNNER_TEMP/safari-env/bin/activate"
-          python -m pip install selenium==4.40.0
-          sudo /usr/bin/safaridriver --enable
-          python tests/browser-recovery/safari_check.py
+      - name: Check Unix Firefox helpers regardless of process name
+        if: always() && runner.os != 'Windows'
+        run: python3 tests/browser-recovery/check_groups.py

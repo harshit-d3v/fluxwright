@@ -566,6 +566,7 @@ dependencies = [
  "fluxwright-cdp",
  "fluxwright-core",
  "futures-util",
+ "libc",
  "serde_json",
  "sysinfo",
  "tempfile",

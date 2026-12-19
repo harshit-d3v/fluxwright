@@ -180,12 +180,13 @@ dependencies = [
 
 [[package]]
 name = "fluxwright"
-version = "0.16.3"
+version = "@fluxwright@"
 dependencies = [
  "base64",
  "fluxwright-cdp",
  "fluxwright-core",
  "futures-util",
+ "libc",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -196,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "fluxwright-cdp"
-version = "0.16.3"
+version = "@fluxwright-cdp@"
 dependencies = [
  "base64",
  "futures-util",
@@ -218,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "fluxwright-core"
-version = "0.16.3"
+version = "@fluxwright-core@"
 dependencies = [
  "base64",
  "fluxwright-cdp",

@@ -5,12 +5,11 @@ edition = "2021"
 publish = false
 
 [dependencies]
-fluxwright = { version = "=0.16.3", features = ["firefox"] }
+fluxwright = { path = "../packed/fluxwright", features = ["firefox"] }
 tokio = { version = "1", features = ["full"] }
 
 [patch.crates-io]
-fluxwright = { path = "../packed/fluxwright-0.16.3" }
-fluxwright-core = { path = "../packed/fluxwright-core-0.16.3" }
-fluxwright-cdp = { path = "../packed/fluxwright-cdp-0.16.3" }
+fluxwright-core = { path = "../packed/fluxwright-core" }
+fluxwright-cdp = { path = "../packed/fluxwright-cdp" }
 
 [workspace]

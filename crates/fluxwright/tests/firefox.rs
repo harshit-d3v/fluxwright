@@ -157,11 +157,11 @@ async fn isolated_engine_jobs_use_fresh_profiles() {
     use fluxwright::{BrowserEngine, IsolatedError, PageBackend};
     use std::time::Duration;
 
-    let options = || FirefoxOptions {
-        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
-            .unwrap_or_else(|| "firefox".into())
-            .into(),
-        headless: true,
+    let options = || {
+        FirefoxOptions::new(
+            std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap_or_else(|| "firefox".into()),
+            true,
+        )
     };
     let url = serve("<!doctype html><title>Shared fixture</title><p>loaded</p>").await;
     let budget = Duration::from_secs(45);
@@ -211,12 +211,10 @@ async fn native_input_survives_missing_element_and_invalid_key() {
         </script>"#,
     )
     .await;
-    let options = FirefoxOptions {
-        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
-            .unwrap_or_else(|| "firefox".into())
-            .into(),
-        headless: true,
-    };
+    let options = FirefoxOptions::new(
+        std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap_or_else(|| "firefox".into()),
+        true,
+    );
     BrowserEngine::run_isolated::<FirefoxPage, ()>(
         options,
         std::time::Duration::from_secs(45),
@@ -247,11 +245,11 @@ async fn page_logs_are_routed_and_isolated() {
     use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
     use fluxwright::{BrowserEngine, PageBackend};
     use std::time::Duration;
-    let options = || FirefoxOptions {
-        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
-            .unwrap_or_else(|| "firefox".into())
-            .into(),
-        headless: true,
+    let options = || {
+        FirefoxOptions::new(
+            std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap_or_else(|| "firefox".into()),
+            true,
+        )
     };
     let url = serve("<!doctype html><title>logs</title><script>console.warn('before-load'); setTimeout(()=>{throw new TypeError('async-failure')}, 10)</script>").await;
     BrowserEngine::run_isolated::<FirefoxPage, ()>(
@@ -317,12 +315,10 @@ async fn page_logs_are_routed_and_isolated() {
 async fn document_capture_and_print_preserve_page_state() {
     use fluxwright::firefox::{FirefoxOptions, FirefoxPage};
     use fluxwright::{BrowserEngine, PageBackend};
-    let options = FirefoxOptions {
-        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
-            .unwrap_or_else(|| "firefox".into())
-            .into(),
-        headless: true,
-    };
+    let options = FirefoxOptions::new(
+        std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap_or_else(|| "firefox".into()),
+        true,
+    );
     let url = serve("<!doctype html><title>Print probe</title><main style='height:300vh'>First page</main><p>Last page</p>").await;
     BrowserEngine::run_isolated::<FirefoxPage, ()>(
         options,
@@ -349,10 +345,7 @@ async fn document_capture_and_print_preserve_page_state() {
 fn pool() -> fluxwright::firefox::FirefoxEngine {
     use fluxwright::firefox::{FirefoxEngine, FirefoxOptions};
     FirefoxEngine::new(
-        FirefoxOptions {
-            executable: std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap().into(),
-            headless: true,
-        },
+        FirefoxOptions::new(std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap(), true),
         1,
         1,
     )
@@ -481,10 +474,7 @@ async fn concurrent_workers_drain_during_shutdown() {
     use fluxwright::PageBackend;
     use std::time::Duration;
     let engine = FirefoxEngine::new(
-        FirefoxOptions {
-            executable: std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap().into(),
-            headless: true,
-        },
+        FirefoxOptions::new(std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap(), true),
         2,
         0,
     )

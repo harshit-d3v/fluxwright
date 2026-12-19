@@ -75,20 +75,29 @@ impl FirefoxEngine {
         }
         let (mut page, context, value) = timeout_at(deadline, async {
             let mut cached = self.idle.lock().unwrap().pop();
-            if let Some(page) = &mut cached {
-                if !page.alive()? {
-                    cached = None;
-                }
-            }
-            let mut page = match cached {
-                Some(page) => page,
-                _ => {
-                    let page = FirefoxPage::worker(&self.options).await?;
-                    self.launches.fetch_add(1, Ordering::Relaxed);
-                    page
+            let (page, context) = loop {
+                let reused = cached.is_some();
+                let mut page = match cached.take() {
+                    Some(mut page) => {
+                        if !page.alive()? {
+                            continue;
+                        }
+                        page
+                    }
+                    None => {
+                        let page = FirefoxPage::worker(&self.options).await?;
+                        self.launches.fetch_add(1, Ordering::Relaxed);
+                        page
+                    }
+                };
+                match page.begin_job().await {
+                    Ok(context) => break (page, context),
+                    // Only stale idle transports qualify. The next iteration
+                    // has no cached worker, so a second failure propagates.
+                    Err(Error::Closed) if reused => continue,
+                    Err(error) => return Err(error),
                 }
             };
-            let context = page.begin_job().await?;
             if Instant::now() >= deadline {
                 return Err(expired());
             }
@@ -143,6 +152,31 @@ mod tests {
             executable: "unused".into(),
             headless: true,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires native Firefox"]
+    async fn stale_idle_transport_is_replaced_before_one_callback() {
+        let options = FirefoxOptions::new(std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap(), true);
+        let engine = FirefoxEngine::new(options, 1, 0).unwrap();
+        let budget = Duration::from_secs(45);
+        engine.run(budget, async |_| Ok(())).await.unwrap();
+        {
+            let mut idle = engine.idle.lock().unwrap();
+            idle[0].disconnect();
+            assert!(idle[0].alive().unwrap());
+        }
+        let mut calls = 0;
+        engine
+            .run(budget, async |_| {
+                calls += 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(engine.launches(), 2);
+        engine.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test]

@@ -122,7 +122,7 @@ def test_homepage(page: Page) -> None:
 
 ## Stock Firefox in Rust
 
-The source tree includes the opt-in `firefox` feature. Use
+The opt-in Rust `firefox` and `page-backend` APIs are **experimental** and may change. Use
 `fluxwright::firefox::FirefoxEngine` for bounded jobs with fresh BiDi user
 contexts or `BrowserEngine::run_isolated` for a separate process and profile.
 See [Firefox setup and API coverage](docs/FIREFOX.md). This feature requires

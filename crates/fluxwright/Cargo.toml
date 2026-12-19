@@ -47,7 +47,11 @@ firefox = [
     "dep:tempfile",
     "dep:thiserror",
     "dep:windows-sys",
+    "dep:libc",
 ]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }

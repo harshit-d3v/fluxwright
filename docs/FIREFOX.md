@@ -1,5 +1,13 @@
 # Stock Firefox with Rust
 
+**Experimental.** Both the Firefox API and the shared page backend may
+change between releases, including when using the short feature names.
+
+Firefox exposes an unauthenticated WebDriver BiDi control port. The launcher
+accepts only numeric loopback endpoints. Other programs on the same machine
+can still control the browser. Run on a trusted host or use an isolated
+network namespace. Never forward this port or use a personal profile.
+
 Build this branch with the Cargo feature `firefox` and an installed Firefox
 binary. No geckodriver is required. The published 0.16.3 packages predate
 this feature. In a sibling Cargo project, use these local dependencies.
@@ -20,10 +28,7 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let options = FirefoxOptions {
-        executable: std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap().into(),
-        headless: true,
-    };
+    let options = FirefoxOptions::new(std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap(), true);
     let engine = FirefoxEngine::new(options, 2, 8)?;
     let url = std::env::var("FIXTURE_URL")?;
     let result = engine.run(Duration::from_secs(45), async |page| {
@@ -44,7 +49,8 @@ worker at a time. Each callback gets a fresh BiDi user context, a new tab
 and a scoped log subscription. On success the engine unsubscribes,
 removes the entire user context and checks that only its initial tab remains.
 Failed setup, failed cleanup, cancellation, timeout or callback error discards
-the worker. Callbacks never replay automatically. Use `launches()` to count
+the worker. If an idle transport has closed, setup can launch one replacement
+within the original deadline before invoking the callback. Callbacks never replay automatically. Use `launches()` to count
 successful launches, including replacements.
 
 Queue wait and startup count against the job deadline. Full queues return

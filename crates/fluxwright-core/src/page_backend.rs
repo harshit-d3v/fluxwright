@@ -1,4 +1,4 @@
-//! Small opt-in contract for page operations shared by independent transports.
+//! Experimental opt-in contract for page operations shared by independent transports.
 use crate::PageLease;
 use serde_json::Value;
 use std::future::Future;
@@ -65,6 +65,7 @@ pub trait IsolatedPage: PageBackend + Sized + Send {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum IsolatedError<E> {
     #[error("isolated page deadline exceeded")]
     Timeout,

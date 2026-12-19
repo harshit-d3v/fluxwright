@@ -40,14 +40,48 @@ impl FirefoxPage {
     }
 
     pub(super) async fn worker(options: &FirefoxOptions) -> Result<Self> {
-        let browser = Firefox::launch(&options.executable, options.headless).await?;
-        let session = Session::connect(browser.ws_url()).await?;
-        let context = session.first_context().await?;
-        Ok(Self {
-            session,
-            context,
-            browser,
-        })
+        Self::open_worker(&options.executable, options.headless).await
+    }
+
+    async fn open_worker(exe: &Path, headless: bool) -> Result<Self> {
+        // On Windows a placeholder initial tab sometimes never becomes
+        // usable. Replace that launch once, before any callback or input.
+        let mut replace = cfg!(windows);
+        loop {
+            let browser = Firefox::launch(exe, headless).await?;
+            let session = Session::connect(browser.ws_url()).await?;
+            let context = if replace {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    session.first_context(),
+                )
+                .await
+                {
+                    Ok(context) => context?,
+                    Err(_) => {
+                        drop(session);
+                        browser.try_close().await?;
+                        replace = false;
+                        continue;
+                    }
+                }
+            } else {
+                session.first_context().await?
+            };
+            return Ok(Self {
+                session,
+                context,
+                browser,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn disconnect(&self) {
+        for task in &self.session.tasks {
+            task.abort();
+        }
+        self.session.pending.close();
     }
 
     pub(super) async fn begin_job(&mut self) -> Result<JobContext> {
@@ -113,32 +147,21 @@ impl FirefoxPage {
 
     /// Start an independent Firefox process with a fresh profile.
     pub async fn launch(exe: &Path, headless: bool) -> Result<Self> {
-        let browser = Firefox::launch(exe, headless).await?;
-        let opened = async {
-            let session = Session::connect(browser.ws_url()).await?;
-            let context = session.first_context().await?;
-            session
-                .send(
-                    "session.subscribe",
-                    serde_json::json!({
-                        "events":["log.entryAdded"], "contexts":[&context]
-                    }),
-                )
-                .await?;
-            Ok((session, context))
+        let page = Self::open_worker(exe, headless).await?;
+        if let Err(error) = page
+            .session
+            .send(
+                "session.subscribe",
+                serde_json::json!({
+                    "events":["log.entryAdded"], "contexts":[&page.context]
+                }),
+            )
+            .await
+        {
+            page.browser.close().await;
+            return Err(error);
         }
-        .await;
-        match opened {
-            Ok((session, context)) => Ok(Self {
-                session,
-                context,
-                browser,
-            }),
-            Err(err) => {
-                browser.close().await;
-                Err(err)
-            }
-        }
+        Ok(page)
     }
 
     /// Snapshot of the last 1000 console entries in this page's subscription.
@@ -353,9 +376,20 @@ impl crate::DocumentBackend for FirefoxPage {
 
 /// Launch options for an isolated Firefox job.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FirefoxOptions {
     pub executable: std::path::PathBuf,
     pub headless: bool,
+}
+
+impl FirefoxOptions {
+    /// Use the specified stock Firefox executable and display mode.
+    pub fn new(executable: impl Into<std::path::PathBuf>, headless: bool) -> Self {
+        Self {
+            executable: executable.into(),
+            headless,
+        }
+    }
 }
 
 impl crate::IsolatedPage for FirefoxPage {

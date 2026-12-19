@@ -17,11 +17,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     });
-    let options = || FirefoxOptions {
-        executable: std::env::var_os("FLUXWRIGHT_FIREFOX")
-            .expect("Firefox path")
-            .into(),
-        headless: true,
+    let options = || {
+        FirefoxOptions::new(
+            std::env::var_os("FLUXWRIGHT_FIREFOX").expect("Firefox path"),
+            true,
+        )
     };
     // Cancel a real job while its process and session are live.
     let (started, ready) = tokio::sync::oneshot::channel();
@@ -100,7 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(page.evaluate("document.cookie").await?, "");
             page.evaluate("document.cookie='local=1'").await?;
             Ok(())
-        }).await?;
+        })
+        .await?;
     }
     assert_eq!(pool.launches(), 1);
     pool.shutdown(Duration::from_secs(5)).await?;

@@ -1,7 +1,7 @@
 name: Chromium memory comparison
 on:
-  push:
-    branches: [fix/browser-recovery-firefox]
+  workflow_dispatch:
+  pull_request:
     paths:
       - .github/workflows/memory-comparison.yml
       - tests/browser-recovery/comparison/**
