@@ -3,7 +3,7 @@ use crate::PageLease;
 use serde_json::Value;
 use std::future::Future;
 
-/// A live page owned by a caller. This experimental interface does not imply
+/// A live page owned by a caller. This interface does not imply
 /// shared scheduling, isolation, interception, retries or lifecycle management.
 /// Implementations retain their native error types.
 pub trait PageBackend: Sync {
@@ -77,7 +77,7 @@ pub enum IsolatedError<E> {
 }
 
 impl crate::Engine {
-    /// Experimental one-shot job. Opening and executing share a deadline.
+    /// One-shot job with an independent browser. Opening and executing share a deadline.
     /// Cleanup has its own five-second allowance. A job failure takes
     /// precedence over cleanup errors. No Chromium pool or retry is involved.
     pub async fn run_isolated<P, T>(

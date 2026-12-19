@@ -179,7 +179,8 @@ impl Firefox {
         }
         let (reader, writer) = std::io::pipe().map_err(|e| Error::Launch(e.to_string()))?;
         let lines = stderr_lines(reader).map_err(|e| Error::Launch(e.to_string()))?;
-        cmd.arg("--remote-debugging-port=0")
+        cmd.arg("--new-instance")
+            .arg("--remote-debugging-port=0")
             .arg("--profile")
             .arg(profile.path())
             .arg("about:blank")

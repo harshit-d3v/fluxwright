@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-fluxwright = { version = "=0.16.3", features = ["experimental-firefox"] }
+fluxwright = { version = "=0.16.3", features = ["firefox"] }
 tokio = { version = "1", features = ["full"] }
 
 [patch.crates-io]

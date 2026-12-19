@@ -4,11 +4,11 @@ Run from the repository root. Outputs may contain local paths and diagnostic log
 
 ## Native tests
 
-Set FLUXWRIGHT_CHROMIUM to a local browser executable. Set FLUXWRIGHT_FIREFOX to the native Firefox executable to include its experimental BiDi cases. Run the same command on each supported host. Cross compilation alone cannot validate browser launch or teardown.
+Set FLUXWRIGHT_CHROMIUM to a local browser executable. Set FLUXWRIGHT_FIREFOX to the native Firefox executable to include its native BiDi cases. Run the same command on each supported host. Cross compilation alone cannot validate browser launch or teardown.
 
     python3 tests/browser-recovery/native_repro.py --out native-results.jsonl
 
-Use --package fluxwright for just the six Firefox cases, including the shared Chromium contract. The default three rounds use exact test filters. The outer 210-second timeout leaves the HTTP tests time to report a failure from their own 180-second guard. Inspect each JSON line for the case, head, round, result, duration and logs.
+Use --package fluxwright for just the ten Firefox cases, including the shared Chromium contract. The default three rounds use exact test filters. The outer 210-second timeout leaves the HTTP tests time to report a failure from their own 180-second guard. Inspect each JSON line for the case, head, round, result, duration and logs.
 
 On a Mac configured for remote automation, safari_check.py uses Selenium with Apple's safaridriver and a loopback fixture. It is a reference smoke test. It does not validate a Fluxwright Safari backend.
 
@@ -54,13 +54,13 @@ This exercises cancellation, a pending command deadline, a fresh job, event snap
 ## Native release checks
 
 The Native Firefox workflow runs on pushes to fix/browser-recovery-firefox.
-Each Windows and macOS runner must find its installed Firefox and Google
-Chrome executables. The job runs the feature-enabled unit suite, twelve
+Each Linux, Windows and macOS runner must find its installed Firefox and Google
+Chrome executables. The job runs the feature-enabled unit suite, twenty
 live executions and the standalone consumer. The final step checks for
 leftover Firefox processes and profile directories on the dedicated runner.
 The separate macOS Safari job checks the reference fixture via Selenium.
 
-Before promoting experimental-firefox or publishing a release:
+Before distributing the Firefox feature, verify the following gates.
 
 - Run the live tests on Linux, Windows and macOS on the release commit.
   Record browser versions, architecture and commit. Exercise cancellation,

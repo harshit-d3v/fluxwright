@@ -1,4 +1,4 @@
-#![cfg(feature = "experimental-firefox")]
+#![cfg(feature = "firefox")]
 //! Drives a real Firefox over WebDriver BiDi. Needs Firefox: run with `--ignored`, with
 //! FLUXWRIGHT_FIREFOX set to its path (default: `firefox` on PATH).
 
@@ -89,7 +89,7 @@ async fn drives_firefox_over_bidi() {
     firefox.close().await;
 }
 
-#[cfg(feature = "experimental-page")]
+#[cfg(feature = "page-backend")]
 async fn page_contract<P: fluxwright::DocumentBackend>(
     page: &P,
     url: &str,
@@ -115,7 +115,7 @@ async fn page_contract<P: fluxwright::DocumentBackend>(
     Ok(())
 }
 
-#[cfg(feature = "experimental-page")]
+#[cfg(feature = "page-backend")]
 #[tokio::test]
 #[ignore = "needs stock Firefox and Chromium, both using a loopback fixture"]
 async fn common_page_contract() {
@@ -149,7 +149,7 @@ async fn common_page_contract() {
     result.expect("Firefox contract");
 }
 
-#[cfg(feature = "experimental-page")]
+#[cfg(feature = "page-backend")]
 #[tokio::test]
 #[ignore = "needs a native Firefox executable"]
 async fn isolated_engine_jobs_use_fresh_profiles() {
@@ -409,7 +409,7 @@ async fn cancelled_and_failed_jobs_discard_worker() {
     let failed = engine
         .run::<()>(budget, async |_| Err(Error::NoElement))
         .await;
-    assert!(matches!(failed, Err(Error::NoElement)));
+    assert!(matches!(failed, Err(Error::NoElement)), "{failed:?}");
     assert_eq!(
         engine
             .run(budget, async |page| page.evaluate("7*6").await)
@@ -419,4 +419,101 @@ async fn cancelled_and_failed_jobs_discard_worker() {
     );
     assert_eq!(engine.launches(), 3);
     engine.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires native Firefox"]
+async fn pooled_page_waits_resize_and_timeout_recovery() {
+    use fluxwright::PageBackend;
+    use std::time::Duration;
+    let engine = pool();
+    let url = serve("<!doctype html><title>Ready</title><script>setTimeout(()=>document.body.innerHTML='<p id=ready>ok</p>',200)</script>").await;
+    let budget = Duration::from_secs(45);
+    engine
+        .run(budget, async |page| {
+            page.goto(&url).await?;
+            assert_eq!(page.title().await?, "Ready");
+            assert_eq!(page.url().await?, url);
+            page.set_viewport_size(830, 620).await?;
+            assert_eq!(
+                page.evaluate("[innerWidth,innerHeight]").await?,
+                json!([830, 620])
+            );
+            page.reload().await?;
+            page.wait_for_selector("#ready", Duration::from_secs(5))
+                .await?;
+            assert!(matches!(
+                page.wait_for_selector("#missing", Duration::from_millis(150))
+                    .await,
+                Err(Error::Timeout(_))
+            ));
+            assert!(matches!(
+                page.wait_for_selector("[", Duration::from_secs(5)).await,
+                Err(Error::Command { .. })
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut active = false;
+    let timed = engine
+        .run(Duration::from_secs(5), async |page| {
+            active = true;
+            page.evaluate("new Promise(() => {})").await
+        })
+        .await;
+    assert!(active && matches!(timed, Err(Error::Timeout(_))));
+    engine
+        .run(budget, async |page| {
+            assert_eq!(page.evaluate("7*6").await?, json!(42));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.launches(), 2);
+    engine.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires native Firefox"]
+async fn concurrent_workers_drain_during_shutdown() {
+    use fluxwright::firefox::{FirefoxEngine, FirefoxOptions};
+    use fluxwright::PageBackend;
+    use std::time::Duration;
+    let engine = FirefoxEngine::new(
+        FirefoxOptions {
+            executable: std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap().into(),
+            headless: true,
+        },
+        2,
+        0,
+    )
+    .unwrap();
+    let budget = Duration::from_secs(60);
+    let entered = tokio::sync::Barrier::new(3);
+    let release = tokio::sync::Barrier::new(3);
+    let submit = || {
+        engine.run(budget, async |page| {
+            entered.wait().await;
+            release.wait().await;
+            page.evaluate("42").await
+        })
+    };
+    let control = async {
+        entered.wait().await;
+        assert_eq!(engine.launches(), 2);
+        assert!(matches!(submit().await, Err(Error::QueueFull)));
+        let mut drain = Box::pin(engine.shutdown(Duration::from_secs(15)));
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        assert!(matches!(submit().await, Err(Error::ShuttingDown)));
+        release.wait().await;
+        drain.await
+    };
+    let (one, two, ()) = tokio::time::timeout(budget, async {
+        tokio::try_join!(submit(), submit(), control)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!((one, two), (json!(42), json!(42)));
 }

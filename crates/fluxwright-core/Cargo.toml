@@ -33,4 +33,5 @@ futures-util.workspace = true
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [features]
-experimental-page = []
+experimental-page = ["page-backend"]
+page-backend = []

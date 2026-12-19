@@ -12,6 +12,8 @@ CASES = {
         "page_logs_are_routed_and_isolated",
         "pooled_jobs_reuse_process_without_sharing_site_data",
         "cancelled_and_failed_jobs_discard_worker",
+        "pooled_page_waits_resize_and_timeout_recovery",
+        "concurrent_workers_drain_during_shutdown",
     ],
     ("fluxwright-server","http"): [
         "guard_reaps_stalled_case",
@@ -34,7 +36,7 @@ def build(package, target):
     args = ["cargo","test","--locked","--no-run","--message-format=json","-p",package]
     args += ["--test",target] if target else ["--lib"]
     if target == "firefox":
-        args += ["--features","experimental-firefox"]
+        args += ["--features","firefox"]
     proc = subprocess.run(args, stdout=subprocess.PIPE, text=True)
     binaries = []
     for line in proc.stdout.splitlines():

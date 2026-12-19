@@ -165,15 +165,93 @@ impl FirefoxPage {
             .collect()
     }
 
-    /// Click the center of an in-view element using a native BiDi pointer.
-    /// The selector is CSS. No automatic wait, scrolling or retries.
-    pub async fn click(&self, selector: &str) -> Result<()> {
+    /// Current document title.
+    pub async fn title(&self) -> Result<String> {
+        self.string_property("document.title").await
+    }
+
+    /// Absolute URL of the current document.
+    pub async fn url(&self) -> Result<String> {
+        self.string_property("location.href").await
+    }
+
+    async fn string_property(&self, expression: &str) -> Result<String> {
+        self.evaluate(expression)
+            .await?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Evaluation(format!("{expression} did not return a string")))
+    }
+
+    /// Reload the current document and wait for the load event.
+    pub async fn reload(&self) -> Result<()> {
+        self.session
+            .send(
+                "browsingContext.reload",
+                serde_json::json!({
+                    "context": self.context, "wait":"complete"
+                }),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Resize the current tab's viewport in CSS pixels.
+    pub async fn set_viewport_size(&self, width: u32, height: u32) -> Result<()> {
+        self.session
+            .send(
+                "browsingContext.setViewport",
+                serde_json::json!({
+                    "context": self.context, "viewport":{"width":width, "height":height}
+                }),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Wait for an attached element matching a CSS selector. This does not
+    /// guarantee visibility or actionability. Invalid selectors fail immediately.
+    pub async fn wait_for_selector(
+        &self,
+        selector: &str,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        let expired = || Error::Timeout("Firefox selector".into());
+        let deadline = tokio::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(expired)?;
+        if budget.is_zero() {
+            return Err(expired());
+        }
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                match self.locate(selector).await {
+                    Ok(_) => return Ok(()),
+                    Err(Error::NoElement) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+        .await
+        .map_err(|_| expired())?
+    }
+
+    async fn locate(&self, selector: &str) -> Result<String> {
         let found = self.session.send("browsingContext.locateNodes", serde_json::json!({
             "context": self.context, "locator": {"type":"css", "value":selector}, "maxNodeCount":1
         })).await?;
-        let id = found["nodes"][0]["sharedId"]
+        found["nodes"][0]["sharedId"]
             .as_str()
-            .ok_or(Error::NoElement)?;
+            .map(str::to_owned)
+            .ok_or(Error::NoElement)
+    }
+
+    /// Click the center of an in-view element using a native BiDi pointer.
+    /// The selector is CSS. No automatic wait, scrolling or retries.
+    pub async fn click(&self, selector: &str) -> Result<()> {
+        let id = self.locate(selector).await?;
         self.actions(serde_json::json!({
             "type":"pointer", "id":"mouse", "parameters":{"pointerType":"mouse"},
             "actions":[
@@ -274,6 +352,7 @@ impl crate::DocumentBackend for FirefoxPage {
 }
 
 /// Launch options for an isolated Firefox job.
+#[derive(Clone, Debug)]
 pub struct FirefoxOptions {
     pub executable: std::path::PathBuf,
     pub headless: bool,

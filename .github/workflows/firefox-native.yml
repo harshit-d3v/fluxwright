@@ -44,7 +44,7 @@ jobs:
           }
           "FLUXWRIGHT_FIREFOX=$(Resolve-Path $firefox)" >> $env:GITHUB_ENV
           "FLUXWRIGHT_CHROMIUM=$(Resolve-Path $chrome)" >> $env:GITHUB_ENV
-      - run: cargo test --locked -p fluxwright --features experimental-firefox --lib
+      - run: cargo test --locked -p fluxwright --features firefox --lib
       - name: Exercise stock Firefox and shared Chrome contract twice
         run: python3 tests/browser-recovery/native_repro.py --package fluxwright --rounds 2 --out firefox.jsonl
       - name: Report individual cases

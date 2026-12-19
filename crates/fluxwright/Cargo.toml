@@ -34,9 +34,11 @@ sysinfo.workspace = true
 base64.workspace = true
 
 [features]
-experimental-page = ["fluxwright-core/experimental-page"]
-experimental-firefox = [
-    "experimental-page",
+experimental-page = ["page-backend"]
+experimental-firefox = ["firefox", "experimental-page"]
+page-backend = ["fluxwright-core/page-backend"]
+firefox = [
+    "page-backend",
     "dep:tokio",
     "dep:tokio-tungstenite",
     "dep:serde_json",

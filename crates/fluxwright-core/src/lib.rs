@@ -46,7 +46,7 @@ pub use visual::{
     VisualDiff,
 };
 
-#[cfg(feature = "experimental-page")]
+#[cfg(feature = "page-backend")]
 mod page_backend;
-#[cfg(feature = "experimental-page")]
+#[cfg(feature = "page-backend")]
 pub use page_backend::{DocumentBackend, IsolatedError, IsolatedPage, PageBackend};
