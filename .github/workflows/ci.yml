@@ -256,6 +256,12 @@ jobs:
           bin=.venv/bin; [ -d .venv/Scripts ] && bin=.venv/Scripts
           uv pip install --python .venv maturin pytest
           VIRTUAL_ENV="$PWD/.venv" "$bin/maturin" develop
+          if [ "$RUNNER_OS" = macOS ]; then
+            export FLUXWRIGHT_TRACE_STARTUP=1
+            for round in 1 2 3 4 5; do
+              "$bin/python" -m pytest -q -s tests/test_smoke.py::test_launch_prewarm_and_resource_presets
+            done
+          fi
           "$bin/python" -m pytest -q tests
 
   # The image builds, and `fluxwright serve` in it runs a job end to end (against a loopback

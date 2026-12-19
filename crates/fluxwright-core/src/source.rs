@@ -19,7 +19,11 @@ pub trait BrowserSource: Send + Sync {
 
 static LAUNCH_RETRIES: AtomicU64 = AtomicU64::new(0);
 
-/// Local Chromium starts that failed and were tried again, for the whole process (every
+pub(crate) fn record_startup_retry() {
+    LAUNCH_RETRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Local Chromium starts or blank lease preparations retried after transport loss (every
 /// engine in it): `LocalChromium` holds no state of its own.
 pub fn launch_retry_count() -> u64 {
     LAUNCH_RETRIES.load(Ordering::Relaxed)
@@ -74,7 +78,7 @@ async fn launch_local(
         Err(
             err @ (CdpError::Launch(_) | CdpError::BrowserDead { .. } | CdpError::WebSocket(_)),
         ) => {
-            LAUNCH_RETRIES.fetch_add(1, Ordering::Relaxed);
+            record_startup_retry();
             tracing::warn!(error = %err, "chromium failed to start; retrying once");
             CdpBrowser::launch_cached(opts, cache.as_deref()).await
         }

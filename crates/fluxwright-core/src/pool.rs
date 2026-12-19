@@ -147,7 +147,27 @@ struct Waiter {
     proxy: Option<Proxy>,
     eager_page: bool,
     queued_at: Instant,
-    tx: tokio::sync::oneshot::Sender<Result<Arc<ContextGuard>>>,
+    tx: tokio::sync::oneshot::Sender<Result<Prepared>>,
+}
+
+// Preserve the distinction between a launch that exhausted its own retry
+// and a local browser lost after discovery, while creating a blank lease.
+enum Prepared {
+    Ready(Arc<ContextGuard>),
+    Disconnected(Error),
+}
+
+fn preparation_failure(browser: &CdpBrowser, error: fluxwright_cdp::Error) -> Result<Prepared> {
+    if !browser.is_remote()
+        && browser.connection_dead()
+        && matches!(
+            error,
+            fluxwright_cdp::Error::BrowserDead { .. } | fluxwright_cdp::Error::WebSocket(_)
+        )
+    {
+        return Ok(Prepared::Disconnected(error.into()));
+    }
+    Err(error.into())
 }
 
 struct ContextGuard {
@@ -808,6 +828,35 @@ impl Engine {
         // One deadline for the whole call: the time spent waiting for queue room in
         // `QueueFullMode::Wait` comes out of the time left to wait for a slot.
         let deadline = tokio::time::Instant::now() + timeout;
+        match self
+            .prepare_once(priority, proxy.clone(), deadline, eager_page)
+            .await?
+        {
+            Prepared::Ready(guard) => Ok(guard),
+            Prepared::Disconnected(error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::AcquireTimeout);
+                }
+                warn!(%error, "local Chrome disconnected before context delivery, reacquiring once");
+                crate::source::record_startup_retry();
+                match self
+                    .prepare_once(priority, proxy, deadline, eager_page)
+                    .await?
+                {
+                    Prepared::Ready(guard) => Ok(guard),
+                    Prepared::Disconnected(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn prepare_once(
+        &self,
+        priority: Priority,
+        proxy: Option<Proxy>,
+        deadline: tokio::time::Instant,
+        eager_page: bool,
+    ) -> Result<Prepared> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.inner.state.lock().await;
@@ -826,9 +875,8 @@ impl Engine {
                     QueueFullMode::Error => return Err(Error::QueueFull),
                     QueueFullMode::Wait => {
                         drop(st);
-                        let start = Instant::now();
                         loop {
-                            if start.elapsed() > timeout {
+                            if tokio::time::Instant::now() >= deadline {
                                 return Err(Error::AcquireTimeout);
                             }
                             let notified = self.inner.queue_space.notified();
@@ -857,12 +905,9 @@ impl Engine {
                                     break;
                                 }
                             }
-                            tokio::time::timeout(
-                                timeout.saturating_sub(start.elapsed()),
-                                notified,
-                            )
-                            .await
-                            .map_err(|_| Error::AcquireTimeout)?;
+                            tokio::time::timeout_at(deadline, notified)
+                                .await
+                                .map_err(|_| Error::AcquireTimeout)?;
                         }
                     }
                 }
@@ -1425,7 +1470,7 @@ impl Inner {
         proxy: Option<&Proxy>,
         reservation: Reservation,
         eager_page: bool,
-    ) -> Result<Arc<ContextGuard>> {
+    ) -> Result<Prepared> {
         let (browser, warm_page, existing_ctx) = match reservation {
             Reservation::Warm(b, w) => {
                 if self.state.lock().await.shutting_down {
@@ -1492,7 +1537,7 @@ impl Inner {
                     Ok(c) => c,
                     Err(e) => {
                         self.release_slot(&browser, false).await;
-                        return Err(e.into());
+                        return preparation_failure(&browser, e);
                     }
                 };
 
@@ -1510,7 +1555,7 @@ impl Inner {
                             let _ = browser.dispose_context(&ctx).await;
                             remove_dir_if_exists(&download_dir);
                             self.release_slot(&browser, false).await;
-                            return Err(e.into());
+                            return preparation_failure(&browser, e);
                         }
                     }
                 } else {
@@ -1525,7 +1570,7 @@ impl Inner {
 
         info!(browser = %browser.id.0, context = %ctx.0, warm = warm_page.is_some(), "context lease granted");
 
-        Ok(Arc::new(ContextGuard {
+        Ok(Prepared::Ready(Arc::new(ContextGuard {
             engine: self.clone(),
             browser,
             context: ctx,
@@ -1545,7 +1590,7 @@ impl Inner {
             runtime: tokio::runtime::Handle::current(),
             failed: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
-        }))
+        })))
     }
 
     async fn release_slot(self: &Arc<Self>, browser: &CdpBrowser, completed: bool) {
@@ -5558,6 +5603,54 @@ mod tests {
     use tokio::sync::{mpsc, Notify};
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_disconnect_during_blank_context_setup_reacquires_only_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("chrome");
+        // Complete all startup commands, then die on the very first context.
+        std::fs::write(
+            &script,
+            r#"#!/bin/bash
+set -eu
+for method in Browser.getVersion Target.setDiscoverTargets Target.setAutoAttach; do
+  IFS= read -r -d '' request <&3
+  [[ $request == *"$method"* ]]
+  id=$(printf '%s' "$request" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  printf '{"id":%s,"result":{"product":"Chrome/130"}}\0' "$id" >&4
+done
+IFS= read -r -d '' request <&3
+[[ $request == *Target.createBrowserContext* ]]
+echo setup >> "$0.calls"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = Engine::builder()
+            .chrome(script)
+            .max_browsers(1)
+            .prewarm_contexts(2)
+            .memory_ceiling_mb(0)
+            .build()
+            .await
+            .unwrap();
+        let err = engine
+            .acquire_job(&JobOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is_retryable(), "{err}");
+        engine.shutdown(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("chrome.calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
 
     struct HoldSource {
         calls: Arc<AtomicUsize>,

@@ -636,6 +636,13 @@ impl CdpBrowser {
                         None
                     }
                 };
+                #[cfg(target_os = "macos")]
+                if std::env::var_os("FLUXWRIGHT_TRACE_STARTUP").is_some() {
+                    eprintln!(
+                        "Chrome PID {} before Browser.getVersion, exit {status:?}",
+                        launched.pid
+                    );
+                }
                 // No browser exit watcher exists until the first handshake
                 // succeeds. Drain late writers on this early return as well.
                 #[cfg(target_os = "linux")]
@@ -702,6 +709,13 @@ impl CdpBrowser {
                 match child.as_mut().map(|c| c.try_wait()) {
                     Some(Ok(Some(status))) => {
                         drop(child);
+                        #[cfg(target_os = "macos")]
+                        if std::env::var_os("FLUXWRIGHT_TRACE_STARTUP").is_some() {
+                            eprintln!(
+                                "Chrome PID {} after Browser.getVersion, exit {status}",
+                                waiter.pid
+                            );
+                        }
                         warn!(pid = waiter.pid, ?status, "chromium process exited");
                         waiter.conn.mark_dead();
                         break;
@@ -2657,6 +2671,10 @@ impl CdpBrowser {
                 .call("Browser.close", json!({}), None, Duration::from_secs(5))
                 .await;
             if let Some(mut child) = self._child.lock().await.take() {
+                #[cfg(target_os = "macos")]
+                if std::env::var_os("FLUXWRIGHT_TRACE_STARTUP").is_some() {
+                    eprintln!("Chrome PID {} before cleanup, exit {:?}", self.pid, child.try_wait());
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
