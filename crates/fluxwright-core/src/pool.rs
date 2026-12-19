@@ -4984,6 +4984,9 @@ impl EngineBuilder {
         self.config.launch.no_sandbox = v;
         self
     }
+    /// In headless mode skip the unused startup window, disable GPU and
+    /// software rasterization, and cap V8 old space at 256 MiB. Avoid this
+    /// preset for WebGL, GPU-dependent pages or large JavaScript heaps.
     pub fn low_memory(mut self, v: bool) -> Self {
         self.config.launch.low_memory = v;
         self

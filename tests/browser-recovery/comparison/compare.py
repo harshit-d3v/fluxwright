@@ -1,7 +1,7 @@
 """Single-tab local comparison. Run sequentially on the same host after other tasks finish."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import importlib.metadata, json, math, os, platform, psutil, re, subprocess, sys, threading, time
+import argparse, importlib.metadata, json, math, os, platform, psutil, re, subprocess, sys, threading, time
 
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
@@ -22,9 +22,11 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 def run(tool,port,n):
-    cmd=([os.environ["FLUX_DRIVER"]] if tool=="fluxwright" else
-         [sys.executable,str(Path(__file__).with_name("driver.py")),tool])
-    proc=subprocess.Popen(cmd+[str(port),str(n)],stdout=subprocess.PIPE,text=True)
+    if tool.startswith("fluxwright"):
+        cmd=[os.environ["FLUX_DRIVER"],str(port),str(n),tool]
+    else:
+        cmd=[sys.executable,str(Path(__file__).with_name("driver.py")),tool,str(port),str(n)]
+    proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True)
     root=psutil.Process(proc.pid)
     ready=threading.Event()
     done=threading.Event()
@@ -71,11 +73,20 @@ def summarize(records):
     return out
 
 if __name__=="__main__":
-    target=Path(sys.argv[1])
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target",type=Path)
+    parser.add_argument("jobs",type=int)
+    parser.add_argument("--memory-profiles",action="store_true")
+    args=parser.parse_args()
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    target=args.target
     target.mkdir()
-    n=int(sys.argv[2])
+    n=args.jobs
     tools=["fluxwright","playwright","selenium"]
-    metadata={"os":platform.platform(),"python":sys.version,"browser":os.environ["FLUXWRIGHT_CHROMIUM"],
+    if args.memory_profiles:
+        tools.extend(["fluxwright-windowless","fluxwright-low"])
+    metadata={"tools":tools, "rounds":len(tools), "jobs_per_round":n, "os":platform.platform(),"python":sys.version,"browser":os.environ["FLUXWRIGHT_CHROMIUM"],
               "driver_version":subprocess.check_output([os.environ["CHROMEDRIVER"],"--version"],text=True).strip(),
               "browser_version":subprocess.check_output([os.environ["FLUXWRIGHT_CHROMIUM"],"--version"],text=True).strip(),
               "versions":{p:importlib.metadata.version(p) for p in ("selenium","playwright","psutil")},
@@ -84,7 +95,7 @@ if __name__=="__main__":
     records=[]
     with ThreadingHTTPServer(("127.0.0.1",0),Fixture) as server:
         threading.Thread(target=server.serve_forever,daemon=True).start()
-        for r in range(3):
+        for r in range(len(tools)):
             for tool in tools[r:]+tools[:r]:
                 record=run(tool,server.server_port,n)
                 records.append(record)

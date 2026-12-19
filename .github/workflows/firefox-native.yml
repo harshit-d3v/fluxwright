@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -30,6 +30,12 @@ jobs:
             $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
             (Get-Item $firefox).VersionInfo.ProductVersion
             (Get-Item $chrome).VersionInfo.ProductVersion
+          } elseif ($IsLinux) {
+            $firefox = (Get-Command firefox).Source
+            $chrome = (Get-Command google-chrome).Source
+            & $firefox --version
+            & $chrome --version
+            "FLUXWRIGHT_NO_SANDBOX=1" >> $env:GITHUB_ENV
           } else {
             $firefox = "/Applications/Firefox.app/Contents/MacOS/firefox"
             $chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"

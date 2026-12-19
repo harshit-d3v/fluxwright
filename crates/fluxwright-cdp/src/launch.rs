@@ -422,7 +422,10 @@ pub(crate) fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> V
         }
     }
     if opts.low_memory && opts.headless {
+        // The pool creates its own isolated targets. Avoid paying for an
+        // unused startup renderer in each low-memory headless browser.
         for flag in [
+            "--no-startup-window",
             "--disable-gpu",
             "--disable-software-rasterizer",
             "--js-flags=--max-old-space-size=256",
@@ -1069,6 +1072,7 @@ mod tests {
         let def_opts = LaunchOptions::default();
         assert!(!def_opts.low_memory);
         let def = build_chrome_args(&def_opts, tmp.path());
+        assert!(!def.iter().any(|a| a == "--no-startup-window"));
         assert!(!def.iter().any(|a| a == "--disable-gpu"));
         assert!(!def.iter().any(|a| a == "--disable-software-rasterizer"));
         assert!(!def.iter().any(|a| a.starts_with("--js-flags=")));
@@ -1081,6 +1085,7 @@ mod tests {
             },
             tmp.path(),
         );
+        assert!(low.iter().any(|a| a == "--no-startup-window"));
         assert!(low.iter().any(|a| a == "--disable-gpu"));
         assert!(low.iter().any(|a| a == "--disable-software-rasterizer"));
         assert!(low
@@ -1096,6 +1101,7 @@ mod tests {
             },
             tmp.path(),
         );
+        assert!(!headed.iter().any(|a| a == "--no-startup-window"));
         assert!(!headed.iter().any(|a| a == "--disable-gpu"));
         assert!(!headed.iter().any(|a| a == "--disable-software-rasterizer"));
         assert!(!headed.iter().any(|a| a.starts_with("--js-flags=")));
@@ -1111,6 +1117,7 @@ mod tests {
                 ],
                 ignore_default_args: IgnoreDefaultArgs::Some(vec![
                     "--disable-software-rasterizer".into(),
+                    "--no-startup-window".into(),
                 ]),
                 ..Default::default()
             },
@@ -1120,6 +1127,7 @@ mod tests {
             overridden.iter().filter(|a| *a == "--disable-gpu").count(),
             1
         );
+        assert!(!overridden.iter().any(|a| a == "--no-startup-window"));
         assert!(!overridden
             .iter()
             .any(|a| a == "--disable-software-rasterizer"));
@@ -1143,6 +1151,7 @@ mod tests {
             },
             tmp.path(),
         );
+        assert!(!all_ignored.iter().any(|a| a == "--no-startup-window"));
         assert!(!all_ignored.iter().any(|a| a == "--disable-gpu"));
         assert!(!all_ignored
             .iter()
