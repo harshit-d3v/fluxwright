@@ -16,6 +16,14 @@ readme = "../../README.md"
 fluxwright-cdp.workspace = true
 fluxwright-core.workspace = true
 
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
 [dev-dependencies]
 benchmark-server.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
@@ -24,3 +32,26 @@ axum.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
 base64.workspace = true
+
+[features]
+experimental-page = ["page-backend"]
+experimental-firefox = ["firefox", "experimental-page"]
+page-backend = ["fluxwright-core/page-backend"]
+firefox = [
+    "page-backend",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:serde_json",
+    "dep:base64",
+    "dep:futures-util",
+    "dep:tempfile",
+    "dep:thiserror",
+    "dep:windows-sys",
+    "dep:libc",
+]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }

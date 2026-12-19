@@ -505,6 +505,8 @@ pub struct CdpBrowser {
     pub(crate) capabilities: CdpCapabilities,
     conn: Arc<Connection>,
     _child: Mutex<Option<Child>>,
+    #[cfg(target_os = "linux")]
+    _socket_dir: Option<tempfile::TempDir>,
     _profile: Option<tempfile::TempDir>,
     targets: Arc<Mutex<HashMap<String, TargetState>>>,
     /// Blocking and proxy credentials per browser context, so iframes and tabs that attach later
@@ -536,17 +538,69 @@ pub struct CdpBrowser {
     worker_sessions: Arc<std::sync::Mutex<HashMap<String, (String, Arc<std::sync::Mutex<WorkerRegistry>>)>>>,
 }
 
+// Network service processes can recreate profile files after the browser
+// exits. Keep the profile owned while its launch group drains. Signal zero
+// only probes existence. Bound the wait even with a non-reaping PID 1.
+#[cfg(target_os = "linux")]
+async fn wait_for_profile_writers(pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        // SAFETY: pid comes from our own successful spawn, and is its PGID.
+        if unsafe { libc::kill(-(pid as libc::pid_t), 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// The local Windows startup path has a discovery deadline, but a TCP
+// listener can accept the connection without completing the HTTP upgrade.
+// Keep this inside the existing launch retry boundary, before any job runs.
+#[cfg(any(windows, test))]
+async fn connect_launched_browser(url: &str, budget: Duration) -> Result<Arc<Connection>> {
+    match tokio::time::timeout(budget, Connection::connect(url)).await {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(error)) => Err(Error::Launch(format!("DevTools handshake failed: {error}"))),
+        Err(_) => Err(Error::Launch(format!("DevTools handshake exceeded {budget:?}"))),
+    }
+}
+
 impl CdpBrowser {
     pub async fn launch(opts: LaunchOptions) -> Result<Arc<Self>> {
-        let launched = launch_chrome(&opts).await?;
-        Self::from_launched(launched, opts.headless).await
+        Self::launch_cached(opts, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn launch_cached(
+        opts: LaunchOptions,
+        cache: Option<&crate::LaunchCache>,
+    ) -> Result<Arc<Self>> {
+        let started = std::time::Instant::now();
+        tracing::debug!(target: "fluxwright_attempt", event = "start");
+        let launched = launch_chrome(&opts, cache).await?;
+        let pid = launched.pid;
+        tracing::debug!(target: "fluxwright_attempt", event = "transport", pid,
+            elapsed_ms = started.elapsed().as_millis() as u64);
+        let result = Self::from_launched(launched, opts.headless).await;
+        tracing::debug!(target: "fluxwright_attempt", event = "connected", pid,
+            ok = result.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
+        result
     }
 
     async fn from_launched(launched: Launched, headless: bool) -> Result<Arc<Self>> {
         let (conn, ws_endpoint) = match launched.transport {
             #[cfg(windows)]
             Transport::WebSocket(url) => {
-                let conn = Connection::connect(&url).await?;
+                let conn = match connect_launched_browser(&url, Duration::from_secs(10)).await {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        let mut child = launched.child;
+                        let _ = child.kill().await;
+                        return Err(error);
+                    }
+                };
                 (conn, Some(url))
             }
             #[cfg(unix)]
@@ -574,11 +628,36 @@ impl CdpBrowser {
                 // Say how Chrome ended (an OOM kill, a crash, an exit code), if it did: the pipe
                 // closing only shows that it is gone.
                 let mut child = launched.child;
-                let ended = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+                let status = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await
                 {
-                    Ok(Ok(status)) => format!(" (chrome {status})"),
-                    _ => String::new(),
+                    Ok(Ok(status)) => Some(status),
+                    _ => {
+                        let _ = child.kill().await;
+                        None
+                    }
                 };
+                #[cfg(target_os = "macos")]
+                if std::env::var_os("FLUXWRIGHT_TRACE_STARTUP").is_some() {
+                    eprintln!(
+                        "Chrome PID {} before Browser.getVersion, exit {status:?}",
+                        launched.pid
+                    );
+                }
+                // No browser exit watcher exists until the first handshake
+                // succeeds. Drain late writers on this early return as well.
+                #[cfg(target_os = "linux")]
+                wait_for_profile_writers(launched.pid).await;
+                // Only a kill observed before our own cleanup counts. A bad
+                // executable, startup timeout or ordinary exit remains a launch error.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if status.as_ref().and_then(ExitStatusExt::signal) == Some(libc::SIGKILL) {
+                        tracing::warn!(pid = launched.pid, error = %e, "SIGKILL before Browser.getVersion");
+                        return Err(Error::BrowserDead { pid: launched.pid });
+                    }
+                }
+                let ended = status.map(|s| format!(" (chrome {s})")).unwrap_or_default();
                 return Err(Error::Launch(format!(
                     "chromium did not answer on its DevTools connection: {e}{ended}"
                 )));
@@ -596,6 +675,8 @@ impl CdpBrowser {
             capabilities,
             conn: conn.clone(),
             _child: Mutex::new(Some(launched.child)),
+            #[cfg(target_os = "linux")]
+            _socket_dir: launched.socket_dir,
             _profile: Some(launched.user_data_dir),
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),
@@ -628,6 +709,13 @@ impl CdpBrowser {
                 match child.as_mut().map(|c| c.try_wait()) {
                     Some(Ok(Some(status))) => {
                         drop(child);
+                        #[cfg(target_os = "macos")]
+                        if std::env::var_os("FLUXWRIGHT_TRACE_STARTUP").is_some() {
+                            eprintln!(
+                                "Chrome PID {} after Browser.getVersion, exit {status}",
+                                waiter.pid
+                            );
+                        }
                         warn!(pid = waiter.pid, ?status, "chromium process exited");
                         waiter.conn.mark_dead();
                         break;
@@ -636,6 +724,8 @@ impl CdpBrowser {
                     Some(Err(_)) | None => break,
                 }
             }
+            #[cfg(target_os = "linux")]
+            wait_for_profile_writers(waiter.pid).await;
         });
 
         let handshake = async {
@@ -714,6 +804,8 @@ impl CdpBrowser {
             capabilities,
             conn: conn.clone(),
             _child: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            _socket_dir: None,
             _profile: None,
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),
@@ -2579,11 +2671,21 @@ impl CdpBrowser {
                 .call("Browser.close", json!({}), None, Duration::from_secs(5))
                 .await;
             if let Some(mut child) = self._child.lock().await.take() {
+                #[cfg(target_os = "macos")]
+                if std::env::var_os("FLUXWRIGHT_TRACE_STARTUP").is_some() {
+                    eprintln!("Chrome PID {} before cleanup, exit {:?}", self.pid, child.try_wait());
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
         }
         self.conn.close();
+        // The caller may destroy the runtime immediately after awaiting
+        // shutdown, cancelling the background exit watcher.
+        #[cfg(target_os = "linux")]
+        if self._profile.is_some() {
+            wait_for_profile_writers(self.pid).await;
+        }
         Ok(())
     }
 
@@ -2620,6 +2722,12 @@ impl CdpBrowser {
             let _ = child.wait().await;
         }
         self.conn.close();
+        // The caller may destroy the runtime immediately after awaiting
+        // shutdown, cancelling the background exit watcher.
+        #[cfg(target_os = "linux")]
+        if self._profile.is_some() {
+            wait_for_profile_writers(self.pid).await;
+        }
         Ok(())
     }
 }
@@ -2991,6 +3099,40 @@ mod tests {
         assert!(err.contains("chrome exit status: 1"), "{err}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn waits_for_profile_writers_without_terminating_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let mut writer = tokio::process::Command::new("/bin/sh")
+            .process_group(0)
+            .args(["-c", "sleep 0.1 && touch \"$1\"", "writer"])
+            .arg(&marker)
+            .spawn()
+            .unwrap();
+        let pid = writer.id().unwrap();
+        let status = tokio::spawn(async move { writer.wait().await.unwrap() });
+        wait_for_profile_writers(pid).await;
+        assert!(marker.exists());
+        assert!(status.await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn local_devtools_handshake_is_bounded_and_retryable_at_launch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/devtools/browser/test", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = connect_launched_browser(&url, Duration::from_millis(150)).await;
+        assert!(matches!(result, Err(Error::Launch(msg)) if msg.contains("exceeded")));
+        task.abort();
+        let _ = task.await;
+        let result = connect_launched_browser(&url, Duration::from_secs(2)).await;
+        assert!(matches!(result, Err(Error::Launch(msg)) if msg.contains("failed")));
+    }
+
     /// A closed browser is freed: its tasks end and its profile folder goes. Its own event loop
     /// used to keep it alive until the process exited.
     #[tokio::test(flavor = "multi_thread")]
@@ -3190,6 +3332,8 @@ mod tests {
             capabilities: CdpCapabilities::default(),
             conn: conn.clone(),
             _child: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            _socket_dir: None,
             _profile: None,
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),
@@ -3296,6 +3440,8 @@ mod tests {
             capabilities: CdpCapabilities::default(),
             conn: conn.clone(),
             _child: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            _socket_dir: None,
             _profile: None,
             targets: Arc::new(Mutex::new(HashMap::new())),
             setups: Default::default(),

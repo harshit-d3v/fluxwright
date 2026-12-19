@@ -55,6 +55,8 @@ struct Inner {
 
 struct State {
     browsers: Vec<Slot>,
+    /// Local Chrome processes removed from the pool but still winding down.
+    closing_browsers: HashMap<Uuid, u32>,
     queue: VecDeque<Waiter>,
     mixed_priorities: bool,
     counters: Counters,
@@ -63,6 +65,25 @@ struct State {
 }
 
 impl State {
+    fn memory_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<_> = self
+            .browsers
+            .iter()
+            .map(|s| s.browser.pid)
+            .chain(self.closing_browsers.values().copied())
+            .filter(|&pid| pid != 0)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn note_browser_closing(&mut self, browser: &CdpBrowser) {
+        if browser.pid != 0 {
+            self.closing_browsers.insert(browser.id.0, browser.pid);
+        }
+    }
+
     fn push_waiter(&mut self, waiter: Waiter) {
         if waiter.priority != Priority::Normal {
             self.mixed_priorities = true;
@@ -126,7 +147,27 @@ struct Waiter {
     proxy: Option<Proxy>,
     eager_page: bool,
     queued_at: Instant,
-    tx: tokio::sync::oneshot::Sender<Result<Arc<ContextGuard>>>,
+    tx: tokio::sync::oneshot::Sender<Result<Prepared>>,
+}
+
+// Preserve the distinction between a launch that exhausted its own retry
+// and a local browser lost after discovery, while creating a blank lease.
+enum Prepared {
+    Ready(Arc<ContextGuard>),
+    Disconnected(Error),
+}
+
+fn preparation_failure(browser: &CdpBrowser, error: fluxwright_cdp::Error) -> Result<Prepared> {
+    if !browser.is_remote()
+        && browser.connection_dead()
+        && matches!(
+            error,
+            fluxwright_cdp::Error::BrowserDead { .. } | fluxwright_cdp::Error::WebSocket(_)
+        )
+    {
+        return Ok(Prepared::Disconnected(error.into()));
+    }
+    Err(error.into())
 }
 
 struct ContextGuard {
@@ -449,6 +490,7 @@ impl Engine {
             adaptive,
             state: Mutex::new(State {
                 browsers: Vec::new(),
+                closing_browsers: HashMap::new(),
                 queue: VecDeque::new(),
                 mixed_priorities: false,
                 counters: Counters::default(),
@@ -494,7 +536,7 @@ impl Engine {
     pub fn builder() -> EngineBuilder {
         EngineBuilder {
             config: EngineConfig::default(),
-            source: Arc::new(crate::source::LocalChromium),
+            source: Arc::new(crate::source::PooledChromium::default()),
         }
     }
 
@@ -786,6 +828,35 @@ impl Engine {
         // One deadline for the whole call: the time spent waiting for queue room in
         // `QueueFullMode::Wait` comes out of the time left to wait for a slot.
         let deadline = tokio::time::Instant::now() + timeout;
+        match self
+            .prepare_once(priority, proxy.clone(), deadline, eager_page)
+            .await?
+        {
+            Prepared::Ready(guard) => Ok(guard),
+            Prepared::Disconnected(error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::AcquireTimeout);
+                }
+                warn!(%error, "local Chrome disconnected before context delivery, reacquiring once");
+                crate::source::record_startup_retry();
+                match self
+                    .prepare_once(priority, proxy, deadline, eager_page)
+                    .await?
+                {
+                    Prepared::Ready(guard) => Ok(guard),
+                    Prepared::Disconnected(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn prepare_once(
+        &self,
+        priority: Priority,
+        proxy: Option<Proxy>,
+        deadline: tokio::time::Instant,
+        eager_page: bool,
+    ) -> Result<Prepared> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.inner.state.lock().await;
@@ -804,9 +875,8 @@ impl Engine {
                     QueueFullMode::Error => return Err(Error::QueueFull),
                     QueueFullMode::Wait => {
                         drop(st);
-                        let start = Instant::now();
                         loop {
-                            if start.elapsed() > timeout {
+                            if tokio::time::Instant::now() >= deadline {
                                 return Err(Error::AcquireTimeout);
                             }
                             let notified = self.inner.queue_space.notified();
@@ -835,12 +905,9 @@ impl Engine {
                                     break;
                                 }
                             }
-                            tokio::time::timeout(
-                                timeout.saturating_sub(start.elapsed()),
-                                notified,
-                            )
-                            .await
-                            .map_err(|_| Error::AcquireTimeout)?;
+                            tokio::time::timeout_at(deadline, notified)
+                                .await
+                                .map_err(|_| Error::AcquireTimeout)?;
                         }
                     }
                 }
@@ -876,12 +943,22 @@ impl Engine {
         let retries = opts.retries;
         let mut attempt = 0;
         loop {
+            let started = Instant::now();
+            let mut leased = None;
+            debug!(target: "fluxwright_attempt", event = "acquire", attempt);
             let result = tokio::time::timeout(timeout, async {
                 let page = self.acquire_job(&opts).await?;
+                leased = Some(page.browser_pid());
+                debug!(target: "fluxwright_attempt", event = "lease", attempt,
+                    pid = page.browser_pid(), elapsed_ms = started.elapsed().as_millis() as u64);
                 f.clone()(page).await
             })
             .await
             .unwrap_or(Err(Error::JobTimeout));
+            debug!(target: "fluxwright_attempt", event = "end", attempt,
+                pid = leased.unwrap_or_default(), ok = result.is_ok(),
+                retryable = result.as_ref().is_err_and(|e| e.is_retryable()),
+                elapsed_ms = started.elapsed().as_millis() as u64);
             match result {
                 Ok(v) => return Ok(v),
                 // Only what is_retryable allows (a browser that died). A job that timed out is
@@ -899,12 +976,7 @@ impl Engine {
     pub async fn metrics(&self) -> MetricsSnapshot {
         let (browsers, contexts, queued, warm_contexts, reuse, warm_hits, crash, recycle, pids) = {
             let st = self.inner.state.lock().await;
-            let pids: Vec<u32> = st
-                .browsers
-                .iter()
-                .filter(|s| !s.crashed && s.browser.pid > 0)
-                .map(|s| s.browser.pid)
-                .collect();
+            let pids = st.memory_pids();
             (
                 st.browsers.iter().filter(|s| !s.crashed).count(),
                 st.browsers.iter().map(|s| s.active).sum::<usize>(),
@@ -1002,8 +1074,10 @@ impl Engine {
                 while let Some(w) = st.queue.pop_front() {
                     let _ = w.tx.send(Err(Error::ShuttingDown));
                 }
-                // A browser still starting counts: it would otherwise come up after this returns.
-                let idle = st.launching == 0 && st.browsers.iter().all(|s| s.active == 0);
+                // Within grace, include in-flight starts and closes from normal recycling.
+                let idle = st.launching == 0
+                    && st.closing_browsers.is_empty()
+                    && st.browsers.iter().all(|s| s.active == 0);
                 if idle || start.elapsed() > grace {
                     Some(std::mem::take(&mut st.browsers))
                 } else {
@@ -1029,6 +1103,7 @@ impl Engine {
             });
         }
         while closing.join_next().await.is_some() {}
+        self.inner.source.release_launch_cache();
         Ok(())
     }
 
@@ -1253,14 +1328,7 @@ impl Inner {
         {
             let me = self.clone();
             tokio::spawn(async move {
-                let pids: Vec<u32> = {
-                    let st = me.state.lock().await;
-                    st.browsers
-                        .iter()
-                        .filter(|s| !s.crashed && s.browser.pid > 0)
-                        .map(|s| s.browser.pid)
-                        .collect()
-                };
+                let pids = me.state.lock().await.memory_pids();
                 let by_pid = if pids.is_empty() {
                     HashMap::new()
                 } else {
@@ -1402,7 +1470,7 @@ impl Inner {
         proxy: Option<&Proxy>,
         reservation: Reservation,
         eager_page: bool,
-    ) -> Result<Arc<ContextGuard>> {
+    ) -> Result<Prepared> {
         let (browser, warm_page, existing_ctx) = match reservation {
             Reservation::Warm(b, w) => {
                 if self.state.lock().await.shutting_down {
@@ -1469,7 +1537,7 @@ impl Inner {
                     Ok(c) => c,
                     Err(e) => {
                         self.release_slot(&browser, false).await;
-                        return Err(e.into());
+                        return preparation_failure(&browser, e);
                     }
                 };
 
@@ -1487,7 +1555,7 @@ impl Inner {
                             let _ = browser.dispose_context(&ctx).await;
                             remove_dir_if_exists(&download_dir);
                             self.release_slot(&browser, false).await;
-                            return Err(e.into());
+                            return preparation_failure(&browser, e);
                         }
                     }
                 } else {
@@ -1502,7 +1570,7 @@ impl Inner {
 
         info!(browser = %browser.id.0, context = %ctx.0, warm = warm_page.is_some(), "context lease granted");
 
-        Ok(Arc::new(ContextGuard {
+        Ok(Prepared::Ready(Arc::new(ContextGuard {
             engine: self.clone(),
             browser,
             context: ctx,
@@ -1522,7 +1590,7 @@ impl Inner {
             runtime: tokio::runtime::Handle::current(),
             failed: AtomicBool::new(false),
             disposed: AtomicBool::new(false),
-        }))
+        })))
     }
 
     async fn release_slot(self: &Arc<Self>, browser: &CdpBrowser, completed: bool) {
@@ -1548,7 +1616,25 @@ impl Inner {
         self.admit.notify_one();
     }
 
-    async fn reap(&self) {
+    /// Closing a browser can wait on CDP. Do not stall dispatch, but leave the process in the
+    /// memory budget until close completes and wake any blocked dispatcher once it has.
+    fn close_in_background(self: &Arc<Self>, browser: Arc<CdpBrowser>) {
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let _ = browser.close().await;
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .state
+                    .lock()
+                    .await
+                    .closing_browsers
+                    .remove(&browser.id.0);
+                inner.admit.notify_one();
+            }
+        });
+    }
+
+    async fn reap(self: &Arc<Self>) {
         let mut st = self.state.lock().await;
         let mut i = 0;
         while i < st.browsers.len() {
@@ -1560,10 +1646,8 @@ impl Inner {
                 }
                 st.counters.crash_count += 1;
                 warn!(pid = slot.browser.pid, "removing dead browser");
-                // Not awaited: dispatch serves every waiter, and a close can take seconds.
-                tokio::spawn(async move {
-                    let _ = slot.browser.close().await;
-                });
+                st.note_browser_closing(&slot.browser);
+                self.close_in_background(slot.browser);
                 continue;
             }
             i += 1;
@@ -1636,6 +1720,9 @@ impl Inner {
                 }
             }
             st.counters.recycle_count += bump;
+            for browser in &to_close {
+                st.note_browser_closing(browser);
+            }
             st.browsers.retain(|s| {
                 !to_close
                     .iter()
@@ -1653,11 +1740,8 @@ impl Inner {
                 }
             });
         }
-        // Not awaited: dispatch serves every waiter, and a close can take seconds.
-        for b in to_close {
-            tokio::spawn(async move {
-                let _ = b.close().await;
-            });
+        for browser in to_close {
+            self.close_in_background(browser);
         }
     }
 }
@@ -4945,6 +5029,9 @@ impl EngineBuilder {
         self.config.launch.no_sandbox = v;
         self
     }
+    /// In headless mode skip the unused startup window, disable GPU and
+    /// software rasterization, and cap V8 old space at 256 MiB. Avoid this
+    /// preset for WebGL, GPU-dependent pages or large JavaScript heaps.
     pub fn low_memory(mut self, v: bool) -> Self {
         self.config.launch.low_memory = v;
         self
@@ -5517,6 +5604,54 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_disconnect_during_blank_context_setup_reacquires_only_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("chrome");
+        // Complete all startup commands, then die on the very first context.
+        std::fs::write(
+            &script,
+            r#"#!/bin/bash
+set -eu
+for method in Browser.getVersion Target.setDiscoverTargets Target.setAutoAttach; do
+  IFS= read -r -d '' request <&3
+  [[ $request == *"$method"* ]]
+  id=$(printf '%s' "$request" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  printf '{"id":%s,"result":{"product":"Chrome/130"}}\0' "$id" >&4
+done
+IFS= read -r -d '' request <&3
+[[ $request == *Target.createBrowserContext* ]]
+echo setup >> "$0.calls"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = Engine::builder()
+            .chrome(script)
+            .max_browsers(1)
+            .prewarm_contexts(2)
+            .memory_ceiling_mb(0)
+            .build()
+            .await
+            .unwrap();
+        let err = engine
+            .acquire_job(&JobOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is_retryable(), "{err}");
+        engine.shutdown(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("chrome.calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
     struct HoldSource {
         calls: Arc<AtomicUsize>,
         started: mpsc::UnboundedSender<()>,
@@ -5665,6 +5800,55 @@ mod tests {
         for h in waiters {
             assert!(matches!(h.await.unwrap(), Err(Error::ShuttingDown)));
         }
+    }
+
+    #[tokio::test]
+    async fn process_exiting_after_recycle_still_counts_against_memory_budget() {
+        let eng = Engine::builder()
+            .min_browsers(0)
+            .memory_ceiling_mb(1)
+            .build()
+            .await
+            .unwrap();
+        let pid = std::process::id();
+        {
+            let mut st = eng.inner.state.lock().await;
+            // Stand in for a retired browser whose asynchronous close has not completed.
+            st.closing_browsers.insert(Uuid::nil(), pid);
+            assert!(st.browsers.is_empty());
+            assert_eq!(st.memory_pids(), vec![pid]);
+        }
+        // Use the running test process only as a source of real, measurable RSS.
+        let retained = eng.metrics().await.browser_tree_rss_bytes;
+        assert!(retained > 1024 * 1024);
+        eng.inner.state.lock().await.closing_browsers.remove(&Uuid::nil());
+        assert_eq!(eng.metrics().await.browser_tree_rss_bytes, 0);
+        eng.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_outstanding_browser_recycle_within_grace() {
+        let eng = Engine::builder().min_browsers(0).build().await.unwrap();
+        eng.inner
+            .state
+            .lock()
+            .await
+            .closing_browsers
+            .insert(Uuid::nil(), std::process::id());
+        let waiter = {
+            let eng = eng.clone();
+            tokio::spawn(async move { eng.shutdown(Duration::from_secs(5)).await })
+        };
+        while !eng.inner.state.lock().await.shutting_down {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished());
+        eng.inner.state.lock().await.closing_browsers.remove(&Uuid::nil());
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     /// Over the ceiling a running browser with room is still used; only launches stop.

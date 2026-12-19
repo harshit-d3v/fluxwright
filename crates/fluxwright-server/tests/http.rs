@@ -893,8 +893,78 @@ async fn executes_navigation_and_wait_steps() {
     server.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn executes_init_script_and_tag_steps() {
+fn wait_for_case(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("poll HTTP case") {
+            return Some(status);
+        }
+        if started.elapsed() >= limit {
+            child.kill().expect("stop stalled HTTP case");
+            child.wait().expect("reap stalled HTTP case");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn guard_reaps_stalled_case() {
+    const STALL: &str = "FLUXWRIGHT_TEST_STALL";
+    if std::env::var_os(STALL).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "guard_reaps_stalled_case"])
+        .env(STALL, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for_case(&mut child, Duration::from_millis(300)).is_none());
+    assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
+// A Tokio deadline inside the test cannot observe a runtime stuck in Drop.
+// Keep previously hanging cases in their own processes. Require a
+// completion marker after runtime shutdown so an empty filter cannot pass.
+fn isolated_http_case(name: &str, run: impl FnOnce()) {
+    const CHILD: &str = "FLUXWRIGHT_HTTP_CASE";
+    const MARKER: &str = "FLUXWRIGHT_HTTP_MARKER";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        run();
+        std::fs::write(std::env::var_os(MARKER).unwrap(), name).unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().expect("HTTP case directory");
+    let done = root.path().join("completed");
+    let log = root.path().join("phases");
+    let output = std::fs::File::create(&log).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .env(MARKER, &done)
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn()
+        .expect("spawn HTTP case");
+    let status = wait_for_case(&mut child, Duration::from_secs(180));
+    let output = std::fs::read_to_string(log).unwrap_or_default();
+    eprintln!("{output}");
+    let status = status.unwrap_or_else(|| panic!("{name} exceeded 180s including runtime shutdown"));
+    assert!(status.success(), "{name} exited with {status}");
+    assert_eq!(std::fs::read_to_string(done).as_deref().ok(), Some(name), "missing runtime completion marker");
+}
+
+#[test]
+fn executes_init_script_and_tag_steps() {
+    isolated_http_case(stringify!(executes_init_script_and_tag_steps), executes_init_script_and_tag_steps_body);
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn executes_init_script_and_tag_steps_body() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     let app = axum::Router::new()
         .route(
             "/",
@@ -919,7 +989,9 @@ async fn executes_init_script_and_tag_steps() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = format!("http://127.0.0.1:{port}");
 
+    phase("build server");
     let server = server().await;
+    phase("submit");
     let sub = submit(
         &server,
         json!({ "steps": [
@@ -935,13 +1007,16 @@ async fn executes_init_script_and_tag_steps() {
     )
     .await;
 
+    phase("wait for job");
     let job = finish(&server, sub).await;
     assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
     let results = job.results.unwrap();
     assert_eq!(results[2], json!("99"));
     assert_eq!(results[7], json!([5, "js-ok", "rgb(0, 128, 0)", "19px"]));
 
+    phase("shutdown");
     server.shutdown(Duration::from_secs(5)).await.unwrap();
+    phase("test body complete");
 }
 
 async fn connect_cdp_ws(
@@ -956,7 +1031,8 @@ async fn connect_cdp_ws(
             header::HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
         );
     }
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req))
+        .await.expect("local websocket upgrade timed out").unwrap();
     ws
 }
 
@@ -976,9 +1052,13 @@ async fn cdp_rpc(
     if let Some(sid) = session_id {
         payload["sessionId"] = json!(sid);
     }
-    ws.send(Message::Text(payload.to_string().into()))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ws.send(Message::Text(payload.to_string().into())),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out sending RPC {method}"))
+    .unwrap();
 
     tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(msg) = ws.next().await {
@@ -1439,8 +1519,15 @@ async fn get_authed(server: &HttpServer, method: &str, path: &str) -> (StatusCod
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn live_screencast_and_human_in_the_loop_job() {
+#[test]
+fn live_screencast_and_human_in_the_loop_job() {
+    isolated_http_case(stringify!(live_screencast_and_human_in_the_loop_job), live_screencast_and_human_in_the_loop_job_body);
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn live_screencast_and_human_in_the_loop_job_body() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1463,6 +1550,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     let app_url = format!("http://127.0.0.1:{}", app_listener.local_addr().unwrap().port());
     let app_task = tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
 
+    phase("build server");
     let server = server().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1471,6 +1559,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
         async move { axum::serve(listener, router).await }
     });
 
+    phase("submit");
     let sub = submit(
         &server,
         json!({
@@ -1485,6 +1574,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     .await;
     let job_id = sub.id.to_string();
 
+    phase("wait for pause");
     // Wait until the job is registered live and paused at pause_for_human.
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -1504,14 +1594,18 @@ async fn live_screencast_and_human_in_the_loop_job() {
     .expect("live paused session did not appear");
 
     // Mint single-use ticket and connect WebSocket without Bearer header.
+    phase("mint ticket");
     let (status, ticket_json) = get_authed(&server, "POST", &format!("/v1/live/{job_id}/ticket")).await;
     assert_eq!(status, StatusCode::OK, "{ticket_json}");
     let ws_path = ticket_json["ws_url"].as_str().unwrap().to_string();
     let ws_url = format!("ws://{addr}{ws_path}");
+    phase("websocket handshake");
     let mut ws = connect_cdp_ws(&ws_url, None).await;
 
     // Reusing the same single-use ticket must be rejected (401 Unauthorized).
-    let replay_err = tokio_tungstenite::connect_async(&ws_url).await.unwrap_err();
+    phase("replay check");
+    let replay_err = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&ws_url))
+        .await.expect("ticket replay check timed out").unwrap_err();
     assert!(
         matches!(
             replay_err,
@@ -1521,6 +1615,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     );
 
     // Wait for status + at least one valid JPEG frame.
+    phase("wait for JPEG and status");
     let mut saw_status = false;
     let mut saw_jpeg = false;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1547,6 +1642,7 @@ async fn live_screencast_and_human_in_the_loop_job() {
     .await
     .expect("timed out waiting for status + JPEG screencast frame");
 
+    phase("send commands");
     // Drive the paused page as a human operator via HITL WebSocket messages.
     for cmd in [
         json!({ "type": "mouse", "event": "mousePressed", "x": 80, "y": 40, "button": "left", "clickCount": 1 }),
@@ -1556,9 +1652,11 @@ async fn live_screencast_and_human_in_the_loop_job() {
         json!({ "type": "mouse", "event": "mouseReleased", "x": 60, "y": 100, "button": "left", "clickCount": 1 }),
         json!({ "type": "resume" }),
     ] {
-        ws.send(Message::Text(cmd.to_string().into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Text(cmd.to_string().into())))
+            .await.expect("live command send timed out").unwrap();
     }
 
+    phase("wait for resume");
     let job = finish(&server, sub).await;
     assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
     let results = job.results.unwrap();
@@ -1566,13 +1664,25 @@ async fn live_screencast_and_human_in_the_loop_job() {
     assert_eq!(results[2], json!("human-42"));
 
     drop(ws);
+    phase("shutdown");
     server.shutdown(Duration::from_secs(5)).await.unwrap();
     srv_handle.abort();
     app_task.abort();
+    phase("test body complete");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn live_screencast_attaches_to_cdp_gateway_session() {
+#[test]
+fn live_screencast_attaches_to_cdp_gateway_session() {
+    isolated_http_case(
+        stringify!(live_screencast_attaches_to_cdp_gateway_session),
+        gateway_screencast_body,
+    );
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn gateway_screencast_body() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1593,8 +1703,10 @@ async fn live_screencast_attaches_to_cdp_gateway_session() {
         async move { axum::serve(listener, router).await }
     });
 
+    phase("open gateway");
     let mut ws_cdp = connect_cdp_ws(&format!("ws://{addr}/cdp?initial_page=true"), Some(TOKEN)).await;
 
+    phase("wait for session");
     let cdp_live_id = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (_, live) = get_authed(&server, "GET", "/v1/live").await;
@@ -1610,7 +1722,9 @@ async fn live_screencast_attaches_to_cdp_gateway_session() {
     .await
     .expect("CDP live session did not register");
 
+    phase("open viewer");
     let mut ws_live = connect_cdp_ws(&format!("ws://{addr}/v1/live/{cdp_live_id}/ws"), Some(TOKEN)).await;
+    phase("wait for JPEG");
     let saw_jpeg = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(msg)) = ws_live.next().await {
             if let Message::Text(text) = msg {
@@ -1629,13 +1743,19 @@ async fn live_screencast_attaches_to_cdp_gateway_session() {
     assert!(saw_jpeg);
 
     // Detaching the live viewer must leave the underlying /cdp gateway session healthy.
+    phase("detach viewer");
     drop(ws_live);
     let targets = cdp_rpc(&mut ws_cdp, 1, "Target.getTargets", json!({}), None).await;
     assert!(!targets["result"]["targetInfos"].as_array().unwrap().is_empty());
 
+    phase("shutdown");
     drop(ws_cdp);
-    server.shutdown(Duration::ZERO).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), server.shutdown(Duration::ZERO))
+        .await
+        .expect("gateway shutdown timed out")
+        .unwrap();
     srv_handle.abort();
+    phase("test body complete");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2766,8 +2886,13 @@ async fn managed_session_ttl_expires_and_frees_slot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_scrape_returns_multiple_formats_in_one_call() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     let fixture = benchmark_server::spawn("127.0.0.1:0").await.unwrap();
+    phase("warm browser");
     let engine = BrowserEngine::builder()
+        // Keep browser startup outside the scrape job's timeout.
+        .min_browsers(1)
         .max_browsers(1)
         .max_contexts_per_browser(2)
         .memory_ceiling_mb(16_384)
@@ -2777,6 +2902,7 @@ async fn sync_scrape_returns_multiple_formats_in_one_call() {
         .unwrap();
     let server = HttpServer::new(engine, ServerConfig::new(TOKEN.into()).unwrap()).unwrap();
 
+    phase("scrape");
     let (st, body) = request(
         &server,
         "POST",
@@ -2809,10 +2935,13 @@ async fn sync_scrape_returns_multiple_formats_in_one_call() {
     assert!(pdf.starts_with(b"%PDF-"));
 
     // Synchronous scrapes must not pollute the async /v1/jobs stats ring.
+    phase("stats");
     let (st_jobs, _) = request(&server, "GET", "/v1/stats", Value::Null).await;
     assert_eq!(st_jobs, StatusCode::OK);
 
+    phase("shutdown");
     server.shutdown(Duration::from_secs(5)).await.unwrap();
+    phase("test body complete");
 }
 
 #[tokio::test(flavor = "multi_thread")]

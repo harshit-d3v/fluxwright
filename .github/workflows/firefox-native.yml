@@ -1,0 +1,94 @@
+name: Native Firefox
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  firefox:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      FLUXWRIGHT_HEADLESS: "1"
+      MOZ_HEADLESS: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Locate native browsers
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            $firefox = "$env:ProgramFiles\Mozilla Firefox\firefox.exe"
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            (Get-Item $firefox).VersionInfo.ProductVersion
+            (Get-Item $chrome).VersionInfo.ProductVersion
+          } elseif ($IsLinux) {
+            $firefox = (Get-Command firefox).Source
+            $chrome = (Get-Command google-chrome).Source
+            & $firefox --version
+            & $chrome --version
+            "FLUXWRIGHT_NO_SANDBOX=1" >> $env:GITHUB_ENV
+          } else {
+            $firefox = "/Applications/Firefox.app/Contents/MacOS/firefox"
+            $chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            & $firefox --version
+            & $chrome --version
+          }
+          "FLUXWRIGHT_FIREFOX=$(Resolve-Path $firefox)" >> $env:GITHUB_ENV
+          "FLUXWRIGHT_CHROMIUM=$(Resolve-Path $chrome)" >> $env:GITHUB_ENV
+      - name: Track Unix Firefox process groups
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "REAL_FIREFOX=$FLUXWRIGHT_FIREFOX" >> "$GITHUB_ENV"
+          echo "FIREFOX_GROUPS=$RUNNER_TEMP/firefox-groups" >> "$GITHUB_ENV"
+          echo "FLUXWRIGHT_FIREFOX=$PWD/tests/browser-recovery/firefox-groups.sh" >> "$GITHUB_ENV"
+      - run: cargo test --locked -p fluxwright --features firefox --lib
+      - name: Verify closed idle transport replacement
+        run: cargo test --locked -p fluxwright --features firefox --lib stale_idle_transport -- --ignored
+      - name: Exercise stock Firefox and shared Chrome contract twice
+        run: python3 tests/browser-recovery/native_repro.py --package fluxwright --rounds 2 --out firefox.jsonl
+      - name: Repeat Firefox worker replacement on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          1..4 | ForEach-Object {
+            cargo test --locked -p fluxwright --features firefox --test firefox -- --ignored --exact cancelled_and_failed_jobs_discard_worker
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Report individual cases
+        if: always()
+        shell: pwsh
+        run: if (Test-Path firefox.jsonl) { Get-Content firefox.jsonl }
+      - name: Verify the public consumer against local crate archives
+        shell: bash
+        env:
+          CHECK_LIVE_TIMEOUT: "1"
+        run: |
+          set -eu
+          cargo package --locked --no-verify -p fluxwright -p fluxwright-core -p fluxwright-cdp
+          python3 tests/browser-recovery/prepare_consumer.py
+          cargo run --locked --manifest-path tests/browser-recovery/consumer/Cargo.toml
+      - name: Check teardown after normal, cancelled and timed out jobs
+        if: always()
+        shell: pwsh
+        run: |
+          $profiles = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'fluxwright-*-firefox-*')
+          $browsers = @(Get-Process -Name firefox -ErrorAction SilentlyContinue)
+          Write-Host "Firefox profiles left = $($profiles.Count), Firefox processes left = $($browsers.Count)"
+          if ($IsWindows -and $browsers.Count) {
+            Get-CimInstance Win32_Process -Filter "Name='firefox.exe'" |
+              Select-Object ProcessId, ParentProcessId, CreationDate, WorkingSetSize | Format-Table
+          }
+          if ($profiles.Count -or $browsers.Count) { throw "Incomplete Firefox cleanup" }
+      - name: Check Unix Firefox helpers regardless of process name
+        if: always() && runner.os != 'Windows'
+        run: python3 tests/browser-recovery/check_groups.py

@@ -35,3 +35,10 @@ pub use fluxwright_cdp::{
     Selector, SnapshotOptions, StorageItem, StorageState, StyleTagOptions, WaitPolling, WaitState,
     WaitUntil, WebSocketEvent, Worker, WorkerEvent, FRAME_ID_PREFIX,
 };
+
+#[cfg(feature = "page-backend")]
+pub use fluxwright_core::{DocumentBackend, IsolatedError, IsolatedPage, PageBackend};
+
+/// Stock Firefox over WebDriver BiDi, with pooled and isolated jobs.
+#[cfg(feature = "firefox")]
+pub mod firefox;

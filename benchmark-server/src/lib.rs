@@ -13,34 +13,62 @@ pub struct Server {
 /// private pipe on Linux and macOS, so they have no address to borrow. Killed when dropped.
 pub struct DebuggableChrome {
     child: std::process::Child,
-    profile: std::path::PathBuf,
+    profile: tempfile::TempDir,
     pub ws_url: String,
 }
 
 impl DebuggableChrome {
     pub async fn start(chrome: &std::path::Path) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        // Named like Fluxwright's profiles, so a crashed run's folder is swept later.
-        let profile = std::env::temp_dir().join(format!("fluxwright-{}-cdp-test-{nanos}", std::process::id()));
+        let profile = tempfile::Builder::new()
+            .prefix(&format!("fluxwright-{}-cdp-", std::process::id()))
+            .tempdir()
+            .expect("create CDP test profile");
         let mut cmd = std::process::Command::new(chrome);
-        cmd.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"])
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+            let tmp = profile.path().join("t");
+            let socket = tmp.join("org.chromium.Chromium.XXXXXX/SingletonSocket");
+            if tmp.is_absolute() && socket.as_os_str().len() < 108 {
+                std::fs::create_dir(&tmp).expect("create private Chrome temp directory");
+                cmd.env("TMPDIR", tmp);
+            }
+        }
+        cmd.args([
+            "--headless=new",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ])
+        .arg(format!("--user-data-dir={}", profile.path().display()))
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
         if std::env::var_os("FLUXWRIGHT_NO_SANDBOX").is_some() {
             cmd.arg("--no-sandbox");
         }
-        let child = cmd.spawn().expect("start chrome");
+        // Install the guard before the first await. Startup cancellation and
+        // a missing port file must also terminate the test-owned browser.
+        let mut browser = Self {
+            child: cmd.spawn().expect("start chrome"),
+            profile,
+            ws_url: String::new(),
+        };
         for _ in 0..200 {
-            if let Ok(text) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
+            if let Some(status) = browser.child.try_wait().expect("query Chrome status") {
+                panic!("Chrome exited before writing DevToolsActivePort: {status}");
+            }
+            let file = browser.profile.path().join("DevToolsActivePort");
+            if let Ok(text) = std::fs::read_to_string(file) {
                 let mut lines = text.lines();
                 if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
-                    let ws_url = format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
-                    return Self { child, profile, ws_url };
+                    if let Ok(port) = port.trim().parse::<u16>() {
+                        if port != 0 && path.trim().starts_with("/devtools/browser/") {
+                            browser.ws_url = format!("ws://127.0.0.1:{port}{}", path.trim());
+                            return browser;
+                        }
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -53,7 +81,19 @@ impl Drop for DebuggableChrome {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        // Let network service writers exit before TempDir removes the profile.
+        #[cfg(target_os = "linux")]
+        {
+            let group = -(self.child.id() as libc::pid_t);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                // SAFETY: signal zero only checks our launch group's existence.
+                if unsafe { libc::kill(group, 0) } == -1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 }
 
@@ -266,4 +306,51 @@ async fn asset_script() -> impl IntoResponse {
         ],
         JS,
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_debug_browser_start_reaps_the_child_and_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("browser");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --user-data-dir=*) printf '%s\n%s\n' "$$" "${arg#*=}" > "$0.started" ;;
+  esac
+done
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = script.with_extension("started");
+        let handle = tokio::spawn(async move { DebuggableChrome::start(&script).await });
+        let record = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&started) {
+                    if text.lines().count() == 2 {
+                        break text;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut lines = record.lines();
+        let pid = lines.next().unwrap().parse::<u32>().unwrap();
+        let profile = std::path::Path::new(lines.next().unwrap());
+        assert!(profile.is_dir());
+        handle.abort();
+        assert!(matches!(handle.await, Err(e) if e.is_cancelled()));
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!profile.exists());
+    }
 }

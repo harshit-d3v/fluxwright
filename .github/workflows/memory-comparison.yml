@@ -1,0 +1,51 @@
+name: Chromium memory comparison
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/memory-comparison.yml
+      - tests/browser-recovery/comparison/**
+      - crates/fluxwright-cdp/src/launch.rs
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FLUXWRIGHT_HEADLESS: "1"
+      FLUXWRIGHT_NO_SANDBOX: "1"
+      SE_OFFLINE: "true"
+      NO_PROXY: "localhost,127.0.0.1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check browser and driver
+        run: |
+          google-chrome --version
+          chromedriver --version
+          echo "FLUXWRIGHT_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          echo "CHROMEDRIVER=$(command -v chromedriver)" >> "$GITHUB_ENV"
+          echo "FLUX_DRIVER=$PWD/target/release/examples/local_compare" >> "$GITHUB_ENV"
+          python -m pip install selenium==4.55.0 playwright==1.62.0 psutil==7.2.2
+      - name: Verify switches and build example
+        run: |
+          cargo test --release --locked -p fluxwright-cdp --lib build_chrome_args_low_memory_opt_in_leaves_defaults_unchanged
+          cp tests/browser-recovery/comparison/local_compare.rs crates/fluxwright/examples/
+          cargo build --release --locked -p fluxwright --example local_compare
+      - name: Compare five profiles in rotating order
+        run: |
+          python tests/browser-recovery/reap.py python tests/browser-recovery/comparison/compare.py results 100 --memory-profiles
+          cat results/metadata.json
+          python -c 'import json; data=json.load(open("results/summary.json")); assert len(data)==5 and all(r["successes"]==r["attempts"]==500 for r in data.values())'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: chromium-memory
+          path: results/*.json
+          if-no-files-found: warn
