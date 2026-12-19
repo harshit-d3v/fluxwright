@@ -37,7 +37,7 @@ pub use fluxwright_cdp::{
 };
 
 #[cfg(feature = "experimental-page")]
-pub use fluxwright_core::{IsolatedError, IsolatedPage, PageBackend};
+pub use fluxwright_core::{DocumentBackend, IsolatedError, IsolatedPage, PageBackend};
 
 /// Opt-in one-shot Firefox jobs over WebDriver BiDi. No pool integration.
 #[cfg(feature = "experimental-firefox")]

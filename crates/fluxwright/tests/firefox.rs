@@ -90,7 +90,7 @@ async fn drives_firefox_over_bidi() {
 }
 
 #[cfg(feature = "experimental-page")]
-async fn page_contract<P: fluxwright::PageBackend>(page: &P, url: &str) -> Result<(), P::Error> {
+async fn page_contract<P: fluxwright::DocumentBackend>(page: &P, url: &str) -> Result<(), P::Error> {
     page.goto(url).await?;
     assert_eq!(
         page.evaluate(
@@ -103,7 +103,11 @@ async fn page_contract<P: fluxwright::PageBackend>(page: &P, url: &str) -> Resul
         .evaluate("(() => { throw new Error('expected') })()")
         .await
         .is_err());
-    // A failed evaluation must leave subsequent operations usable.
+    let png = page.full_page_screenshot().await?;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let pdf = page.default_pdf().await?;
+    assert!(pdf.starts_with(b"%PDF-") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+    // A failed evaluation and both exports must leave the page usable.
     assert!(page.screenshot().await?.starts_with(b"\x89PNG\r\n\x1a\n"));
     Ok(())
 }

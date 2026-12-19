@@ -164,6 +164,16 @@ impl PageBackend for FirefoxPage {
     }
 }
 
+impl crate::DocumentBackend for FirefoxPage {
+    async fn full_page_screenshot(&self) -> Result<Vec<u8>> {
+        FirefoxPage::full_page_screenshot(self).await
+    }
+
+    async fn default_pdf(&self) -> Result<Vec<u8>> {
+        self.pdf().await
+    }
+}
+
 /// Launch options for an isolated Firefox job.
 pub struct FirefoxOptions {
     pub executable: std::path::PathBuf,

@@ -49,4 +49,4 @@ pub use visual::{
 #[cfg(feature = "experimental-page")]
 mod page_backend;
 #[cfg(feature = "experimental-page")]
-pub use page_backend::{IsolatedError, IsolatedPage, PageBackend};
+pub use page_backend::{DocumentBackend, IsolatedError, IsolatedPage, PageBackend};

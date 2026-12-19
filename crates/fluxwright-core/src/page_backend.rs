@@ -36,6 +36,26 @@ impl PageBackend for PageLease {
     }
 }
 
+/// Optional document exports. Each backend uses its own default print layout.
+/// This is separate from PageBackend so viewport-only implementations remain valid.
+pub trait DocumentBackend: PageBackend {
+    /// Capture the entire document as a PNG.
+    fn full_page_screenshot(&self) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
+
+    /// Print the document to a PDF without an interactive print dialog.
+    fn default_pdf(&self) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
+}
+
+impl DocumentBackend for PageLease {
+    async fn full_page_screenshot(&self) -> crate::Result<Vec<u8>> {
+        self.screenshot_full_page().await
+    }
+
+    async fn default_pdf(&self) -> crate::Result<Vec<u8>> {
+        self.pdf(&Default::default()).await
+    }
+}
+
 /// A dedicated page with an owned browser lifecycle. Dropping the page
 /// or its open future must also release resources on cancellation.
 pub trait IsolatedPage: PageBackend + Sized + Send {
