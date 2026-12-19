@@ -1,0 +1,59 @@
+name: Native Firefox
+on:
+  push:
+    branches: [fix/browser-recovery-firefox]
+permissions:
+  contents: read
+
+jobs:
+  firefox:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      FLUXWRIGHT_HEADLESS: "1"
+      MOZ_HEADLESS: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Locate native browsers
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            $firefox = "$env:ProgramFiles\Mozilla Firefox\firefox.exe"
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            (Get-Item $firefox).VersionInfo.ProductVersion
+            (Get-Item $chrome).VersionInfo.ProductVersion
+          } else {
+            $firefox = "/Applications/Firefox.app/Contents/MacOS/firefox"
+            $chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            & $firefox --version
+            & $chrome --version
+          }
+          "FLUXWRIGHT_FIREFOX=$(Resolve-Path $firefox)" >> $env:GITHUB_ENV
+          "FLUXWRIGHT_CHROMIUM=$(Resolve-Path $chrome)" >> $env:GITHUB_ENV
+      - run: cargo test --locked -p fluxwright --features experimental-firefox --lib
+      - name: Exercise stock Firefox and shared Chrome contract twice
+        run: python3 tests/browser-recovery/native_repro.py --package fluxwright --rounds 2 --out firefox.jsonl
+      - name: Report individual cases
+        if: always()
+        shell: pwsh
+        run: if (Test-Path firefox.jsonl) { Get-Content firefox.jsonl }
+      - name: Verify the public consumer against local crate archives
+        shell: bash
+        env:
+          CHECK_LIVE_TIMEOUT: "1"
+        run: |
+          set -eu
+          cargo package --locked --no-verify -p fluxwright -p fluxwright-core -p fluxwright-cdp
+          mkdir -p tests/browser-recovery/packed
+          for package in fluxwright fluxwright-core fluxwright-cdp; do
+            tar xzf "target/package/$package-0.16.3.crate" -C tests/browser-recovery/packed
+          done
+          cargo run --locked --manifest-path tests/browser-recovery/consumer/Cargo.toml
