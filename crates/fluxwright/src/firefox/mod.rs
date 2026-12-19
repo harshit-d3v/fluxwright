@@ -52,12 +52,48 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(windows)]
+mod windows;
+
+struct Profile(Option<tempfile::TempDir>);
+
+impl Profile {
+    async fn close(mut self) -> std::io::Result<()> {
+        let dir = self.0.take().unwrap();
+        #[cfg(windows)]
+        return tokio::task::spawn_blocking(move || windows::remove(dir))
+            .await
+            .map_err(std::io::Error::other)?;
+        #[cfg(not(windows))]
+        dir.close()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // Cancellation drops the job before this guard. Drain late handles
+        // outside the async executor, including during runtime shutdown.
+        if let Some(dir) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = windows::remove(dir);
+                });
+            } else {
+                let _ = windows::remove(dir);
+            }
+        }
+    }
+}
+
 /// A Firefox process serving WebDriver BiDi on a loopback port, with a throwaway profile.
 pub struct Firefox {
     child: Child,
     ws_url: String,
-    /// Named like the engine's Chrome profiles, so a crashed run's folder is swept later.
-    profile: tempfile::TempDir,
+    // Drop the process job before the profile on cancellation.
+    #[cfg(windows)]
+    job: std::os::windows::io::OwnedHandle,
+    profile: Profile,
 }
 
 // An inherited Windows pipe writer can outlive Firefox. A blocking read
@@ -145,10 +181,14 @@ impl Firefox {
             .stdout(Stdio::null())
             .stderr(writer)
             .kill_on_drop(true);
+        let profile = Profile(Some(profile));
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Launch(format!("{}: {e}", exe.display())))?;
         drop(cmd);
+        #[cfg(windows)]
+        let job = windows::contain(&child)
+            .map_err(|e| Error::Launch(format!("Firefox process job: {e}")))?;
         let ws_url = match endpoint(&mut child, lines).await {
             Ok(url) => url,
             Err(error) => {
@@ -160,6 +200,8 @@ impl Firefox {
         Ok(Self {
             child,
             ws_url,
+            #[cfg(windows)]
+            job,
             profile,
         })
     }
@@ -179,7 +221,9 @@ impl Firefox {
         if self.child.try_wait().map_err(Error::Cleanup)?.is_none() {
             self.child.kill().await.map_err(Error::Cleanup)?;
         }
-        self.profile.close().map_err(Error::Cleanup)
+        #[cfg(windows)]
+        drop(self.job);
+        self.profile.close().await.map_err(Error::Cleanup)
     }
 }
 

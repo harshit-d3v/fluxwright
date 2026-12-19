@@ -191,6 +191,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

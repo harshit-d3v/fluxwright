@@ -57,3 +57,24 @@ jobs:
             tar xzf "target/package/$package-0.16.3.crate" -C tests/browser-recovery/packed
           done
           cargo run --locked --manifest-path tests/browser-recovery/consumer/Cargo.toml
+      - name: Check teardown after normal, cancelled and timed out jobs
+        if: always()
+        shell: pwsh
+        run: |
+          $profiles = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'fluxwright-*-firefox-*')
+          $browsers = @(Get-Process -Name firefox -ErrorAction SilentlyContinue)
+          Write-Host "Firefox profiles left = $($profiles.Count), Firefox processes left = $($browsers.Count)"
+          if ($profiles.Count -or $browsers.Count) { throw "Incomplete Firefox cleanup" }
+
+  safari-reference:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Apple's Safari WebDriver against the loopback fixture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/safari-env"
+          source "$RUNNER_TEMP/safari-env/bin/activate"
+          python -m pip install selenium==4.40.0
+          sudo /usr/bin/safaridriver --enable
+          python tests/browser-recovery/safari_check.py
