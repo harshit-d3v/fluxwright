@@ -453,15 +453,36 @@ impl Session {
 
     /// The first top-level browsing context: Firefox's initial tab.
     pub async fn first_context(&self) -> Result<String> {
-        let tree = self.send("browsingContext.getTree", json!({})).await?;
-        tree["contexts"][0]["context"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| Error::Command {
-                method: "browsingContext.getTree".into(),
-                error: "no browsing context".into(),
-                message: tree.to_string(),
-            })
+        // On Windows session.new may complete while Firefox still exposes a
+        // placeholder tab. Only poll readiness, never replay a user command.
+        tokio::time::timeout(COMMAND_TIMEOUT, async {
+            loop {
+                let tree = self
+                    .send("browsingContext.getTree", json!({"maxDepth": 0}))
+                    .await?;
+                if let Some(id) = Self::initial_tab(&tree)? {
+                    return Ok(id.to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout("browsingContext.getTree".into()))?
+    }
+
+    fn initial_tab(tree: &Value) -> Result<Option<&str>> {
+        if let Some(tabs) = tree["contexts"].as_array() {
+            match tabs.first().map(|tab| tab.get("context")) {
+                None | Some(Some(Value::Null)) => return Ok(None),
+                Some(Some(Value::String(id))) if !id.is_empty() => return Ok(Some(id)),
+                _ => {}
+            }
+        }
+        Err(Error::Command {
+            method: "browsingContext.getTree".into(),
+            error: "invalid initial browsing context".into(),
+            message: tree.to_string(),
+        })
     }
 
     /// Navigates `context` to `url` and waits for its load event.
@@ -605,6 +626,26 @@ pub fn remote_value_to_json(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_tab_distinguishes_startup_from_invalid_replies() {
+        for tree in [
+            json!({"contexts":[]}),
+            json!({"contexts":[{"clientWindow":null,"context":null,"url":"about:blank"}]}),
+        ] {
+            assert_eq!(Session::initial_tab(&tree).unwrap(), None);
+        }
+        let ready = json!({"contexts":[{"context":"tab-id"}]});
+        assert_eq!(Session::initial_tab(&ready).unwrap(), Some("tab-id"));
+        for tree in [
+            json!({}),
+            json!({"contexts":[{}]}),
+            json!({"contexts":[{"context":42}]}),
+            json!({"contexts":[{"context":""}]}),
+        ] {
+            assert!(Session::initial_tab(&tree).is_err());
+        }
+    }
 
     #[test]
     fn inherited_writer_does_not_block_exit_or_runtime_drop() {

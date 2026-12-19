@@ -47,6 +47,14 @@ jobs:
       - run: cargo test --locked -p fluxwright --features firefox --lib
       - name: Exercise stock Firefox and shared Chrome contract twice
         run: python3 tests/browser-recovery/native_repro.py --package fluxwright --rounds 2 --out firefox.jsonl
+      - name: Repeat Firefox worker replacement on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          1..4 | ForEach-Object {
+            cargo test --locked -p fluxwright --features firefox --test firefox -- --ignored --exact cancelled_and_failed_jobs_discard_worker
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Report individual cases
         if: always()
         shell: pwsh
