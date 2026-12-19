@@ -926,7 +926,7 @@ fn guard_reaps_stalled_case() {
 }
 
 // A Tokio deadline inside the test cannot observe a runtime stuck in Drop.
-// Keep the two previously hanging cases in their own processes. Require a
+// Keep previously hanging cases in their own processes. Require a
 // completion marker after runtime shutdown so an empty filter cannot pass.
 fn isolated_http_case(name: &str, run: impl FnOnce()) {
     const CHILD: &str = "FLUXWRIGHT_HTTP_CASE";
@@ -1052,9 +1052,13 @@ async fn cdp_rpc(
     if let Some(sid) = session_id {
         payload["sessionId"] = json!(sid);
     }
-    ws.send(Message::Text(payload.to_string().into()))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ws.send(Message::Text(payload.to_string().into())),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out sending RPC {method}"))
+    .unwrap();
 
     tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(msg) = ws.next().await {
@@ -1667,8 +1671,18 @@ async fn live_screencast_and_human_in_the_loop_job_body() {
     phase("test body complete");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn live_screencast_attaches_to_cdp_gateway_session() {
+#[test]
+fn live_screencast_attaches_to_cdp_gateway_session() {
+    isolated_http_case(
+        stringify!(live_screencast_attaches_to_cdp_gateway_session),
+        gateway_screencast_body,
+    );
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn gateway_screencast_body() {
+    let started = std::time::Instant::now();
+    let phase = |name: &str| eprintln!("phase {name} at {:?}", started.elapsed());
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1689,8 +1703,10 @@ async fn live_screencast_attaches_to_cdp_gateway_session() {
         async move { axum::serve(listener, router).await }
     });
 
+    phase("open gateway");
     let mut ws_cdp = connect_cdp_ws(&format!("ws://{addr}/cdp?initial_page=true"), Some(TOKEN)).await;
 
+    phase("wait for session");
     let cdp_live_id = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (_, live) = get_authed(&server, "GET", "/v1/live").await;
@@ -1706,7 +1722,9 @@ async fn live_screencast_attaches_to_cdp_gateway_session() {
     .await
     .expect("CDP live session did not register");
 
+    phase("open viewer");
     let mut ws_live = connect_cdp_ws(&format!("ws://{addr}/v1/live/{cdp_live_id}/ws"), Some(TOKEN)).await;
+    phase("wait for JPEG");
     let saw_jpeg = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(msg)) = ws_live.next().await {
             if let Message::Text(text) = msg {
@@ -1725,13 +1743,19 @@ async fn live_screencast_attaches_to_cdp_gateway_session() {
     assert!(saw_jpeg);
 
     // Detaching the live viewer must leave the underlying /cdp gateway session healthy.
+    phase("detach viewer");
     drop(ws_live);
     let targets = cdp_rpc(&mut ws_cdp, 1, "Target.getTargets", json!({}), None).await;
     assert!(!targets["result"]["targetInfos"].as_array().unwrap().is_empty());
 
+    phase("shutdown");
     drop(ws_cdp);
-    server.shutdown(Duration::ZERO).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), server.shutdown(Duration::ZERO))
+        .await
+        .expect("gateway shutdown timed out")
+        .unwrap();
     srv_handle.abort();
+    phase("test body complete");
 }
 
 #[tokio::test(flavor = "multi_thread")]

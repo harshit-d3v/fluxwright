@@ -14,6 +14,7 @@ CASES = {
         "guard_reaps_stalled_case",
         "executes_init_script_and_tag_steps",
         "live_screencast_and_human_in_the_loop_job",
+        "live_screencast_attaches_to_cdp_gateway_session",
         "sync_scrape_returns_multiple_formats_in_one_call",
     ],
     ("fluxwright-cli","cluster_e2e"): ["cluster_coordinator_and_workers_e2e","cluster_log_reader_does_not_hold_runtime_shutdown"],
