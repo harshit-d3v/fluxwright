@@ -133,6 +133,8 @@ let engine = BrowserEngine::builder()
     .build()
     .await?;
 
+// Or attach to an existing Chrome: BrowserEngine::connect_over_cdp("ws://127.0.0.1:9222").await?;
+
 // run() queues, leases, retries on renderer crash, and drops the context.
 let job = JobOptions::default().priority(Priority::High).retries(2);
 let title = engine
@@ -153,16 +155,17 @@ const res = await fetch("http://127.0.0.1:7331/v1/scrape", {
     url: "https://docs.example.com/guide",
     mode: "auto",                  // "auto" | "http" | "browser"
     formats: ["markdown", "text"],
+    extract: { title: "h1", links: { selector: "a", attr: "href", all: true } },
     block_cookie_banners: true,
   }),
 });
 
 const data = await res.json();
-// data.engine => "http" (static) or "browser" (auto-escalated SPA)
+// data.engine => "http" or "browser" (auto-escalated); data.extracted => CSS fields
 // data.fallback_reason => populated whenever Tier 1 escalates
 
-// POST /v1/map discovers links + optional XML sitemaps cleanly:
-// { "url": "https://example.com", "mode": "auto", "include_sitemap": true }`;
+// Also: POST /v1/map (sitemaps), POST /v1/crawl (async BFS), GET /openapi.json
+// Typed HTTP SDKs: FluxwrightClient from "fluxwright/client" or fluxwright.client`;
 
 const E2E_EXAMPLE = `import { test, expect } from "fluxwright/test";
 
@@ -172,18 +175,20 @@ test("homepage renders", async ({ page }) => {
   await page.goto("https://example.com");
   await expect(page).toHaveTitle(/Example/);
   await expect(page.getByRole("heading")).toHaveText("Example Domain");
+  await expect.poll(() => page.title()).toContain("Example");
   await expect(page).toHaveScreenshot("home.png");
 });
 
-// Parallel runner with sharding, retries, and HTML report:
-// $ npx fluxwright-test --workers=4 --retries=1 --reporter=list,html`;
+// Also: test.extend() test-scoped fixtures · fluxwright show-trace trace.zip
+// $ npx fluxwright-test --workers=4 --retries=1 --reporter=list,html,junit`;
 
 const GATEWAY_EXAMPLE = `// Serve hybrid HTTP API + pooled /cdp gateway + managed sessions
 // $ fluxwright serve \\
 //     --low-memory \\
 //     --recycle-rss-mb 512 \\
 //     --fast-cdp-endpoint ws://127.0.0.1:9222 \\
-//     --allow-query-token --profiles-dir ./profiles --adaptive-concurrency
+//     --tenants-file ./tenants.json --profiles-dir ./profiles \\
+//     --allow-query-token --adaptive-concurrency
 
 // Point existing Playwright scripts directly at the pooled gateway:
 import { chromium } from "playwright";
@@ -198,7 +203,7 @@ const MCP_EXAMPLE = `{
   "mcpServers": {
     "fluxwright": {
       "command": "fluxwright-mcp",
-      "args": ["--http", "127.0.0.1:7440"]
+      "args": ["--headless"]
     }
   }
 }`;
@@ -228,7 +233,7 @@ export default function Home() {
             <p className="lead">
               Fluxwright resolves static pages in pure Rust HTTP first, routes non-visual scripts
               through an optional light-CDP tier, and pools isolated Chrome contexts with automatic
-              crash recovery, replayable sessions, built-in E2E tests, and a 22-tool MCP server.
+              crash recovery, replayable sessions, built-in E2E tests, and a 26-tool MCP server.
             </p>
             <CopyCommand presets={HERO_PRESETS} />
             <div className="actions">
@@ -297,12 +302,13 @@ export default function Home() {
                 Python, Rust, HTTP, CDP WebSockets, and MCP.
               </p>
               <p className="note">
-                The 22-tool MCP server exposes navigation (<code>open</code>, <code>goto</code>,{" "}
-                <code>back</code>, <code>forward</code>, <code>tabs</code>, <code>close</code>), AI
-                inspection (<code>snapshot</code> with <code>@eN@rK</code> revision guardrails,{" "}
-                <code>markdown</code>, <code>title</code>, <code>content</code>,{" "}
+                The 26-tool MCP server exposes navigation (<code>open</code>, <code>goto</code>,{" "}
+                <code>back</code>, <code>forward</code>, <code>tabs</code>, <code>resize</code>,{" "}
+                <code>close</code>), AI inspection (<code>snapshot</code> with <code>@eN@rK</code>{" "}
+                revision guardrails, <code>markdown</code>, <code>title</code>, <code>content</code>,{" "}
                 <code>screenshot</code>), actions (<code>click</code>, <code>hover</code>,{" "}
-                <code>fill</code>, <code>press</code>, <code>select</code>, <code>scroll</code>,{" "}
+                <code>fill</code>, <code>press</code>, <code>select</code>, <code>upload</code>,{" "}
+                <code>drag</code>, <code>scroll</code>, <code>handle_dialog</code>,{" "}
                 <code>wait_for</code>, <code>evaluate</code>), and diagnostics (
                 <code>console</code>, <code>network</code>, <code>export_api_calls</code>).
               </p>
@@ -542,8 +548,9 @@ docker run --rm \\
                 <ul>
                   <li>Firefox or WebKit. Fluxwright is HTTP fast-path + Chromium CDP only.</li>
                   <li>
-                    Interactive GUI codegen or a built-in Trace Viewer UI (Fluxwright writes
-                    Playwright-compatible <code>.zip</code> traces you open in Playwright Trace Viewer).
+                    Interactive GUI codegen or a GUI test recorder (Fluxwright writes
+                    Playwright-compatible <code>.zip</code> traces viewable offline with{" "}
+                    <code>fluxwright show-trace</code> or Playwright Trace Viewer).
                   </li>
                   <li>Java or .NET SDKs. Official bindings target Node, Python, and Rust.</li>
                   <li>Anti-bot evasion.</li>
@@ -552,12 +559,16 @@ docker run --rm \\
               <div className="scope-card">
                 <h3>Safe by default</h3>
                 <ul>
-                  <li>Chrome&apos;s sandbox stays enabled unless <code>FLUXWRIGHT_NO_SANDBOX=1</code> is set.</li>
+                  <li>
+                    Chrome&apos;s sandbox stays enabled unless <code>FLUXWRIGHT_NO_SANDBOX=1</code>{" "}
+                    (or <code>fluxwright-mcp --no-sandbox</code>) is set.
+                  </li>
                   <li>Tier 1 HTTP fast path validates URLs via netguard DNS pinning on every 3xx redirect hop.</li>
                   <li>Linux and macOS control Chrome over a private pipe, never an open debug port.</li>
                   <li>Jobs never share cookies or storage; Chrome exits immediately when the engine exits.</li>
                   <li>
-                    HTTP and CDP endpoints require bearer tokens; saved profiles and journals write{" "}
+                    API and CDP endpoints require bearer tokens (with optional <code>--tenants-file</code>{" "}
+                    quotas and per-tenant isolated profiles); saved profiles and journals write{" "}
                     <code>0600</code> on Unix with isolated <code>FLUXWRIGHT_WORKER_TOKEN</code> TLS support.
                   </li>
                 </ul>
