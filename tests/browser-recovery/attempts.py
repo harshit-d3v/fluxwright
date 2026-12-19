@@ -27,8 +27,18 @@ def audit(folder):
             attempt=0
         elif event=='acquire':
             assert job and current is None and attempt==f['attempt']<=3
-            current=dict(run=folder.name,job=job,attempt=attempt,start_s=round(float(item['timestamp'].strip().rstrip('s')),4),launches=0,transport_pids=[],connected_pids=[],lease_pid=0,lease_ms='')
+            current=dict(run=folder.name,job=job,attempt=attempt,start_s=round(float(item['timestamp'].strip().rstrip('s')),4),launches=0,launch_retries=0,setup_retries=0,transport_pids=[],connected_pids=[],lease_pid=0,lease_ms='')
+            reservation_launches=0
+        elif event=='setup_retry':
+            assert current and not current['lease_pid'] and not current['setup_retries']
+            current['setup_retries']=1
+            reservation_launches=0
         elif event=='start':
+            # A reservation may reuse a slot (0), start a browser (1), or
+            # retry a failed launch (2). A new reservation starts afresh.
+            assert current and reservation_launches<2
+            current['launch_retries']+=reservation_launches
+            reservation_launches+=1
             current['launches']+=1
         elif event=='transport':
             current['transport_pids'].append(f['pid'])
@@ -61,7 +71,7 @@ def audit(folder):
     assert len(signals)==rec['browsers_killed']
     assert (len(signals)==0)==bool(json.loads((folder/'context.json').read_text()).get('control_no_fault'))
     assert sum(r['outcome']!='success' and r['terminal'] for r in rows)==round(rec['failure_rate']*job)
-    assert sum(max(0,r['launches']-1) for r in rows)==rec['launch_retries']
+    assert sum(r['launch_retries'] for r in rows)==rec['launch_retries']
     print(folder.name,'jobs',job,'attempts',len(rows),'outcomes',dict(Counter(r['outcome'] for r in rows)),'terminal',dict(Counter(r['outcome'] for r in rows if r['terminal'])),file=sys.stderr)
     return rows
 

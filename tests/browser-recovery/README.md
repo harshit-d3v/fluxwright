@@ -27,6 +27,13 @@ Use an isolated machine where the benchmark can terminate its own browser proces
 
 The last two pressure arguments select zero or five competing workers and the duration in minutes. The harness pins itself and its descendants to the first available CPU. Use taskset to choose another. The benchmark selects browsers at least five seconds old at two-second intervals. A job in progress can finish after the deadline. Review context.json, latest.json and trace.log even when the health gate fails. If visible, context.json records cgroup v2 cpu.max and cpu.stat before and after each run. A rise in nr_throttled shows the shared group hit its quota. The counters include other workloads, even on separate CPUs. Run a separate isolated repeat before attributing a difference to a browser change. Use standard Python with assertions enabled for the audit scripts. jobs.py verifies normal worker priority, completed attempts, signal targets and cleanup. attempts.py assumes sequential acquisition and must be omitted when racing launches.
 
+For current sequential runs, attempts.py checks launch retries within each
+reservation and reports setup retries separately. A dead reused slot can force
+a new reservation without a failed launch. The launch counter measures failed
+Chrome starts tried again. Job retries count complete attempts retried by the
+engine. Earlier 0a28ad6 traces combine setup and launch counts without the
+reservation marker, so the two cannot be separated reliably from those logs.
+
 For a separate CPU-rendering control, point FLUXWRIGHT_CHROMIUM at the installed browser binary, record its version, and pass --cpu-rendering to pressure.py. For example, on Debian with the packaged Chromium executable:
 
     FLUXWRIGHT_CHROMIUM=/usr/lib/chromium/chromium python3 "$d/pressure.py" target/release/fluxwright-benchmarks "$d/logs/cpu" 5 5 --cpu-rendering

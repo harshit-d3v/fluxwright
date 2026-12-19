@@ -838,7 +838,9 @@ impl Engine {
                     return Err(Error::AcquireTimeout);
                 }
                 warn!(%error, "local Chrome disconnected before context delivery, reacquiring once");
-                crate::source::record_startup_retry();
+                // This may replace a reused slot without retrying a single
+                // launch. Keep the reservation boundary in sequential traces.
+                debug!(target: "fluxwright_attempt", event = "setup_retry");
                 match self
                     .prepare_once(priority, proxy, deadline, eager_page)
                     .await?
