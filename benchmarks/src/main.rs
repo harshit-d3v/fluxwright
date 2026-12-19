@@ -245,9 +245,22 @@ fn validate_soak_record(rec: &Record, max_slope_mb_per_hour: f64) -> Result<(), 
     }
 }
 
+// tree() measures processes only. Avoid enumerating every Linux thread and
+// reading disk counters and executable paths on each watchdog tick.
+fn refresh_processes(sys: &mut System) {
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .without_tasks(),
+    );
+}
+
 fn snapshot() -> System {
     let mut sys = System::new().expect("sysinfo System");
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    refresh_processes(&mut sys);
     sys
 }
 
@@ -355,7 +368,7 @@ impl Watch {
             let mut next_sample = Instant::now();
             while !flag.load(Ordering::Relaxed) {
                 sys.refresh_cpu_usage();
-                sys.refresh_processes(ProcessesToUpdate::All, true);
+                refresh_processes(&mut sys);
                 let pids = tree(&sys, root);
                 let bytes: u64 = pids
                     .iter()
@@ -1025,7 +1038,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !is_chrome(&sys, pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            refresh_processes(&mut sys);
         }
         let recognized = is_chrome(&sys, pid);
         let fresh = is_chrome(&snapshot(), pid);
@@ -1041,6 +1054,19 @@ mod tests {
         assert!(!chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS - 1, false));
         assert!(chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS, false));
         assert!(!chaos_kill_eligible(CHAOS_STARTUP_GRACE_SECS, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watchdog_samples_process_memory_without_enumerating_worker_threads() {
+        let me = Pid::from_u32(std::process::id());
+        let sys = snapshot();
+        let current = sys.process(me).unwrap();
+        assert!(current.memory() > 0);
+        assert!(current.tasks().is_none_or(|tasks| tasks.is_empty()));
+        assert!(sys.processes().values().all(|p| {
+            p.parent() != Some(me) || p.thread_kind() != Some(sysinfo::ThreadKind::Userland)
+        }));
     }
 
     /// The harness sees itself and a child it starts, and stops seeing the child once it is gone.

@@ -9,7 +9,13 @@ pub fn process_tree_memory_map(roots: &[u32]) -> HashMap<u32, u64> {
     let Ok(mut sys) = System::new() else {
         return HashMap::new();
     };
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_memory()
+            .without_tasks(),
+    );
     // Linux lists threads as processes: parent() is their thread-group leader
     // and memory() is the whole process RSS, so counting them multiplies a
     // browser's footprint by its thread count.
