@@ -93,6 +93,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .await?;
+    let pool = fluxwright::firefox::FirefoxEngine::new(options(), 1, 1)?;
+    for _ in 0..2 {
+        pool.run(Duration::from_secs(45), async |page| {
+            page.goto(&url).await?;
+            assert_eq!(page.evaluate("document.cookie").await?, "");
+            page.evaluate("document.cookie='local=1'").await?;
+            Ok(())
+        }).await?;
+    }
+    assert_eq!(pool.launches(), 1);
+    pool.shutdown(Duration::from_secs(5)).await?;
+    println!("Public pooled Firefox context isolation passed");
     fixture.abort();
     assert_eq!(title, "Consumer");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));

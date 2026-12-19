@@ -1,6 +1,6 @@
 //! WebDriver BiDi client for a stock Firefox, with no geckodriver: launch Firefox, open a BiDi
-//! session over its WebSocket, and send commands. The experimental-firefox feature supports
-//! one-shot engine jobs only. See tests/browser-recovery for native checks.
+//! session over its WebSocket, and send commands. Use [FirefoxEngine] for pooled
+//! jobs or [crate::BrowserEngine::run_isolated] for a dedicated process per job.
 //!
 //! Message shapes follow what Firefox 160 sent (draft PR #193): `script.evaluate` needs
 //! `awaitPromise`, and an exception the script threw is a *successful* reply whose
@@ -26,6 +26,12 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("invalid Firefox pool capacity")]
+    InvalidCapacity,
+    #[error("Firefox queue full")]
+    QueueFull,
+    #[error("Firefox engine is shutting down")]
+    ShuttingDown,
     #[error("no matching element")]
     NoElement,
     #[error("control and WebDriver special keys are not text")]
@@ -765,7 +771,7 @@ mod tests {
     }
 }
 
-#[cfg(feature = "experimental-page")]
+mod engine;
+pub use engine::FirefoxEngine;
 mod page;
-#[cfg(feature = "experimental-page")]
 pub use page::{FirefoxOptions, FirefoxPage};

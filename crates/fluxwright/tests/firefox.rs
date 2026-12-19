@@ -90,7 +90,10 @@ async fn drives_firefox_over_bidi() {
 }
 
 #[cfg(feature = "experimental-page")]
-async fn page_contract<P: fluxwright::DocumentBackend>(page: &P, url: &str) -> Result<(), P::Error> {
+async fn page_contract<P: fluxwright::DocumentBackend>(
+    page: &P,
+    url: &str,
+) -> Result<(), P::Error> {
     page.goto(url).await?;
     assert_eq!(
         page.evaluate(
@@ -341,4 +344,79 @@ async fn document_capture_and_print_preserve_page_state() {
     )
     .await
     .unwrap();
+}
+
+fn pool() -> fluxwright::firefox::FirefoxEngine {
+    use fluxwright::firefox::{FirefoxEngine, FirefoxOptions};
+    FirefoxEngine::new(
+        FirefoxOptions {
+            executable: std::env::var_os("FLUXWRIGHT_FIREFOX").unwrap().into(),
+            headless: true,
+        },
+        1,
+        1,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires native Firefox"]
+async fn pooled_jobs_reuse_process_without_sharing_site_data() {
+    use fluxwright::PageBackend;
+    use std::time::Duration;
+    let engine = pool();
+    let url = serve("<!doctype html><title>Context</title><input id=test>").await;
+    for i in 0..3 {
+        let result = engine.run(Duration::from_secs(45), async |page| {
+            page.goto(&url).await?;
+            assert_eq!(page.evaluate("[document.cookie, localStorage.getItem('marker')]").await?, json!(["",null]));
+            assert!(!page.console_messages().iter().any(|m| m.text == "previous-job"));
+            page.evaluate("document.cookie='job=1';localStorage.setItem('marker','1');console.warn('previous-job');1").await?;
+            assert_eq!(page.evaluate("[document.cookie, localStorage.getItem('marker')]").await?, json!(["job=1","1"]));
+            page.click("#test").await?;
+            page.type_text(&format!("value-{i}")).await?;
+            page.evaluate("document.querySelector('#test').value").await
+        }).await.unwrap();
+        assert_eq!(result, json!(format!("value-{i}")));
+        assert_eq!(engine.launches(), 1);
+    }
+    engine.shutdown(Duration::from_secs(5)).await.unwrap();
+    assert!(matches!(
+        engine.run(Duration::from_secs(1), async |_| Ok(())).await,
+        Err(Error::ShuttingDown)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires native Firefox"]
+async fn cancelled_and_failed_jobs_discard_worker() {
+    use fluxwright::PageBackend;
+    use std::time::Duration;
+    let engine = pool();
+    let budget = Duration::from_secs(45);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    {
+        let running = engine.run::<()>(budget, async |page| {
+            assert_eq!(page.evaluate("40+2").await?, json!(42));
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        tokio::select! {
+            result = running => panic!("job exited early: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+    }
+    let failed = engine
+        .run::<()>(budget, async |_| Err(Error::NoElement))
+        .await;
+    assert!(matches!(failed, Err(Error::NoElement)));
+    assert_eq!(
+        engine
+            .run(budget, async |page| page.evaluate("7*6").await)
+            .await
+            .unwrap(),
+        json!(42)
+    );
+    assert_eq!(engine.launches(), 3);
+    engine.shutdown(Duration::from_secs(5)).await.unwrap();
 }

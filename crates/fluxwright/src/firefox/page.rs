@@ -3,15 +3,114 @@ use crate::PageBackend;
 use serde_json::Value;
 use std::path::Path;
 
-/// A dedicated Firefox process and its first tab. This experimental adapter
-/// owns its session and profile. It does not join the Chromium pool.
+/// One Firefox tab. Isolated launches own their profile. Pooled jobs use
+/// a temporary user context in a worker owned by the Firefox engine.
 pub struct FirefoxPage {
     session: Session,
     context: String,
     browser: Firefox,
 }
 
+pub(super) struct JobContext {
+    user: String,
+    subscription: String,
+    anchor: String,
+}
+
+fn field(value: &Value, key: &str, method: &str) -> Result<String> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| Error::Command {
+            method: method.into(),
+            error: "invalid response".into(),
+            message: format!("missing {key}"),
+        })
+}
+
 impl FirefoxPage {
+    pub(super) fn alive(&mut self) -> Result<bool> {
+        Ok(self
+            .browser
+            .child
+            .try_wait()
+            .map_err(Error::Cleanup)?
+            .is_none())
+    }
+
+    pub(super) async fn worker(options: &FirefoxOptions) -> Result<Self> {
+        let browser = Firefox::launch(&options.executable, options.headless).await?;
+        let session = Session::connect(browser.ws_url()).await?;
+        let context = session.first_context().await?;
+        Ok(Self {
+            session,
+            context,
+            browser,
+        })
+    }
+
+    pub(super) async fn begin_job(&mut self) -> Result<JobContext> {
+        use serde_json::json;
+        let create = "browser.createUserContext";
+        let user = field(
+            &self.session.send(create, json!({})).await?,
+            "userContext",
+            create,
+        )?;
+        let tab = "browsingContext.create";
+        let reply = self
+            .session
+            .send(tab, json!({"type":"tab","userContext":user}))
+            .await?;
+        let context = field(&reply, "context", tab)?;
+        let anchor = std::mem::replace(&mut self.context, context);
+        *self.session.logs.lock().unwrap() = Default::default();
+        let subscribe = "session.subscribe";
+        let reply = self
+            .session
+            .send(
+                subscribe,
+                json!({
+                    "events":["log.entryAdded"],"contexts":[self.context]
+                }),
+            )
+            .await?;
+        let subscription = field(&reply, "subscription", subscribe)?;
+        Ok(JobContext {
+            user,
+            subscription,
+            anchor,
+        })
+    }
+
+    pub(super) async fn end_job(&mut self, job: JobContext) -> Result<()> {
+        use serde_json::json;
+        self.session
+            .send(
+                "session.unsubscribe",
+                json!({"subscriptions":[job.subscription]}),
+            )
+            .await?;
+        self.session
+            .send("browser.removeUserContext", json!({"userContext":job.user}))
+            .await?;
+        let tree = self
+            .session
+            .send("browsingContext.getTree", json!({"maxDepth":0}))
+            .await?;
+        if tree["contexts"].as_array().map(Vec::len) != Some(1)
+            || tree["contexts"][0]["context"] != job.anchor
+        {
+            return Err(Error::Cleanup(std::io::Error::other(
+                "unexpected Firefox tabs after cleanup",
+            )));
+        }
+        self.context = job.anchor;
+        *self.session.logs.lock().unwrap() = Default::default();
+        Ok(())
+    }
+
     /// Start an independent Firefox process with a fresh profile.
     pub async fn launch(exe: &Path, headless: bool) -> Result<Self> {
         let browser = Firefox::launch(exe, headless).await?;

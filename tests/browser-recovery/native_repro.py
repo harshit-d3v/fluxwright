@@ -10,6 +10,8 @@ CASES = {
         "isolated_engine_jobs_use_fresh_profiles",
         "native_input_survives_missing_element_and_invalid_key",
         "page_logs_are_routed_and_isolated",
+        "pooled_jobs_reuse_process_without_sharing_site_data",
+        "cancelled_and_failed_jobs_discard_worker",
     ],
     ("fluxwright-server","http"): [
         "guard_reaps_stalled_case",
