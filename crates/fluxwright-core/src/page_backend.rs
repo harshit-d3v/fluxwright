@@ -100,10 +100,20 @@ impl crate::Engine {
             .await
             .map_err(|_| IsolatedError::Timeout)?
             .map_err(IsolatedError::Backend)?;
-        let result = timeout_at(deadline, job(&page))
-            .await
-            .map_err(|_| IsolatedError::Timeout)
-            .and_then(|r| r.map_err(IsolatedError::Backend));
+        // Tokio polls the inner future first. A slow poll can finish after
+        // the deadline without yielding, during either startup or the job.
+        let result = timeout_at(deadline, async {
+            if Instant::now() >= deadline {
+                return Err(IsolatedError::Timeout);
+            }
+            let value = job(&page).await.map_err(IsolatedError::Backend)?;
+            if Instant::now() >= deadline {
+                return Err(IsolatedError::Timeout);
+            }
+            Ok(value)
+        })
+        .await
+        .unwrap_or(Err(IsolatedError::Timeout));
         let cleanup = timeout(Duration::from_secs(5), page.close())
             .await
             .map_err(|_| IsolatedError::CleanupTimeout)
@@ -174,6 +184,23 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn isolated_late_ready_result_times_out_and_closes() {
+        let events = Arc::new(AtomicUsize::new(0));
+        let result = crate::Engine::run_isolated::<Probe, ()>(
+            (events.clone(), false),
+            Duration::from_millis(20),
+            async |_| {
+                // A single slow poll can return Ready without yielding to the timer.
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(())
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(IsolatedError::Timeout)), "{result:?}");
+        assert_eq!(events.load(Ordering::SeqCst), 111);
+    }
+
     #[tokio::test]
     async fn isolated_job_error_has_priority_over_cleanup_error() {
         for fail_job in [false, true] {

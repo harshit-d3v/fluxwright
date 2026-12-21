@@ -102,6 +102,10 @@ impl FirefoxEngine {
                 return Err(expired());
             }
             let value = job(&page).await?;
+            // A callback can finish in one poll after the timer expires.
+            if Instant::now() >= deadline {
+                return Err(expired());
+            }
             Ok((page, context, value))
         })
         .await

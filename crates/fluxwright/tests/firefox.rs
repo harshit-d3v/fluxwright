@@ -464,6 +464,27 @@ async fn pooled_page_waits_resize_and_timeout_recovery() {
         .await
         .unwrap();
     assert_eq!(engine.launches(), 2);
+
+    // Advance only the callback's clock, keeping real browser setup and teardown live.
+    let mut completed = false;
+    let late = engine
+        .run(budget, async |_| {
+            tokio::time::pause();
+            tokio::time::advance(budget).await;
+            tokio::time::resume();
+            completed = true;
+            Ok(())
+        })
+        .await;
+    assert!(completed && matches!(late, Err(Error::Timeout(_))));
+    engine
+        .run(budget, async |page| {
+            assert_eq!(page.evaluate("6*7").await?, json!(42));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.launches(), 3);
     engine.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 

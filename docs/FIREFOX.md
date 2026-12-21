@@ -53,7 +53,10 @@ the worker. If an idle transport has closed, setup can launch one replacement
 within the original deadline before invoking the callback. Callbacks never replay automatically. Use `launches()` to count
 successful launches, including replacements.
 
-Queue wait and startup count against the job deadline. Full queues return
+Queue wait and startup count against the job deadline. Both pooled and isolated
+jobs reject successful results returned after the deadline. Timeouts are
+cooperative. Blocking code can delay cancellation, and side effects that already
+occurred cannot be undone. Full queues return
 `Error::QueueFull`. The cleanup allowance is five seconds. Shutdown closes
 admission, wakes queued callers and waits for active jobs up to the supplied
 grace period. On timeout the active callbacks retain their own deadlines.
