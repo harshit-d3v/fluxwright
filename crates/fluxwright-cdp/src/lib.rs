@@ -5,6 +5,9 @@ mod connection;
 mod context;
 mod error;
 mod events;
+mod font_cache;
+#[doc(hidden)]
+pub use font_cache::LaunchCache;
 mod har;
 pub mod http_client;
 mod input;

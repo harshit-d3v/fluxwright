@@ -1,17 +1,15 @@
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
-#[cfg(windows)]
-use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(any(windows, test))]
+use std::io::{BufRead, BufReader, PipeReader, Read};
 use tokio::process::{Child, Command};
-#[cfg(windows)]
-use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::error::{Error, IgnoreDefaultArgs, LaunchOptions, Result};
@@ -357,7 +355,12 @@ fn has_extra_flag(extra_args: &[String], flag: &str) -> bool {
         .any(|a| a == flag || flag_name(a) == key)
 }
 
-pub(crate) fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> Vec<String> {
+#[cfg(test)]
+fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> Vec<String> {
+    launch_args(opts, user_data_dir, false)
+}
+
+fn launch_args(opts: &LaunchOptions, user_data_dir: &Path, pooled: bool) -> Vec<String> {
     let mut default_args = vec![
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
@@ -423,6 +426,34 @@ pub(crate) fn build_chrome_args(opts: &LaunchOptions, user_data_dir: &Path) -> V
             args.push("--disable-setuid-sandbox".to_string());
         }
     }
+    // A Linux headless pool creates isolated targets over the pipe. Racing
+    // Chrome's unused initial window against the first lease costs a renderer
+    // on every replacement. Keep explicit startup requests and direct CDP
+    // launches intact, and leave graphics and isolation settings unchanged.
+    let skip_window = cfg!(target_os = "linux")
+        && pooled
+        && args.iter().any(|arg| arg == "--headless=new")
+        && !opts.extra_args.iter().any(|arg| {
+            !arg.starts_with('-')
+                || matches!(
+                    flag_name(arg),
+                    "--app"
+                        | "--app-id"
+                        | "--new-window"
+                        | "--restore-last-session"
+                        | "--user-data-dir"
+                        | "--load-extension"
+                        | "--headless"
+                        | "--kiosk"
+                )
+        });
+    if opts.headless
+        && (opts.low_memory || skip_window)
+        && !has_extra_flag(&opts.extra_args, "--no-startup-window")
+        && !is_arg_ignored(&opts.ignore_default_args, "--no-startup-window")
+    {
+        args.push("--no-startup-window".into());
+    }
     if opts.low_memory && opts.headless {
         for flag in [
             "--disable-gpu",
@@ -462,6 +493,8 @@ pub struct Launched {
     pub pid: u32,
     pub transport: Transport,
     pub user_data_dir: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    pub socket_dir: Option<tempfile::TempDir>,
 }
 
 /// How the engine talks to a browser it launched.
@@ -480,7 +513,32 @@ pub enum Transport {
     },
 }
 
-pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
+#[cfg(target_os = "linux")]
+fn socket_fits(tmp: &Path) -> bool {
+    let socket = tmp.join("org.chromium.Chromium.XXXXXX/SingletonSocket");
+    tmp.is_absolute() && socket.as_os_str().len() < 108
+}
+
+#[cfg(target_os = "linux")]
+fn chromium_tmp(profile: &Path) -> std::io::Result<Option<tempfile::TempDir>> {
+    // Prefer the profile so crash sweeping covers scratch files too. If
+    // the Unix socket would overflow, try a shorter private sibling in the
+    // same caller-selected temp root. Never delete shared root entries.
+    if socket_fits(&profile.join("t")) {
+        return tempfile::Builder::new().prefix("t").rand_bytes(0).tempdir_in(profile).map(Some);
+    }
+    if let Some(parent) = profile.parent() {
+        if socket_fits(&parent.join("fw-XXXXXX")) {
+            return tempfile::Builder::new().prefix("fw-").rand_bytes(6).tempdir_in(parent).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+pub async fn launch_chrome(
+    opts: &LaunchOptions,
+    _cache: Option<&crate::LaunchCache>,
+) -> Result<Launched> {
     static SWEEP: std::sync::Once = std::sync::Once::new();
     SWEEP.call_once(|| {
         std::thread::spawn(sweep_stale_profiles);
@@ -494,20 +552,35 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
     let user_data_dir = tempfile::Builder::new()
         .prefix(&format!("fluxwright-{}-", std::process::id()))
         .tempdir()?;
-    let args = build_chrome_args(opts, user_data_dir.path());
+    let args = launch_args(opts, user_data_dir.path(), _cache.is_some());
 
     info!(executable = %exe.display(), "launching chromium");
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // Windows reads the DevTools URL from stderr; the pipe needs nothing from it.
-        .stderr(if cfg!(unix) {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
+        .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    let stderr = pipe_stderr(&mut cmd)?;
+    // Give our exit watcher a group to probe for lingering profile writers.
+    #[cfg(target_os = "linux")]
+    let socket_dir = chromium_tmp(user_data_dir.path())?;
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(cache) = _cache {
+            cache.configure(&mut cmd);
+        }
+        cmd.process_group(0);
+        // A killed Chrome leaves singleton sockets and component scratch
+        // files in TMPDIR. Keep them under our per-launch TempDir. Do not
+        // lengthen the path beyond Linux's 108-byte sockaddr_un.sun_path.
+        if let Some(tmp) = &socket_dir {
+            cmd.env("TMPDIR", tmp.path());
+        } else {
+            warn!("profile path too long for a private Chromium socket directory");
+        }
+    }
     // chrome-headless-shell.exe is a console program: without this it shares our console (and
     // dies at start with 0xc0000142 if that console is gone) or opens a window under a GUI
     // parent. chrome.exe is a GUI program, for which Windows ignores the flag.
@@ -560,6 +633,8 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
         Ok(Launched {
             child,
             pid,
+            #[cfg(target_os = "linux")]
+            socket_dir,
             transport: Transport::Pipe {
                 to_chrome,
                 from_chrome,
@@ -571,10 +646,12 @@ pub async fn launch_chrome(opts: &LaunchOptions) -> Result<Launched> {
     #[cfg(windows)]
     {
         let mut child = cmd.spawn().map_err(|e| Error::Launch(e.to_string()))?;
+        drop(cmd); // Release our copy of the pipe writer.
         tie_to_this_process(&child);
         let pid = child.id().ok_or_else(|| Error::Launch("no pid".into()))?;
         let ws_url = match wait_devtools_url(
             &mut child,
+            stderr,
             user_data_dir.path(),
             Duration::from_secs(20),
         )
@@ -680,7 +757,7 @@ pub fn sweep_stale_profiles() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn ws_url_from_line(line: &str) -> Option<String> {
     let line = line.trim();
     if let Some(rest) = line.strip_prefix("DevTools listening on ") {
@@ -697,7 +774,7 @@ fn ws_url_from_line(line: &str) -> Option<String> {
         .filter(|s| s.starts_with("ws://"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 async fn try_read_port_file(port_file: &Path) -> Result<Option<String>> {
     let text = match tokio::fs::read_to_string(port_file).await {
         Ok(t) => t,
@@ -717,19 +794,27 @@ async fn try_read_port_file(port_file: &Path) -> Result<Option<String>> {
     let Some(path) = lines.next() else {
         return Ok(None);
     };
+    let Ok(port) = port.trim().parse::<u16>() else {
+        return Ok(None);
+    };
     let path = path.trim();
-    if path.is_empty() {
+    if port == 0 || path.is_empty() || path.chars().any(char::is_whitespace) {
         return Ok(None);
     }
-    let url = if path.starts_with("ws://") {
+    let url = if let Some(rest) = path.strip_prefix("ws://") {
+        if !rest.split_once('/').is_some_and(|(host, id)| !host.is_empty() && !id.is_empty()) {
+            return Ok(None);
+        }
         path.to_string()
-    } else {
+    } else if path.strip_prefix("/devtools/browser/").is_some_and(|id| !id.is_empty()) {
         format!("ws://127.0.0.1:{port}{path}")
+    } else {
+        return Ok(None);
     };
     Ok(Some(url))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn push_tail(tail: &mut std::collections::VecDeque<String>, line: String) {
     if tail.len() == 16 {
         tail.pop_front();
@@ -737,36 +822,92 @@ fn push_tail(tail: &mut std::collections::VecDeque<String>, line: String) {
     tail.push_back(line);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn pipe_stderr(cmd: &mut Command) -> std::io::Result<PipeReader> {
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stderr(writer);
+    Ok(reader)
+}
+
+#[cfg(any(windows, test))]
 async fn wait_devtools_url(
     child: &mut Child,
+    stderr: PipeReader,
     user_data_dir: &Path,
     timeout: Duration,
 ) -> Result<String> {
     let port_file = user_data_dir.join("DevToolsActivePort");
+    // A busy filesystem can hold an in-flight read while the browser
+    // announces its endpoint on stderr. Never serialize the two sources.
+    let probe = async {
+        loop {
+            if let Some(url) = try_read_port_file(&port_file).await? {
+                return Ok(url);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    discover_endpoint(child, stderr, timeout, probe).await
+}
+
+#[cfg(any(windows, test))]
+async fn discover_endpoint(
+    child: &mut Child,
+    stderr: PipeReader,
+    timeout: Duration,
+    probe: impl std::future::Future<Output = Result<String>>,
+) -> Result<String> {
+    tokio::pin!(probe);
     enum StderrMsg {
         Url(String),
         Line(String),
     }
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StderrMsg>();
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(url) = ws_url_from_line(&line) {
-                    let _ = tx.send(StderrMsg::Url(url));
-                } else if !line.trim().is_empty() {
-                    let _ = tx.send(StderrMsg::Line(line));
+    // Windows Tokio child pipes run blocking reads on the runtime. An
+    // inherited writer can otherwise hold runtime shutdown until EOF.
+    // Keep draining after discovery so Chrome never blocks on a full pipe.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<StderrMsg>(32);
+    std::thread::Builder::new()
+        .name("chrome-stderr".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while !tx.is_closed() {
+                line.clear();
+                match reader.by_ref().take(8192).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line);
+                let msg = if let Some(url) = ws_url_from_line(&text) {
+                    StderrMsg::Url(url)
+                } else if !text.trim().is_empty() {
+                    StderrMsg::Line(text.trim_end().to_owned())
+                } else {
+                    continue;
+                };
+                if tx.blocking_send(msg).is_err() {
+                    break;
                 }
             }
-        });
-    }
+            drop(tx);
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        })?;
     let mut stderr_tail = std::collections::VecDeque::with_capacity(16);
     let mut stderr_open = true;
     let start = tokio::time::Instant::now();
+    // Continue checking process status even if both sources are silent.
+    let period = Duration::from_millis(30);
+    let mut poll = tokio::time::interval_at(start + period, period);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if let Some(status) = child.try_wait()? {
-            while let Ok(msg) = rx.try_recv() {
+            // Allow the reader to deliver the final diagnostic. Another
+            // process may keep a writer open, so never wait for EOF alone.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
+                    break;
+                };
                 match msg {
                     StderrMsg::Url(url) => push_tail(&mut stderr_tail, url),
                     StderrMsg::Line(line) => push_tail(&mut stderr_tail, line),
@@ -786,16 +927,16 @@ async fn wait_devtools_url(
         }
         tokio::select! {
             biased;
+            _ = tokio::time::sleep_until(start + timeout) => {
+                return Err(Error::Launch("timed out waiting for DevToolsActivePort".into()));
+            }
+            endpoint = &mut probe => return endpoint,
+            _ = poll.tick() => {}
             msg = rx.recv(), if stderr_open => match msg {
                 Some(StderrMsg::Url(url)) => return Ok(url),
                 Some(StderrMsg::Line(line)) => push_tail(&mut stderr_tail, line),
                 None => stderr_open = false,
             },
-            _ = sleep(Duration::from_millis(30)) => {
-                if let Some(url) = try_read_port_file(&port_file).await? {
-                    return Ok(url);
-                }
-            }
         }
     }
 }
@@ -803,6 +944,25 @@ async fn wait_devtools_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_tmp_respects_socket_path_limit() {
+        assert!(socket_fits(Path::new("/tmp/p")));
+        assert!(!socket_fits(Path::new("relative")));
+        assert!(!socket_fits(Path::new(&format!("/{}", "é".repeat(32)))));
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let profile = root.path().join("x".repeat(64));
+        std::fs::create_dir(&profile).unwrap();
+        let tmp = chromium_tmp(&profile).unwrap().unwrap();
+        let path = tmp.path().to_owned();
+        assert_eq!(path.parent(), Some(root.path()));
+        assert!(socket_fits(&path));
+        std::fs::write(path.join("leftover"), b"test").unwrap();
+        drop(tmp);
+        assert!(!path.exists());
+        assert!(profile.exists());
+    }
 
     #[test]
     fn newest_headless_shell_wins() {
@@ -936,12 +1096,59 @@ mod tests {
             .any(|a| a == "--user-data-dir=/custom/profile"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_pool_skips_only_the_unused_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flag = "--no-startup-window";
+        let mut opts = LaunchOptions::default();
+        let direct = build_chrome_args(&opts, tmp.path());
+        let mut pooled = launch_args(&opts, tmp.path(), true);
+        assert_eq!(pooled.iter().filter(|s| *s == flag).count(), 1);
+        pooled.retain(|s| s != flag);
+        assert_eq!(pooled, direct);
+        let count = |o: &LaunchOptions| {
+            launch_args(o, tmp.path(), true)
+                .iter()
+                .filter(|s| *s == flag)
+                .count()
+        };
+        opts.headless = false;
+        assert_eq!(count(&opts), 0);
+        opts.headless = true;
+        for override_arg in [
+            "about:blank",
+            "--app=about:blank",
+            "--new-window",
+            "--restore-last-session",
+            "--headless=old",
+            "--kiosk",
+            "--user-data-dir=/custom",
+        ] {
+            opts.extra_args = vec![override_arg.into()];
+            assert_eq!(count(&opts), 0);
+        }
+        opts.extra_args = vec![flag.into()];
+        assert_eq!(count(&opts), 1);
+        opts.extra_args.clear();
+        opts.low_memory = true;
+        assert_eq!(count(&opts), 1);
+        opts.low_memory = false;
+        for ignored in [flag, "--headless"] {
+            opts.ignore_default_args = IgnoreDefaultArgs::Some(vec![ignored.into()]);
+            assert_eq!(count(&opts), 0);
+        }
+        opts.ignore_default_args = IgnoreDefaultArgs::All;
+        assert_eq!(count(&opts), 0);
+    }
+
     #[test]
     fn build_chrome_args_low_memory_opt_in_leaves_defaults_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
         let def_opts = LaunchOptions::default();
         assert!(!def_opts.low_memory);
         let def = build_chrome_args(&def_opts, tmp.path());
+        assert!(!def.iter().any(|a| a == "--no-startup-window"));
         assert!(!def.iter().any(|a| a == "--disable-gpu"));
         assert!(!def.iter().any(|a| a == "--disable-software-rasterizer"));
         assert!(!def.iter().any(|a| a.starts_with("--js-flags=")));
@@ -954,6 +1161,7 @@ mod tests {
             },
             tmp.path(),
         );
+        assert!(low.iter().any(|a| a == "--no-startup-window"));
         assert!(low.iter().any(|a| a == "--disable-gpu"));
         assert!(low.iter().any(|a| a == "--disable-software-rasterizer"));
         assert!(low
@@ -969,6 +1177,7 @@ mod tests {
             },
             tmp.path(),
         );
+        assert!(!headed.iter().any(|a| a == "--no-startup-window"));
         assert!(!headed.iter().any(|a| a == "--disable-gpu"));
         assert!(!headed.iter().any(|a| a == "--disable-software-rasterizer"));
         assert!(!headed.iter().any(|a| a.starts_with("--js-flags=")));
@@ -984,6 +1193,7 @@ mod tests {
                 ],
                 ignore_default_args: IgnoreDefaultArgs::Some(vec![
                     "--disable-software-rasterizer".into(),
+                    "--no-startup-window".into(),
                 ]),
                 ..Default::default()
             },
@@ -993,6 +1203,7 @@ mod tests {
             overridden.iter().filter(|a| *a == "--disable-gpu").count(),
             1
         );
+        assert!(!overridden.iter().any(|a| a == "--no-startup-window"));
         assert!(!overridden
             .iter()
             .any(|a| a == "--disable-software-rasterizer"));
@@ -1016,6 +1227,7 @@ mod tests {
             },
             tmp.path(),
         );
+        assert!(!all_ignored.iter().any(|a| a == "--no-startup-window"));
         assert!(!all_ignored.iter().any(|a| a == "--disable-gpu"));
         assert!(!all_ignored
             .iter()
@@ -1023,7 +1235,6 @@ mod tests {
         assert!(!all_ignored.iter().any(|a| a.starts_with("--js-flags=")));
     }
 
-    #[cfg(windows)]
     #[test]
     fn ws_url_from_line_parses_banner_and_inline_urls() {
         assert_eq!(
@@ -1037,7 +1248,6 @@ mod tests {
         assert_eq!(ws_url_from_line("nothing to see here"), None);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn try_read_port_file_parses_formats_and_incomplete_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -1046,6 +1256,17 @@ mod tests {
 
         tokio::fs::write(&port_file, "9222\n").await.unwrap();
         assert_eq!(try_read_port_file(&port_file).await.unwrap(), None);
+
+        for partial in [
+            "0\n/devtools/browser/id",
+            "65536\n/devtools/browser/id",
+            "9222\n/devtools/brow",
+            "9222\n/devtools/browser/",
+            "9222\nws://",
+        ] {
+            tokio::fs::write(&port_file, partial).await.unwrap();
+            assert_eq!(try_read_port_file(&port_file).await.unwrap(), None);
+        }
 
         tokio::fs::write(&port_file, "9222\n/devtools/browser/id1\n")
             .await
@@ -1064,17 +1285,119 @@ mod tests {
         );
     }
 
+    // Exercise the Windows discovery loop on every host, even where real
+    // Chromium uses the pipe transport. Re-enter just this test as a child.
+    #[tokio::test]
+    async fn noisy_stderr_does_not_starve_devtools_port_file() {
+        const CHILD: &str = "FLUXWRIGHT_TEST_NOISY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::fs::write("DevToolsActivePort", "9222\n/devtools/browser/test\n").unwrap();
+            for _ in 0..3000 {
+                eprintln!("browser startup progress");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        let stderr = pipe_stderr(&mut cmd).unwrap();
+        let mut child = cmd
+            .args([
+                "--exact",
+                "launch::tests::noisy_stderr_does_not_starve_devtools_port_file",
+                "--nocapture",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        drop(cmd);
+        let result = wait_devtools_url(&mut child, stderr, dir.path(), Duration::from_secs(3)).await;
+        let _ = child.kill().await;
+        assert_eq!(result.unwrap(), "ws://127.0.0.1:9222/devtools/browser/test");
+    }
+
+    #[tokio::test]
+    async fn stalled_port_read_does_not_block_banner_or_deadline() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "launch::tests::noisy_stderr_does_not_starve_devtools_port_file"])
+            .env("FLUXWRIGHT_TEST_NOISY_CHILD", "1")
+            .current_dir(dir.path())
+            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writeln!(writer, "DevTools listening on ws://127.0.0.1:9222/browser").unwrap();
+        let result = discover_endpoint(&mut child, reader, Duration::from_secs(2), std::future::pending()).await;
+        assert_eq!(result.unwrap(), "ws://127.0.0.1:9222/browser");
+        drop(writer);
+        let (silent, _open) = std::io::pipe().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2),
+            discover_endpoint(&mut child, silent, Duration::from_millis(100), std::future::pending())
+        ).await.expect("discovery exceeded outer bound");
+        let _ = child.kill().await;
+        assert!(matches!(result, Err(Error::Launch(s)) if s.contains("timed out")));
+    }
+
+    #[test]
+    fn discovery_runtime_can_exit_with_open_stderr_writer() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let task = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "launch::tests::noisy_stderr_does_not_starve_devtools_port_file"])
+                    .env("FLUXWRIGHT_TEST_NOISY_CHILD", "1")
+                    .current_dir(dir.path())
+                    .stderr(Stdio::null())
+                    .stdout(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let empty = tempfile::tempdir().unwrap();
+                let url = wait_devtools_url(&mut child, reader, empty.path(), Duration::from_secs(3))
+                    .await
+                    .unwrap();
+                assert_eq!(url, "ws://127.0.0.1:9222/browser");
+                let _ = child.kill().await;
+            });
+            drop(runtime);
+            tx.send(()).unwrap();
+        });
+        writeln!(writer, "DevTools listening on ws://127.0.0.1:9222/browser").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The writer outlives the runtime, and still has a draining reader.
+        writer.write_all(&[b'x'; 128 * 1024]).unwrap();
+        drop(writer);
+        task.join().unwrap();
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn wait_devtools_url_fails_fast_when_child_exits() {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = Command::new("cmd")
+        let mut cmd = Command::new("cmd");
+        let stderr = pipe_stderr(&mut cmd).unwrap();
+        let mut child = cmd
             .args(["/C", "echo mock crash 1>&2 & exit /B 7"])
-            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let started = std::time::Instant::now();
-        let err = wait_devtools_url(&mut child, dir.path(), Duration::from_secs(10))
+        drop(cmd);
+        let err = wait_devtools_url(&mut child, stderr, dir.path(), Duration::from_secs(10))
             .await
             .unwrap_err();
         assert!(

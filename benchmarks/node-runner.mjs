@@ -217,107 +217,90 @@ async function withCrawlee() {
   // Keep stdout clean for single-line JSON output and avoid writing ./storage on disk.
   process.env.CRAWLEE_PERSIST_STORAGE = "0";
   process.env.CRAWLEE_LOG_LEVEL = "OFF";
-  const { PlaywrightCrawler, Configuration, log } = await import("crawlee");
+  const { PlaywrightCrawler, Configuration, playwrightBrowserPool, log } = await import("crawlee");
   log.setLevel(log.LEVELS.OFF);
-
-  let succeeded = 0;
-  let fail = 0;
-  const lat = [];
-  const config = new Configuration({ persistStorage: false });
-
-  const crawler = new PlaywrightCrawler(
-    {
-      minConcurrency: concurrency,
-      maxConcurrency: concurrency,
-      maxRequestRetries: 2,
-      navigationTimeoutSecs: 15,
-      requestHandlerTimeoutSecs: 20,
-      useSessionPool: false,
-      keepAlive: false,
-      browserPoolOptions: {
-        useFingerprints: false,
-        maxOpenPagesPerBrowser: nCtx,
-        retireBrowserAfterPageCount: 10_000,
-      },
-      launchContext: {
-        useIncognitoPages: true,
-        launchOptions: {
-          executablePath: chrome,
-          headless: true,
-        },
-      },
-      autoscaledPoolOptions: {
-        desiredConcurrency: concurrency,
-        minConcurrency: concurrency,
-        maxConcurrency: concurrency,
-        systemStatusOptions: {
-          maxMemoryOverloadedRatio: 1,
-          maxCpuOverloadedRatio: 1,
-          maxEventLoopOverloadedRatio: 1,
-        },
-      },
-      preNavigationHooks: [
-        async ({ blockRequests }, gotoOptions) => {
-          gotoOptions.waitUntil = "load";
-          if (isScraping) await blockRequests();
-        },
-      ],
-      requestHandler: async ({ page }) => {
-        if (isPdf) await assertPdf(page);
-        else await page.title();
-        succeeded++;
-      },
-      failedRequestHandler: async () => {
-        fail++;
-      },
+  const configuration = new Configuration({ persistStorage: false });
+  const browserPool = playwrightBrowserPool({
+    configuration,
+    useFingerprints: false,
+    maxOpenPagesPerBrowser: nCtx,
+    maxOpenBrowsers: nBrowsers,
+    retireBrowserAfterPageCount: 10_000,
+    launchContext: {
+      useIncognitoPages: true,
+      launchOptions: { executablePath: chrome, headless: true },
     },
-    config,
-  );
+  });
+  const pageIds = new WeakMap();
+  const crawler = new PlaywrightCrawler({
+    browserPool,
+    configuration,
+    minConcurrency: concurrency,
+    maxConcurrency: concurrency,
+    maxRequestRetries: 2,
+    navigationTimeoutSecs: 15,
+    requestHandlerTimeoutSecs: 20,
+    saveResponseCookies: false,
+    preNavigationHooks: [
+      async ({ blockRequests, gotoOptions, request, page }) => {
+        pageIds.set(page, request.id || request.uniqueKey);
+        gotoOptions.waitUntil = "load";
+        if (isScraping) await blockRequests();
+      },
+    ],
+    requestHandler: async ({ page }) => {
+      if (isPdf) await assertPdf(page);
+      else await page.title();
+    },
+  });
 
-  // Measure each job from worker pickup before browserPool.newPage() through retries and _cleanupContext().
+  // Crawlee 4 records pickup before page creation. Preserve the first pickup
+  // across retries, then include deferred page cleanup in the final latency.
   const firstStart = new Map();
-  const finished = new Set();
-  const origStart = crawler.stats.startJob.bind(crawler.stats);
-  const origFinish = crawler.stats.finishJob.bind(crawler.stats);
-  const origFail = crawler.stats.failJob.bind(crawler.stats);
-  const origCleanup = crawler._cleanupContext.bind(crawler);
-  crawler.stats.startJob = (id, ...rest) => {
+  const completed = new Map();
+  const stats = crawler.statistics;
+  const start = stats.recordRequestStart.bind(stats);
+  stats.recordRequestStart = (id, ...rest) => {
     if (!firstStart.has(id)) firstStart.set(id, Date.now());
-    return origStart(id, ...rest);
+    return start(id, ...rest);
   };
-  crawler.stats.finishJob = (id, ...rest) => {
-    finished.add(id);
-    return origFinish(id, ...rest);
-  };
-  crawler.stats.failJob = (id, ...rest) => {
-    finished.add(id);
-    return origFail(id, ...rest);
-  };
-  crawler._cleanupContext = async (ctx) => {
+  for (const method of ["recordRequestSuccess", "recordRequestFailure"]) {
+    const original = stats[method].bind(stats);
+    stats[method] = (id, ...rest) => {
+      const result = original(id, ...rest);
+      completed.set(id, { end: Date.now(), failed: method === "recordRequestFailure" });
+      return result;
+    };
+  }
+  const close = browserPool.closePage.bind(browserPool);
+  browserPool.closePage = async (page, ...rest) => {
     try {
-      return await origCleanup(ctx);
+      return await close(page, ...rest);
     } finally {
-      const id = ctx?.request?.id || ctx?.request?.uniqueKey;
-      if (id && finished.delete(id)) {
-        const t = firstStart.get(id);
-        if (t !== undefined) {
-          firstStart.delete(id);
-          lat.push(Date.now() - t);
-        }
-      }
+      const entry = completed.get(pageIds.get(page));
+      if (entry) entry.end = Date.now();
     }
   };
-
-  const requests = Array.from({ length: jobs }, (_, i) => ({
-    url,
-    uniqueKey: `job-${i}`,
-  }));
-
+  const requests = Array.from({ length: jobs }, (_, i) => ({ url, uniqueKey: `job-${i}` }));
   const t0 = Date.now();
-  await withTimeout(crawler.run(requests), Math.max(30_000, budgetMs - 15_000), "crawlee");
-  const duration_ms = Date.now() - t0;
-  await crawler.teardown().catch(() => {});
-  fail += Math.max(0, jobs - succeeded - fail);
+  let duration_ms;
+  try {
+    await withTimeout(crawler.run(requests), Math.max(30_000, budgetMs - 15_000), "crawlee");
+    duration_ms = Date.now() - t0;
+  } finally {
+    // Injected pools are owned by the caller in Crawlee 4.
+    await browserPool.destroy();
+  }
+  if (completed.size !== jobs || firstStart.size !== jobs) {
+    throw new Error(`Crawlee accounted for ${completed.size} of ${jobs} jobs`);
+  }
+  const lat = [];
+  let fail = 0;
+  for (const [id, { end, failed }] of completed) {
+    if (!firstStart.has(id)) throw new Error("Crawlee completion without pickup");
+    lat.push(end - firstStart.get(id));
+    if (failed) fail++;
+  }
   record(latencyMetrics(lat, fail, duration_ms));
 }
 

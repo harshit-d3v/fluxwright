@@ -120,9 +120,17 @@ def test_homepage(page: Page) -> None:
 - **Adaptive fleet control:** AIMD concurrency scaling under memory pressure or failures (`--adaptive-concurrency`), named persistent profiles (`--profiles-dir`), rotating proxy sessions with exponential cooldown (`--proxy`), pooled CDP WebSocket gateway (`GET /cdp`), signed job webhooks, OTLP/HTTP JSON traces (`--otlp-endpoint`), and live `/dashboard` screencasts with embeddable Live View URLs and Human-in-the-Loop controls.
 - **For AI agents:** a 26-tool MCP server (`fluxwright-mcp`, via Claude Plugin / `npx -y fluxwright-mcp`, stdio, `--headless`, `--cdp-endpoint`, or Streamable HTTP `--http <ADDR>` with bearer auth and isolated per-session contexts), `@eN` accessibility tree snapshots (`snapshot` with `{ diff: true }`), Set-of-Marks annotated screenshots (`screenshot({ annotate: true })`), Playwright-parity actions (`click` options, `upload`, `drag`, `resize`, `handle_dialog`), and clean Markdown extraction (`markdown`) let Claude, Codex or Cursor drive the fleet.
 
+## Stock Firefox in Rust
+
+The opt-in Rust `firefox` and `page-backend` APIs are **experimental** and may change. Use
+`fluxwright::firefox::FirefoxEngine` for bounded jobs with fresh BiDi user
+contexts or `BrowserEngine::run_isolated` for a separate process and profile.
+See [Firefox setup and API coverage](docs/FIREFOX.md). This feature requires
+the updated source packages and is absent from the published 0.16.3 packages.
+
 ## When to use Playwright instead
 
-- **Firefox or Safari (WebKit):** Fluxwright drives Chromium only.
+- **Playwright WebKit, or Firefox in Node and Python.** Fluxwright’s Firefox backend currently targets Rust.
 - **Interactive GUI codegen or a hosted Trace Viewer UI:** Fluxwright includes `expect()`, `.zip` tracing (inspect with Playwright Trace Viewer), video recording, visual regression, `fluxwright/test`, and a `pytest` plugin, but has no interactive GUI recorder yet.
 - **Java or .NET:** Fluxwright has Node, Python and Rust.
 

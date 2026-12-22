@@ -112,6 +112,12 @@ jobs:
       - name: Test
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace -- --test-threads=1
+      - name: Experimental Rust browser contracts
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          python3 -m unittest discover -s tests/browser-recovery -p "test_*.py"
+          cargo test --locked -p fluxwright-core --features page-backend --lib -- --test-threads=1
+          cargo test --locked -p fluxwright --features firefox,page-backend --lib
 
   # The CLI, MCP and HTTP server crates on Windows and macOS (the rust job above covers Linux);
   # the bindings jobs never build them. Each package is its own step and runs even when an
@@ -251,6 +257,12 @@ jobs:
           bin=.venv/bin; [ -d .venv/Scripts ] && bin=.venv/Scripts
           uv pip install --python .venv maturin pytest
           VIRTUAL_ENV="$PWD/.venv" "$bin/maturin" develop
+          if [ "$RUNNER_OS" = macOS ]; then
+            export FLUXWRIGHT_TRACE_STARTUP=1
+            for round in 1 2 3 4 5; do
+              "$bin/python" -m pytest -q -s tests/test_smoke.py::test_launch_prewarm_and_resource_presets
+            done
+          fi
           "$bin/python" -m pytest -q tests
 
   # The image builds, and `fluxwright serve` in it runs a job end to end (against a loopback

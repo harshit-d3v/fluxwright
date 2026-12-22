@@ -45,3 +45,8 @@ pub use visual::{
     compare_images, decode_png, encode_png, Animations, RgbaImage, ToHaveScreenshotOptions,
     VisualDiff,
 };
+
+#[cfg(feature = "page-backend")]
+mod page_backend;
+#[cfg(feature = "page-backend")]
+pub use page_backend::{DocumentBackend, IsolatedError, IsolatedPage, PageBackend};

@@ -168,6 +168,8 @@ name = "benchmark-server"
 version = "0.16.3"
 dependencies = [
  "axum",
+ "libc",
+ "tempfile",
  "tokio",
 ]
 
@@ -563,10 +565,16 @@ dependencies = [
  "benchmark-server",
  "fluxwright-cdp",
  "fluxwright-core",
+ "futures-util",
+ "libc",
  "serde_json",
  "sysinfo",
+ "tempfile",
+ "thiserror",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing-subscriber",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -580,7 +588,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -616,8 +627,10 @@ dependencies = [
  "flate2",
  "fluxwright",
  "fluxwright-server",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -634,6 +647,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -678,6 +692,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1451,9 +1466,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1976,9 +1991,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
