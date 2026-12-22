@@ -216,7 +216,7 @@ failed job returns **409**.
   },
   "steps": [
     { "action": "goto", "url": "https://example.com", "wait_until": "load" },
-    { "action": "text_content", "selector": "h1" },
+    { "action": "title" },
     { "action": "evaluate", "expression": "location.hostname" }
   ]
 }

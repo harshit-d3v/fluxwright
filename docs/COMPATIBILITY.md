@@ -34,7 +34,7 @@ node tests/parity/playwright-parity.mjs
 | `context.addInitScript()` / `exposeFunction()` | Supported | Supported | Supported | Applies to main frames and popups in the context. |
 | `context.newCDPSession(pageOrFrame)` | Supported | Supported | Supported | Raw CDP `send`, `on`, `once`, `off`, `detach` (pass `--site-per-process` when attaching OOPIFs on `chrome-headless-shell`). |
 | `context.request` (`APIRequestContext`) | Supported | Supported | Supported | `fetch`, `get`, `post`, `put`, `patch`, `delete`, `head`, `storageState`, `dispose`. |
-| `firefox` / `webkit` | Unsupported | Unsupported | Unsupported | Chromium over CDP only. |
+| `firefox` / `webkit` | Unsupported | Unsupported | Experimental (`firefox` only) | Rust has an opt-in `firefox` Cargo feature with its own, smaller API; see [FIREFOX.md](FIREFOX.md). |
 
 ---
 

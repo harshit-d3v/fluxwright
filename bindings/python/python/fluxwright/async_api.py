@@ -8,7 +8,7 @@
             browser = await p.chromium.launch(max_browsers=4)
             page = await browser.new_page()
             await page.goto("https://example.com")
-            print(await page.get_by_role("heading").text_content())
+            print(await page.title())
             await browser.close()
 
     asyncio.run(main())

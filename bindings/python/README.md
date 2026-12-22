@@ -27,7 +27,7 @@ async def main():
         browser = await p.chromium.launch(max_browsers=4)
         page = await browser.new_page()
         await page.goto("https://example.com")
-        print(await page.get_by_role("heading").text_content())  # "Example Domain"
+        print(await page.title())  # "Example Domain"
         print(await page.evaluate("() => location.hostname"))
         png = await page.screenshot(full_page=True)  # bytes
         await page.close()
@@ -123,7 +123,7 @@ from fluxwright.sync_api import Page, expect
 def test_homepage(page: Page) -> None:
     page.goto("https://example.com")
     expect(page).to_have_title("Example Domain")
-    expect(page.get_by_role("heading")).to_have_text("Example Domain")
+    expect(page.get_by_text("documentation examples")).to_be_visible()
     expect(page).to_have_screenshot("home.png")  # --fluxwright-update-snapshots to update
 ```
 
@@ -140,7 +140,7 @@ with sync_playwright() as p:
     context.tracing.start(screenshots=True, snapshots=True)
     page = context.new_page()
     page.goto("https://example.com")
-    expect(page.get_by_role("heading")).to_be_visible()
+    expect(page.get_by_text("documentation examples")).to_be_visible()
     context.tracing.stop(path="trace.zip")  # open with: npx playwright show-trace trace.zip
     video = page.video
     context.close()  # finalizes the video file

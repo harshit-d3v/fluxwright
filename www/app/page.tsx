@@ -179,7 +179,7 @@ test.use({ trace: "retain-on-failure", video: "retain-on-failure" });
 test("homepage renders", async ({ page }) => {
   await page.goto("https://example.com");
   await expect(page).toHaveTitle(/Example/);
-  await expect(page.getByRole("heading")).toHaveText("Example Domain");
+  await expect(page.getByText("documentation examples")).toBeVisible();
   await expect.poll(() => page.title()).toContain("Example");
   await expect(page).toHaveScreenshot("home.png");
 });
@@ -553,7 +553,7 @@ docker run --rm \\
               <div className="scope-card">
                 <h3>What it does not do</h3>
                 <ul>
-                  <li>Firefox or WebKit. Fluxwright is HTTP fast-path + Chromium CDP only.</li>
+                  <li>WebKit, or Firefox in Node and Python. Rust has an experimental, opt-in Firefox backend.</li>
                   <li>
                     Interactive GUI codegen. Traces are Playwright-compatible <code>.zip</code> files you
                     open with <code>fluxwright show-trace</code> or Playwright Trace Viewer.

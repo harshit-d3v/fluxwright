@@ -5,7 +5,7 @@ Fluxwright implements Playwright's Chromium page API on top of an in-process Rus
 ## Decision Check: When to Stay on Playwright or Selenium
 
 Stay on **Playwright** or **Selenium** if your workload strictly depends on:
-- **Firefox or Safari (WebKit) browser testing** (Fluxwright is Chromium-only via CDP).
+- **Firefox or Safari (WebKit) browser testing** (Fluxwright's Node and Python packages are Chromium-only; Rust has an experimental, opt-in [Firefox backend](FIREFOX.md)).
 - **Java, C#, or Ruby in-process SDKs** (Fluxwright provides Rust, Node.js, Python, HTTP `/v1`, CDP WebSockets, and MCP).
 - **Cloud mobile / real-device farms** (Appium / BrowserStack / Sauce Labs grids).
 - **Playwright interactive GUI Codegen** (Fluxwright writes Playwright Trace Viewer-compatible `.zip` traces via `context.tracing`, without shipping its own desktop recorder GUI).
@@ -26,7 +26,7 @@ Single-page scripts usually need only an import change plus optional `maxBrowser
 + const browser = await chromium.launch({ maxBrowsers: 4, memoryCeilingMb: 4096 });
   const page = await browser.newPage(); // isolated incognito context on a pooled Chrome
   await page.goto("https://example.com");
-  const title = await page.getByRole("heading").textContent();
+  const title = await page.title();
   await page.close();
   await browser.close();
 ```
@@ -37,9 +37,9 @@ Single-page scripts usually need only an import change plus optional `maxBrowser
 - import { test, expect } from "@playwright/test";
 + import { test, expect } from "fluxwright/test";
 
-  test("renders heading", async ({ page }) => {
+  test("renders homepage", async ({ page }) => {
     await page.goto("https://example.com");
-    await expect(page.getByRole("heading")).toHaveText("Example Domain");
+    await expect(page.getByText("documentation examples")).toBeVisible();
     await expect(page).toHaveScreenshot("home.png");
   });
 ```

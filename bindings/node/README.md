@@ -28,7 +28,7 @@ import { chromium } from "fluxwright";
 const browser = await chromium.launch({ maxBrowsers: 4 });
 const page = await browser.newPage();
 await page.goto("https://example.com");
-console.log(await page.getByRole("heading").textContent()); // "Example Domain"
+console.log(await page.title()); // "Example Domain"
 console.log(await page.evaluate(() => location.hostname));
 const png = await page.screenshot({ fullPage: true }); // Buffer
 await page.close();
@@ -98,7 +98,7 @@ await context.tracing.start({ screenshots: true, snapshots: true });
 const page = await context.newPage();
 await page.goto("https://example.com");
 await expect(page).toHaveTitle(/Example/);
-await expect(page.getByRole("heading")).toHaveText("Example Domain");
+await expect(page.getByText("documentation examples")).toBeVisible();
 await expect(page).toHaveScreenshot("home.png"); // FLUXWRIGHT_UPDATE_SNAPSHOTS=1 to update baselines
 
 await context.tracing.stop({ path: "trace.zip" }); // open with: npx playwright show-trace trace.zip
@@ -117,7 +117,7 @@ test.use({ trace: "retain-on-failure", video: "retain-on-failure", screenshot: "
 
 test("homepage renders", async ({ page }) => {
   await page.goto("https://example.com");
-  await expect(page.getByRole("heading")).toHaveText("Example Domain");
+  await expect(page.getByText("documentation examples")).toBeVisible();
 });
 ```
 

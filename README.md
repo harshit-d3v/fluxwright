@@ -20,7 +20,7 @@ import { chromium } from "fluxwright";
 const browser = await chromium.launch({ maxBrowsers: 4 });
 const page = await browser.newPage(); // a fresh context on a pooled Chrome
 await page.goto("https://example.com");
-console.log(await page.getByRole("heading").textContent()); // "Example Domain"
+console.log(await page.title()); // "Example Domain"
 console.log(await page.evaluate(() => location.hostname));
 await page.close(); // the context is destroyed and the slot is free again
 await browser.close();
@@ -47,7 +47,7 @@ async def main():
         browser = await p.chromium.launch(max_browsers=4)
         page = await browser.new_page()
         await page.goto("https://example.com")
-        print(await page.get_by_role("heading").text_content())  # "Example Domain"
+        print(await page.title())  # "Example Domain"
         await browser.close()
 
 asyncio.run(main())
@@ -94,7 +94,7 @@ test.use({ trace: "retain-on-failure", video: "retain-on-failure" });
 test("homepage renders", async ({ page }) => {
   await page.goto("https://example.com");
   await expect(page).toHaveTitle(/Example/);
-  await expect(page.getByRole("heading")).toHaveText("Example Domain");
+  await expect(page.getByText("documentation examples")).toBeVisible();
   await expect(page).toHaveScreenshot("home.png");
 });
 ```
@@ -106,7 +106,7 @@ from fluxwright.sync_api import Page, expect
 def test_homepage(page: Page) -> None:
     page.goto("https://example.com")
     expect(page).to_have_title("Example Domain")
-    expect(page.get_by_role("heading")).to_have_text("Example Domain")
+    expect(page.get_by_text("documentation examples")).to_be_visible()
 ```
 
 ## What the fleet does
@@ -125,8 +125,8 @@ def test_homepage(page: Page) -> None:
 The opt-in Rust `firefox` and `page-backend` APIs are **experimental** and may change. Use
 `fluxwright::firefox::FirefoxEngine` for bounded jobs with fresh BiDi user
 contexts or `BrowserEngine::run_isolated` for a separate process and profile.
-See [Firefox setup and API coverage](docs/FIREFOX.md). This feature requires
-the updated source packages and is absent from the published 0.16.3 packages.
+See [Firefox setup and API coverage](docs/FIREFOX.md). It needs version
+0.17.0 or later and is off by default.
 
 ## When to use Playwright instead
 
@@ -205,7 +205,7 @@ Reproduce on Linux/macOS/Windows with `cargo run --release -p fluxwright-benchma
 
 ```toml
 [dependencies]
-fluxwright = "0.16"
+fluxwright = "0.17"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
