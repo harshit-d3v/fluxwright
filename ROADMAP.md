@@ -74,6 +74,6 @@ Experimental cluster mode (`fluxwright coordinate` + `fluxwright serve --join <u
 
 ## Not planned
 
-- **Firefox and WebKit:** the fleet features are built on Chrome's DevTools Protocol. We may revisit this through WebDriver BiDi if people ask.
+- **WebKit, and Firefox in Node and Python:** the fleet features are built on Chrome's DevTools Protocol. Rust has an experimental Firefox backend over WebDriver BiDi ([docs/FIREFOX.md](docs/FIREFOX.md)).
 - **Interactive GUI codegen or a custom Trace Viewer UI:** Fluxwright ships `expect()`, `.zip` tracing (inspect with Playwright Trace Viewer), video recording, visual regression, `fluxwright/test`, and a `pytest` plugin; a standalone GUI recorder or viewer UI is out of scope.
 - **Anti-bot evasion.**

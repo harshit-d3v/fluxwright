@@ -1,4 +1,4 @@
-# Fluxwright (`v0.16.3`)
+# Fluxwright (`v0.17.0`)
 
 > Apache-2.0 3-tier hybrid browser fleet engine for Rust, Node.js/TypeScript, Python, HTTP/CDP, and MCP. Designed to run hundreds of isolated Chromium jobs, AI agent workflows, web scrapers, and parallel E2E tests on your own machines.
 
@@ -18,7 +18,7 @@ Repository: https://github.com/harshit-d3v/fluxwright
 
 ## Honest Boundaries
 
-- **Chromium / HTTP only:** no Firefox or WebKit (Safari) engines. Use Playwright or Selenium if Firefox/Safari testing or Java/C#/Ruby bindings are required.
+- **Chromium first:** no WebKit (Safari). Firefox is experimental, opt-in and Rust only (Cargo feature `firefox`, since v0.17.0). Use Playwright or Selenium if Firefox/Safari testing or Java/C#/Ruby bindings are required.
 - **No GUI codegen or hosted Trace Viewer UI:** writes standard Playwright-compatible `.zip` traces viewed locally with `fluxwright show-trace` (`--out` offline HTML or local HTTP server) or Playwright Trace Viewer.
 - **No anti-bot or CAPTCHA evasion.**
 

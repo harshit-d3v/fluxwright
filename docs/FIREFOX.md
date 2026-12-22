@@ -8,13 +8,12 @@ accepts only numeric loopback endpoints. Other programs on the same machine
 can still control the browser. Run on a trusted host or use an isolated
 network namespace. Never forward this port or use a personal profile.
 
-Build this branch with the Cargo feature `firefox` and an installed Firefox
-binary. No geckodriver is required. The published 0.16.3 packages predate
-this feature. In a sibling Cargo project, use these local dependencies.
+Use fluxwright 0.17.0 or later with the Cargo feature `firefox` and an
+installed Firefox binary. No geckodriver is required.
 
 ```toml
 [dependencies]
-fluxwright = { path = "../fluxwright/crates/fluxwright", features = ["firefox"] }
+fluxwright = { version = "0.17", features = ["firefox"] }
 tokio = { version = "1", features = ["full"] }
 ```
 

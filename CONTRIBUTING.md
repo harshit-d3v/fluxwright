@@ -2,7 +2,7 @@
 
 Thanks for helping improve Fluxwright! Before starting major work, check [ROADMAP.md](ROADMAP.md) to make sure your idea fits the project's scope.
 
-> **Out of scope ("Not planned" in `ROADMAP.md`):** Firefox or WebKit support, a built-in test runner / `expect` / trace viewer / recorder, and anti-bot evasion.
+> **Out of scope ("Not planned" in `ROADMAP.md`):** WebKit support, Firefox in Node and Python, a built-in test runner / `expect` / trace viewer / recorder, and anti-bot evasion.
 
 ## Repository layout
 

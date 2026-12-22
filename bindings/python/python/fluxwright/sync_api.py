@@ -6,7 +6,7 @@
         browser = p.chromium.launch(max_browsers=4)
         page = browser.new_page()
         page.goto("https://example.com")
-        print(page.get_by_role("heading").text_content())
+        print(page.title())
         browser.close()
 
 Every call runs on one event loop in a background thread, so the objects work from any thread:
